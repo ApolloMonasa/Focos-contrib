@@ -49,129 +49,22 @@ main 已有 QEMU 启动、SBI 输出、关机和 CI。2026-11-05 的首次 Visio
 
 ## 仓库结构
 
-代码看 `kernel/`，行为看 `specs/`，操作入口看 `docs/`。以下列出本分支纳入版本管理的路径；待合入的其他 PR 以各自文件树为准。
+代码看 `kernel/`，规格看 `specs/`，操作入口看 `docs/`，按模块职责组织如下（仅维护顶级模块概览）：
 
 ```text
 Focos/
-├── README.md                          # 项目首页和成员入口
-├── AGENTS.md                          # 开发、文档与审阅约定
-├── kernel/                            # Rust 裸机内核
-│   ├── Cargo.toml                     # 内核可执行文件与通用库的构建定义
-│   ├── build.rs                       # 校验裸机目标、选择板型并跟踪链接脚本
-│   └── src/                           # 内核源代码
-│       ├── main.rs                    # Rust 入口和 panic 处理
-│       ├── lib.rs                     # no_std 组件、平台接口与开发机测试入口
-│       ├── block.rs                   # 块设备 trait、错误类型与块大小
-│       ├── block/                     # 块设备实现与共享接口检查
-│       │   ├── memory.rs              # 借用缓冲区的内存盘
-│       │   ├── tests.rs               # 保留原内存盘行为、构造、借用和故障断言
-│       │   ├── contract.rs            # 独立镜像模型、共享检查与转发故障注入
-│       │   └── contract/              # 共享检查的 host 验证
-│       │       └── tests.rs           # 内存盘适配与非合规设备负例
-│       ├── mm.rs                      # 页分配器与公共分页接口入口
-│       ├── mm/                        # 物理页、地址空间与启动验收
-│       │   ├── tests.rs               # 分配、回收、耗尽与非法输入测试
-│       │   ├── boot_check.rs          # 启动时整页写读、释放后再分配与测试页清理
-│       │   ├── boot_check/            # 启动页读写检查的开发机验证
-│       │   │   └── tests.rs           # 页内容、回收与读回错误测试
-│       │   ├── vm.rs                  # 地址、权限、布局与页资源契约
-│       │   ├── vm/                    # 公共页表资源与生命周期
-│       │   │   ├── memory.rs          # 复用页分配器的恒等访问适配
-│       │   │   ├── space.rs           # 基础映射、窗口、回滚与显式销毁
-│       │   │   ├── user.rs            # 用户映射、根切换、受控拷贝与私有表页回收
-│       │   │   ├── tests/user.rs      # 用户范围、切换、失败回滚和资源回收测试
-│       │   │   └── tests.rs           # 对齐缓冲区、故障注入与所有权测试
-│       │   ├── vm_check.rs            # 实际虚拟访问、保护探针和生命周期验收
-│       │   └── user_vm_check.rs       # 单核用户页隔离、跨页拷贝和多根生命周期验收
-│       ├── hal.rs                     # 控制台、中断、分页与同步异常能力入口
-│       ├── platform/                  # 板级资源、加载布局与启动装配
-│       │   ├── mod.rs                 # 统一导出当前板型接口
-│       │   └── qemu_riscv64/          # QEMU virt 固定配置
-│       │       ├── mod.rs             # 组织 QEMU 板级实现
-│       │       ├── linker.ld          # QEMU 内核加载地址和段布局
-│       │       ├── memory.rs          # 布局校验、启动页分配与分页布局
-│       │       └── memory/            # 板级内存布局测试
-│       │           └── tests.rs       # 保留区、地址边界与标记容量测试
-│       └── arch/                      # 与 CPU 架构相关的实现
-│           ├── mod.rs                 # 选择目标架构并导出接口
-│           ├── vm.rs                  # 页表操作与单次异常探针契约
-│           └── riscv64/               # RISC-V 启动、分页、异常与中断开关
-│               ├── entry.S            # 设置栈、清理 BSS 并进入 Rust
-│               ├── irq.rs             # 保存/关闭/恢复 sstatus.SIE 与编译器屏障
-│               ├── irq_check.rs       # QEMU 单层/嵌套中断状态自检
-│               ├── paging.rs          # Sv39 编码、遍历与发布顺序
-│               ├── paging/            # 实际页表字节的独立验证
-│               │   └── tests.rs       # 权限、页号、非法项及 CPU/资源失败注入
-│               ├── vm_cpu.rs          # satp 读写、状态校验与本核同步
-│               ├── fault.S            # 寄存器保存、异常返回与探针标签
-│               ├── fault.rs           # 单次异常匹配器及注入测试
-│               ├── fault/             # 真实异常入口装配
-│               │   └── native.rs      # stvec、固定记录、探针执行与返回代码
-│               └── mod.rs             # 调用 SBI 输出字符和关机
-├── specs/                             # 接口行为与验收条件
-│   ├── ARCH-001.md                    # CPU 机制与架构 ABI 边界（本核临界区已实现，待审阅）
-│   ├── ARCH-002.md                    # QEMU 异常与单次定时中断（草案）
-│   ├── PLAT-001.md                    # 板型选择、启动资源与装配（草案）
-│   ├── PLAT-002.md                    # QEMU 板级配置与启动内存迁移
-│   ├── DRV-001.md                     # 设备接入、DMA/IRQ 与错误（草案）
-│   ├── HAL-001.md                     # 块设备接口与内存盘
-│   ├── TEST-001.md                    # 官方测试入口行为草案
-│   ├── TEST-002.md                    # 独立镜像模型的共享块接口检查（草案）
-│   ├── BOOT-001.md                    # QEMU 启动验收
-│   ├── MM-001.md                      # 页分配与回收
-│   ├── MM-002.md                      # QEMU 真实内存接入规格
-│   ├── MM-003.md                      # QEMU 内核分页与真实访问验收（实现待审阅）
-│   ├── MM-004.md                      # QEMU 用户映射、权限隔离与安全拷贝（草案）
-│   ├── REGION-001.md                  # 区域赛交付范围
-│   └── TEMPLATE.md                    # 新 SPEC 的简短模板
-├── scripts/                           # 构建与验证辅助脚本
-│   ├── official_test.py               # 构建并启动比赛镜像，保留原始串口
-│   ├── test_official_test.py          # 原始输出、超时和中断回收测试
-│   ├── smoke.py                       # 运行 QEMU 并核对启动、内存、中断与分页专项
-│   ├── user_vm_smoke.py               # 核对 MM-004 原始异常、切换记录和 ELF 拷贝指令
-│   ├── test_build.py                  # 构建目标拒绝、板型选择与开发机边界测试
-│   ├── test_irq_api.py                # 编译调用方，验证启动自检的 unsafe 边界
-│   ├── test_vm_api.py                 # 编译调用方，验证分页借用与 unsafe 边界
-│   └── test_smoke.py                  # 检查器标记、退出状态与超时测试
-├── tests/                             # 往届测例清单与来源
-│   ├── catalog.json                   # 2024 起步用 basic 清单
-│   ├── regional-plan.json             # 2025 区域赛范围与来源参考（非执行计划）
-│   └── sources.lock.json              # 测例仓库和分支的固定提交
-├── docs/                              # 上手、设计与验证指南
-│   ├── getting-started.md             # 配环境、运行和首次提交
-│   ├── architecture.md                # 内核分层与跨平台扩展图
-│   ├── backlog.md                     # 模块与 Issue 导航，实时进度在 Issue
-│   ├── collaboration.md               # 认领、测试、审阅与合入流程
-│   ├── roadmap.md                     # 周目标与进度取舍
-│   ├── verification.md                # 怎样接入测例并记录功能证据
-│   ├── benchmarks.md                  # 怎样测性能并生成图表
-│   ├── references.md                  # 赛规、测例和技术资料来源
-│   ├── ai-usage.md                    # AI 辅助和人工复核记录
-│   └── reference/                     # 按需查阅的技术细节
-│       ├── delivery-details.md        # 模块接口与兼容风险
-│       ├── experiment-protocol.md     # 实验参数与数据记录要求
-│       ├── trap-timer.md              # 异常入口共存、时钟接口与分阶段验收（草案）
-│       ├── local-irq-critical-section.md # 临界区实现、屏障审阅与限制
-│       ├── sv39-paging.md             # 页表接口、启动映射与分页验收细节
-│       ├── user-mapping.md            # 用户地址空间、权限隔离与安全拷贝细节
-│       ├── official-test-entry.md      # 官方运行流程、版本差异与参考 Linux 实验
-│       └── test-audit.md              # 历史测评分支与测例审计
-├── .cargo/                            # Cargo 的仓库级配置
-│   └── config.toml                    # RISC-V 裸机目标的链接选项
-├── .github/                           # GitHub 模板、检查与保护配置
-│   ├── ISSUE_TEMPLATE/                # 新建 Issue 的短任务模板
-│   │   └── task.md                    # 目标、第一步与验收
-│   ├── pull_request_template.md       # 改动、验证与限制
-│   ├── main-protection.json           # main 分支保护的可复用配置
-│   └── workflows/                     # GitHub Actions 工作流
-│       └── ci.yml                     # PR 与 main 的构建、启动、内存与中断检查
-├── .gitignore                         # Git 忽略规则
-├── Cargo.toml                         # Rust 工作区与构建配置
-├── Cargo.lock                         # 锁定 Cargo 依赖版本
-├── Makefile                           # 构建、检查和 QEMU 启动入口
-└── rust-toolchain.toml                # 固定 Rust 版本、组件与目标
+├── README.md                          # 项目首页与模块导航
+├── AGENTS.md                          # 冲刺期开发、依赖复用与协作约定
+├── Makefile                           # 构建、检查、QEMU 冒烟与官方测试入口
+├── Cargo.toml / Cargo.lock            # Rust 工作区与依赖锁定
+├── rust-toolchain.toml                # 固定 Rust 版本、组件与目标
+├── kernel/                            # Rust no_std 内核
+│   ├── Cargo.toml / build.rs          # 内核构建与平台配置
+│   └── src/                           # arch（架构）/ platform（板级）/ drivers（驱动）/ mm / block / hal
+├── scripts/                           # 官方测试入口（official_test.py）、QEMU 冒烟与构建检查脚本
+├── specs/                             # 核心规格与区域赛交付范围（REGION-001 / TEST-001 等）
+├── tests/                             # 往届测例清单与固定来源提交
+└── docs/                              # 上手指南、架构设计、路线、实验与参考资料
 ```
 
-新增、移动、删除路径或改变用途，作者在同一 PR 更新此树，reviewer 对照 Files changed 核对。
-
-固定约定：Rust 内核；FAT32 基础；硬件差异按架构、板级、驱动分层，通过统一接口提供给公共内核；公有 upstream + 成员 fork + PR；SPEC 与失败测试先行，main 可构建。GitHub 不能替代赛方 GitLab 提交；个人资料与凭据不入库。
+固定约定：Rust 内核；FAT32 基础与缓存研究；硬件差异按架构、板级、驱动分层，通过统一接口提供给公共内核；公有 upstream + 成员 fork + PR；保持 `main` 可构建。GitHub 不能替代赛方 GitLab 提交；个人资料与凭据不入库。
