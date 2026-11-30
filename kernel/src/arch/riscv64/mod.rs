@@ -1,35 +1,16 @@
-//! RISC-V 的启动、分页、同步异常、SBI 调用与本核中断开关。
+//! RISC-V 64 架构底座：启动入口、SBI 控制台/关机、本核中断开关与页表切换。
 
-mod fault;
-// Sv39 数值模型包含 RV64 寄存器和地址；32 位开发机仍运行异常匹配等通用测试。
-#[cfg(target_pointer_width = "64")]
-pub(crate) mod paging;
-#[cfg(target_arch = "riscv64")]
-pub use fault::{NativeFaultProbe, install_fault_probe, probe_return_code};
-#[cfg(target_arch = "riscv64")]
-mod vm_cpu;
-#[cfg(target_arch = "riscv64")]
-pub use vm_cpu::{NativeVmArch, init_vm_arch};
-
-#[cfg(target_arch = "riscv64")]
 use core::arch::{asm, global_asm};
-#[cfg(target_arch = "riscv64")]
-mod irq;
-#[cfg(target_arch = "riscv64")]
-mod irq_check;
 
-#[cfg(target_arch = "riscv64")]
+mod irq;
+
 global_asm!(include_str!("entry.S"));
 
-#[cfg(target_arch = "riscv64")]
 pub use irq::{local_irqs_enabled, with_local_irqs_disabled};
-#[cfg(target_arch = "riscv64")]
-pub use irq_check::{IrqCheckError, check_local_irq_state};
 
 /// 通过 OpenSBI 控制台输出一个字节。
-#[cfg(target_arch = "riscv64")]
 pub fn console_putchar(byte: u8) {
-    // SAFETY: 在 S 模式向 OpenSBI 调用传统控制台接口，无指针参数。
+    // SAFETY: 在 S 模式调用 OpenSBI legacy console putchar，无指针参数。
     unsafe {
         asm!(
             "ecall",
@@ -41,8 +22,41 @@ pub fn console_putchar(byte: u8) {
     }
 }
 
+/// 切换 `satp` 页表根并刷新本核 TLB。
+///
+/// # Safety
+/// 调用者须保证 `satp` 指向有效的 Sv39 根页表，且当前代码、栈与数据在新页表中有效。
+#[inline]
+pub unsafe fn activate_satp(satp: usize) {
+    unsafe {
+        asm!(
+            "csrw satp, {satp}",
+            "sfence.vma",
+            satp = in(reg) satp,
+            options(nostack),
+        );
+    }
+}
+
+/// 刷新当前 hart 的全部 TLB 条目。
+#[inline]
+pub fn flush_tlb() {
+    // SAFETY: sfence.vma 仅同步地址翻译缓存。
+    unsafe {
+        asm!("sfence.vma", options(nostack));
+    }
+}
+
+/// 刷新当前 hart 指定虚拟地址的 TLB 条目。
+#[inline]
+pub fn flush_tlb_addr(va: usize) {
+    // SAFETY: sfence.vma 仅同步指定虚拟地址的翻译缓存。
+    unsafe {
+        asm!("sfence.vma {va}, zero", va = in(reg) va, options(nostack));
+    }
+}
+
 /// 请求固件正常或失败关机；不支持关机时停机等待。
-#[cfg(target_arch = "riscv64")]
 pub fn shutdown(failed: bool) -> ! {
     // SAFETY: SBI SRST 的类型 0 为关机，原因 0/1 分别为正常/失败。
     unsafe {
@@ -55,7 +69,6 @@ pub fn shutdown(failed: bool) -> ! {
             options(nostack),
         );
     }
-    // 固件不支持 SRST 时停在这里，冒烟脚本将通过超时报告失败。
     loop {
         // SAFETY: 当前 hart 不再执行其他内核逻辑。
         unsafe { asm!("wfi", options(nomem, nostack)) }

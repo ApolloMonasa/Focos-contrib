@@ -1,4 +1,4 @@
-.PHONY: all build fmt lint test smoke mm-smoke irq-smoke vm-smoke user-vm-smoke check clean
+.PHONY: all build fmt lint test smoke check clean
 
 TARGET := riscv64gc-unknown-none-elf
 HOST_TARGET := $(shell rustc -vV | sed -n 's/^host: //p')
@@ -21,18 +21,6 @@ test:
 
 smoke: build
 	python3 -B scripts/smoke.py
-
-mm-smoke: build
-	python3 -B scripts/smoke.py --mm
-
-irq-smoke: build
-	python3 -B scripts/smoke.py --irq
-
-vm-smoke: build
-	python3 -B scripts/smoke.py --vm
-
-user-vm-smoke: build
-	python3 -B scripts/smoke.py --user-vm
 
 check: fmt lint test smoke
 

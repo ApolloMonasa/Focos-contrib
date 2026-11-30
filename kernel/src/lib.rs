@@ -1,6 +1,8 @@
 #![no_std]
 
-//! 内核组件与平台接口；通用逻辑和平台布局校验可在开发机验证。
+//! FocOS 内核组件与平台接口。
+
+extern crate alloc;
 
 pub mod arch;
 pub mod block;
