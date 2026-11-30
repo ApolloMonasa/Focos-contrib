@@ -64,35 +64,39 @@ extern "C" fn kernel_main(_hart_id: usize, dtb_start: usize) -> ! {
     ));
 
     // SAFETY: 内核 Sv39 与高地址 MMIO 映射已激活，单核启动期首次探测 VirtIO 块设备。
-    if let Some(mut blk) = unsafe { VirtIOBlock::probe(&boot.virtio_mmio) } {
+    if let Some(mut blk) = unsafe { VirtIOBlock::probe(&boot.virtio_mmio, boot.timebase_hz) } {
         let blocks = blk.block_count();
         hal::console_write_fmt(format_args!("FocOS virtio-blk: {blocks} blocks\n"));
-        let mut sec0 = [0u8; BLOCK_SIZE];
-        blk.read_block(0, &mut sec0)
-            .expect("virtio-blk read sector 0 failed");
-        // 仅当挂载的是专用测试盘（扇区 0 带魔数）时执行写/flush/边界验证，避免破坏真实镜像。
-        if &sec0[..16] == b"FOCOS_BLK_TEST00" {
-            let mut pattern = [0u8; BLOCK_SIZE];
-            pattern[..16].copy_from_slice(b"FOCOS_BLK_WRIT01");
-            for (i, byte) in pattern[16..].iter_mut().enumerate() {
-                *byte = ((i * 7 + 3) & 0xff) as u8;
+        if blocks == 0 {
+            hal::console_write("FocOS virtio-blk: empty device, skip probe\n");
+        } else {
+            let mut sec0 = [0u8; BLOCK_SIZE];
+            blk.read_block(0, &mut sec0)
+                .expect("virtio-blk read sector 0 failed");
+            // 仅当挂载的是专用测试盘（扇区 0 带魔数）时执行写/flush/边界验证，避免破坏真实镜像。
+            if &sec0[..16] == b"FOCOS_BLK_TEST00" {
+                let mut pattern = [0u8; BLOCK_SIZE];
+                pattern[..16].copy_from_slice(b"FOCOS_BLK_WRIT01");
+                for (i, byte) in pattern[16..].iter_mut().enumerate() {
+                    *byte = ((i * 7 + 3) & 0xff) as u8;
+                }
+                blk.write_block(1, &pattern)
+                    .expect("virtio-blk write sector 1 failed");
+                blk.flush().expect("virtio-blk flush failed");
+                let mut readback = [0u8; BLOCK_SIZE];
+                blk.read_block(1, &mut readback)
+                    .expect("virtio-blk readback sector 1 failed");
+                assert_eq!(readback, pattern, "virtio-blk readback mismatch");
+                assert_eq!(
+                    blk.read_block(blocks, &mut readback),
+                    Err(BlockError::OutOfBounds)
+                );
+                assert_eq!(
+                    blk.read_block(0, &mut readback[..16]),
+                    Err(BlockError::InvalidBufferLength)
+                );
+                hal::console_write("FOCOS_BLK_OK\n");
             }
-            blk.write_block(1, &pattern)
-                .expect("virtio-blk write sector 1 failed");
-            blk.flush().expect("virtio-blk flush failed");
-            let mut readback = [0u8; BLOCK_SIZE];
-            blk.read_block(1, &mut readback)
-                .expect("virtio-blk readback sector 1 failed");
-            assert_eq!(readback, pattern, "virtio-blk readback mismatch");
-            assert_eq!(
-                blk.read_block(blocks, &mut readback),
-                Err(BlockError::OutOfBounds)
-            );
-            assert_eq!(
-                blk.read_block(0, &mut readback[..16]),
-                Err(BlockError::InvalidBufferLength)
-            );
-            hal::console_write("FOCOS_BLK_OK\n");
         }
     } else {
         hal::console_write("FocOS virtio-blk: none\n");

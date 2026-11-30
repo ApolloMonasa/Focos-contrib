@@ -28,14 +28,14 @@ make check
 
 `origin` 是个人 fork，`upstream` 是团队仓库。分支名中的编号换成认领的 Issue 编号。
 
-`make check` 会依次执行格式检查、Clippy、Rust/Python 单元测试、RISC-V 裸机编译，以及 QEMU `128M` 和 `1G` 双配置启动冒烟。全部通过时终端会显示 `PASS: BOOT-001 (128M, ...)` 与 `PASS: BOOT-001 (1G, ...)`，日志保存在 `target/evidence/`。
+`make check` 会依次执行格式检查、Clippy、Rust/Python 单元测试、RISC-V 裸机编译，以及 QEMU `128M`/`1G` 双配置启动与 VirtIO-MMIO 块设备读写落盘冒烟。全部通过时终端会显示 `PASS: BOOT-001 (128M, ...)`、`PASS: BOOT-001 (1G, ...)` 与 `PASS: IO-001 virtio-blk (...)`，日志保存在 `target/evidence/`（含 `blk-qemu-rv.log`）。
 
 | 命令 | 用途 |
 | --- | --- |
 | `make build` | 编译 `riscv64gc-unknown-none-elf` release 内核 |
 | `make fmt` / `make lint` | 格式检查与 riscv64 / host Clippy（`-D warnings`） |
 | `make test` | 运行 Rust 开发机单测与 `scripts/test_*.py` |
-| `make smoke` | 在 QEMU `128M` 和 `1G` 下运行启动冒烟（[scripts/smoke.py](../scripts/smoke.py)） |
+| `make smoke` | 在 QEMU `128M`/`1G` 下运行启动冒烟，并验收 VirtIO-MMIO 块设备读写落盘（[scripts/smoke.py](../scripts/smoke.py)） |
 | `make check` | 一次性执行 `fmt` + `lint` + `test` + `smoke` |
 
 运行官方 2025 测试镜像入口见 [scripts/official_test.py](../scripts/official_test.py) 与 [官方入口核查记录](reference/official-test-entry.md)。

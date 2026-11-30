@@ -2,7 +2,8 @@
 
 #[cfg(target_arch = "riscv64")]
 pub use crate::arch::{
-    activate_satp, flush_tlb, flush_tlb_addr, local_irqs_enabled, with_local_irqs_disabled,
+    activate_satp, flush_tlb, flush_tlb_addr, local_irqs_enabled, read_time,
+    with_local_irqs_disabled,
 };
 
 /// 按字节输出字符串，不申请堆内存。

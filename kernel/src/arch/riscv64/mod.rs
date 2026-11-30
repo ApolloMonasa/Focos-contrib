@@ -22,6 +22,17 @@ pub fn console_putchar(byte: u8) {
     }
 }
 
+/// 读取 RISC-V 硬件单调时钟计数器（`time` CSR），关中断时仍持续递增。
+#[inline]
+pub fn read_time() -> u64 {
+    let ticks: u64;
+    // SAFETY: 只读 `time` CSR，不访问内存也不改变 CPU 状态。
+    unsafe {
+        asm!("csrr {t}, time", t = out(reg) ticks, options(nomem, nostack));
+    }
+    ticks
+}
+
 /// 切换 `satp` 页表根并刷新本核 TLB。
 ///
 /// # Safety
