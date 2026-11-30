@@ -3,6 +3,7 @@
 
 extern crate alloc;
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use alloc::{
     format,
@@ -11,9 +12,28 @@ use alloc::{
 };
 use focos_kernel::block::{BLOCK_SIZE, BlockDevice, BlockError};
 use focos_kernel::drivers::virtio_blk::VirtIOBlock;
-use focos_kernel::fs::{Ext4Fs, FsError};
+use focos_kernel::fs::{
+    DevFs, Ext4Filesystem, Ext4Fs, FdTable, FsError, NullConsole, OpenFlags, ProcFs,
+    ProcStateProvider, SeekFrom, Vfs,
+};
 use focos_kernel::process::{self, BootVolume, ProgramFiles};
 use focos_kernel::{hal, mm, platform};
+
+struct KernelProcProvider {
+    vfs: Vfs,
+    total_kib: u64,
+}
+
+impl ProcStateProvider for KernelProcProvider {
+    fn mounts_text(&self) -> String {
+        self.vfs.mounts_text()
+    }
+
+    fn memory_kib(&self) -> (u64, u64) {
+        let free_kib = (mm::available_frames() as u64) * 4;
+        (free_kib, self.total_kib)
+    }
+}
 
 #[cfg(not(target_arch = "riscv64"))]
 compile_error!("FocOS currently supports only riscv64; LoongArch is a future milestone");
@@ -126,60 +146,132 @@ extern "C" fn kernel_main(_hart_id: usize, dtb_start: usize) -> ! {
                         .take_while(|word| *word != "--")
                         .any(|s| s == "focos.ext4-smoke")
                     {
-                        let mut fs = Ext4Fs::mount(blk).expect("ext4 mount failed");
+                        let ext4 = Ext4Fs::mount(blk).expect("ext4 mount failed");
+                        let root_fs = Arc::new(Ext4Filesystem::new(ext4));
+                        let vfs = Vfs::new(root_fs.clone());
                         // 仅当存在专用测试标记文件时执行可写验收，避免修改真实比赛镜像。
-                        if fs.resolve_path("/.focos_ext4_test", true).is_ok() {
-                            let seed = fs
-                                .read_file_all("/seed.txt")
-                                .expect("ext4 read /seed.txt failed");
-                            assert_eq!(seed, b"FOCOS_EXT4_SEED_V1\n");
+                        if vfs.stat("/", "/.focos_ext4_test", true).is_ok() {
+                            vfs.mount("/dev", Arc::new(DevFs::new(Arc::new(NullConsole))))
+                                .expect("mount /dev failed");
+                            let total_kib = ((boot.ram.end - boot.ram.start) / 1024) as u64;
+                            vfs.mount(
+                                "/proc",
+                                Arc::new(ProcFs::new(Arc::new(KernelProcProvider {
+                                    vfs: vfs.clone(),
+                                    total_kib,
+                                }))),
+                            )
+                            .expect("mount /proc failed");
 
-                            let root = fs.root_inode();
-                            let out = fs
-                                .create_dir(root, "out", 0o755)
-                                .expect("ext4 mkdir /out failed");
+                            // 1. 经 VFS 读取预置文件
+                            let seed_f = vfs
+                                .open("/", "/seed.txt", OpenFlags::RDONLY, 0)
+                                .expect("vfs open /seed.txt failed");
+                            let mut seed = [0u8; 32];
+                            let sn = seed_f.read(&mut seed).expect("vfs read /seed.txt failed");
+                            assert_eq!(&seed[..sn], b"FOCOS_EXT4_SEED_V1\n");
+                            drop(seed_f);
+
+                            // 2. 创建目录、多块写、dup 共享偏移读回、符号链接、重命名
+                            vfs.mkdir("/", "/out", 0o755)
+                                .expect("vfs mkdir /out failed");
                             let mut payload = Vec::with_capacity(8192);
                             for i in 0..8192usize {
                                 payload.push(((i * 11 + 5) & 0xff) as u8);
                             }
-                            fs.write_file_all("/out/hello.txt", &payload)
-                                .expect("ext4 write /out/hello.txt failed");
-                            assert_eq!(
-                                fs.read_file_all("/out/hello.txt")
-                                    .expect("ext4 readback failed"),
-                                payload
+                            let mut fds = FdTable::new();
+                            let fd = fds.alloc(
+                                vfs.open(
+                                    "/out",
+                                    "hello.txt",
+                                    OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::TRUNC,
+                                    0o644,
+                                )
+                                .expect("vfs create /out/hello.txt failed"),
+                                false,
                             );
-
-                            fs.create_symlink(out.ino, "link.txt", "/out/hello.txt")
-                                .expect("ext4 symlink failed");
                             assert_eq!(
-                                fs.read_file_all("/out/link.txt")
-                                    .expect("ext4 read symlink failed"),
-                                payload
+                                fds.get(fd)
+                                    .unwrap()
+                                    .write(&payload)
+                                    .expect("vfs write /out/hello.txt failed"),
+                                payload.len()
                             );
-
-                            fs.rename(out.ino, "hello.txt", out.ino, "renamed.txt")
-                                .expect("ext4 rename failed");
+                            let fd2 = fds.dup(fd).expect("dup failed");
+                            assert_eq!(fds.get(fd).unwrap().seek(SeekFrom::Start(0)).unwrap(), 0);
+                            let mut readback = vec![0u8; 8192];
                             assert_eq!(
-                                fs.resolve_path("/out/hello.txt", false),
+                                fds.get(fd2).unwrap().read(&mut readback[..4096]).unwrap(),
+                                4096
+                            );
+                            assert_eq!(
+                                fds.get(fd).unwrap().read(&mut readback[4096..]).unwrap(),
+                                4096
+                            );
+                            assert_eq!(readback, payload);
+                            fds.close(fd2).unwrap();
+                            fds.close(fd).unwrap();
+
+                            vfs.symlink("/out", "/out/hello.txt", "link.txt")
+                                .expect("vfs symlink failed");
+                            let sym_f = vfs
+                                .open("/", "/out/link.txt", OpenFlags::RDONLY, 0)
+                                .expect("vfs open symlink failed");
+                            let mut sym_buf = vec![0u8; 8192];
+                            assert_eq!(sym_f.read(&mut sym_buf).unwrap(), 8192);
+                            assert_eq!(sym_buf, payload);
+                            drop(sym_f);
+
+                            vfs.rename("/out", "hello.txt", "renamed.txt")
+                                .expect("vfs rename failed");
+                            assert_eq!(
+                                vfs.stat("/", "/out/hello.txt", false),
                                 Err(FsError::NotFound)
                             );
 
-                            fs.write_file_all("/out/temp.txt", b"remove-me")
-                                .expect("ext4 write temp failed");
-                            let removed = fs
-                                .unlink(out.ino, "temp.txt")
-                                .expect("ext4 unlink temp failed");
-                            if removed.requires_reap() {
-                                fs.reap_unlinked(removed.ino)
-                                    .expect("ext4 reap temp failed");
-                            }
+                            // 3. unlink-while-open 延迟回收验证
+                            let tmp_f = vfs
+                                .open(
+                                    "/out",
+                                    "temp.txt",
+                                    OpenFlags::RDWR | OpenFlags::CREAT,
+                                    0o644,
+                                )
+                                .expect("vfs create temp failed");
+                            assert_eq!(tmp_f.write(b"remove-me").unwrap(), 9);
+                            vfs.unlink("/out", "temp.txt")
+                                .expect("vfs unlink temp failed");
+                            assert_eq!(tmp_f.seek(SeekFrom::Start(0)).unwrap(), 0);
+                            let mut tbuf = [0u8; 9];
+                            assert_eq!(tmp_f.read(&mut tbuf).unwrap(), 9);
+                            assert_eq!(&tbuf, b"remove-me");
+                            drop(tmp_f);
 
-                            fs.sync().expect("ext4 sync failed");
-                            fs.unmount().expect("ext4 unmount failed");
+                            // 4. /dev 与 /proc 伪文件验证
+                            let zf = vfs
+                                .open("/", "/dev/zero", OpenFlags::RDONLY, 0)
+                                .expect("open /dev/zero failed");
+                            let mut zbuf = [0xffu8; 16];
+                            assert_eq!(zf.read(&mut zbuf).unwrap(), 16);
+                            assert_eq!(zbuf, [0u8; 16]);
+                            drop(zf);
+
+                            let mf = vfs
+                                .open("/", "/proc/mounts", OpenFlags::RDONLY, 0)
+                                .expect("open /proc/mounts failed");
+                            let mut mbuf = [0u8; 128];
+                            let mn = mf.read(&mut mbuf).unwrap();
+                            let mstr = core::str::from_utf8(&mbuf[..mn]).unwrap();
+                            assert!(mstr.contains("ext4 / ext4"));
+                            assert!(mstr.contains("devtmpfs /dev"));
+                            assert!(mstr.contains("proc /proc"));
+                            drop(mf);
+
+                            vfs.sync_all().expect("vfs sync failed");
+                            root_fs.unmount().expect("ext4 unmount failed");
                             hal::console_write("FOCOS_EXT4_OK\n");
                         } else {
-                            fs.unmount().expect("ext4 unmount failed");
+                            root_fs.unmount().expect("ext4 unmount failed");
                         }
                     } else {
                         let root = BootVolume::mount(blk).expect("Ext4 boot volume mount failed");
