@@ -1,45 +1,33 @@
-# 从认领到合入：六步 SOP
+# 冲刺期协作流程
 
-一次 PR 交付一个能验证的行为。模块可以大，第一次交付尽量控制在 3–6 小时。
+为保证 2026-12-20 区域赛候选版本交付，仓库自 2026-11-30 起采用**轻量冲刺流程**（垂直打通优先、最小化流程内耗）：
 
-| 步骤 | 作者做什么 | 队友确认什么 |
+| 步骤 | 作者做什么 | 验收重点 |
 | --- | --- | --- |
-| 1 认领 | Issue 设 Assignee，写下一步、预计时间、reviewer | 没有人重复实现，依赖有人接 |
-| 2 约定 | 复制 [SPEC 模板](../specs/TEMPLATE.md)，写输入、错误与验收 | 使用接口的人先审；通过后再实现 |
-| 3 写测试 | 让测试因缺失行为失败，保留原因 | 失败不是故意破坏编译 |
-| 4 实现 | 写到测试通过，再重构、回归 | 不放宽断言、不伪造成功 |
-| 5 提 PR | 填 [PR 模板](../.github/pull_request_template.md)，附准确 SPEC 与证据 | 行为、规格、命令和提交对应 |
-| 6 合入 | 审阅通过后 squash，更新 Issue | 未完成整项验收时保持 Issue 开放 |
+| 1 认领 | 在对应 Issue 设 Assignee，简述本次垂直切片目标 | 避免重复实现，明确模块边界 |
+| 2 实现 | 优先复用成熟 `no_std` crate，聚焦内核主干、FAT32 与块缓存 | 不为 host mock 堆砌重型抽象或固定容量上限 |
+| 3 验证 | 运行 `make check` 与对应 QEMU/真板实测（含官方测试入口） | 如实记录结果与限制，不伪造通过 |
+| 4 提 PR 与合入 | 填 PR 模板附实测证据，CI `bootstrap` 通过后快速 squash 合入 | 保持 `main` 始终可构建，同步更新 Issue/Milestone |
 
-小缺陷可在同一 PR 更新 SPEC、失败测试和修复，但行为改变仍先审约定。纯文档检查事实、链接和可读性，不补无关代码测试。
+> 取消纯 SPEC 前置 PR 流程：行为与接口说明直接写在代码注释、PR 描述或按需精简更新已有 SPEC；不再要求每次增删文件手工维护 `README.md` 逐文件目录树。
 
-## 认领与分支
+## 分支与依赖复用约定
 
-从最新 `upstream/main` 建 `spec/编号-主题`、`feat/编号-主题` 或 `fix/编号-主题`，推到个人 fork。操作命令见 [上手指南](getting-started.md)。一人同时一个实现任务；每周 30 分钟合流演示。
+- 从最新 `upstream/main` 切出短分支（`feat/编号-主题`、`fix/编号-主题`、`docs/主题`），推到个人 fork 后向 `MindScrath/Focos:main` 提 PR。
+- **依赖复用边界**：堆分配、设备树解析、ELF 解析、VirtIO、VF2 SD、Ext4、TCP/UDP 回环等通用基础设施优先引入成熟 `no_std` crate（参考 [AGENTS.md](../AGENTS.md)），引入前核对开源许可并在 [sources/references](references.md) 记录来源；自研精力集中在内核主干（MM/Trap/进程/Syscall/VFS）、FAT32 与通用块缓存。
 
-Assignee 是模块 owner；reviewer 与下一步写在 Issue 顶部。owner 维护依赖、SPEC/PR/结果链接，卡住一天就找队友，超过两天拆小或结对。认领情况由 [开放 Issue](https://github.com/MindScrath/Focos/issues?q=is%3Aissue%20is%3Aopen) 反映；[任务导航](backlog.md) 只维护模块索引，下一步与进度只在 Issue 更新。
+## 测试与 CI 门禁
 
-## 测哪些层
-
-| 改动 | 必要证据 |
+| 改动类型 | 必要验证 |
 | --- | --- |
-| 解析、分配、路径、缓存 | host 单元测试：正常、边界、故障注入 |
-| 异常、进程、syscall、程序兼容 | QEMU 集成：真实程序、退出状态、超时与副作用 |
-| HAL、驱动、内存/DMA、持久化 | 对应提交的板上冒烟；发布前独立冷启动复现 |
-| 性能 | 固定条件配对实验、原始数据、绘图脚本 |
+| 纯算法与边界模块（分配器、FAT32 解析、缓存策略） | 轻量 host 单元测试 |
+| Trap、进程、Syscall、驱动、Ext4/VFS、用户态兼容 | QEMU 实测与官方测试入口（`scripts/official_test.py`） |
+| 真板驱动、持久化与块缓存实验 | VisionFive2 板上冷启动实测与配对原始数据 |
 
-当前 CI 门禁是 `bootstrap`：格式、Clippy、host 测试、构建、BOOT-001、MM-002 真实页、ARCH-001 中断状态与 MM-003 内核分页检查。兼容测试和新增平台检查随模块接入；先运行并稳定，再单独提 PR 加入必过集合。已纳入的测试失败阻断合并，不能静默移除。共享 CI 计时仅作烟测；板卡 runner 只运行维护者确认的提交并独占设备。
+- 当前 CI 门禁（`bootstrap`）执行 `make check`：格式、`clippy -D warnings`、Rust/Python 单测、RISC-V 构建及 QEMU `128M`/`1G` 双配置启动冒烟。
+- `main` 分支保留 `bootstrap` 必过检查，并已将 `enforce_admins` 设为 `false`，常规自验通过的 PR 可由管理员快速合入，不因多人排队审批阻塞主干；所有最终交付仍由团队成员人工复核负责。
 
-## 谁批准
+## 性能回归与提交边界
 
-普通 PR：一名有写权限的非作者。HAL、ABI、内存安全、持久化：另外两名成员都审。检查失败路径和资源释放，AI review 提供建议，不替代批准。
-
-GitHub 当前强制 `bootstrap`、跟上 main、至少一人批准、推送后重新批准、解决讨论及禁止强推/删除 main；仅允许 squash。两人审阅靠团队额外执行。配置快照见 [main-protection.json](../.github/main-protection.json)，文件不会自行修改服务器。
-
-新增、移动、删除路径或改变用途，同一 PR 更新 README 文件树。reviewer 对照 Files changed 核对。main 回归先恢复可构建状态，再定位原因。
-
-## 性能回归与记录
-
-性能 PR 记录 base/head SHA、设备/镜像、预算、负载、命令、7 轮配对原始数据及差异。吞吐下降 >5% 或 p95 上升 >10% 且超过噪声时复测并登记 Issue；这是初始预警线，需用实际基线校准。功能或持久化错误直接阻断合入。
-
-小数据与脚本入库，大日志放 artifact 并为候选版另行归档。每项结果都能追到提交；凭据、个人报名资料和 devdoc 不上传。来源与 AI 使用记在 [ai-usage.md](ai-usage.md)。
+- 性能结论必须保留提交 SHA、设备/镜像、命令与 7 轮配对原始数据；写回计时含同步，失败脏块不得丢弃。
+- 个人资料、凭据与本地 `devdoc/` 严禁入库；重要 AI 辅助改动在 [ai-usage.md](ai-usage.md) 记录。

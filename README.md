@@ -14,31 +14,22 @@ FocOS（读作 Focus）是 Rust `no_std` 操作系统。我们要在 VisionFive2
 
 ## 当前到哪里了
 
-main 已有 QEMU 启动、SBI 输出、关机和 CI。2026-11-05 的首次 VisionFive2 启动证据见 [PR #16](https://github.com/MindScrath/Focos/pull/16)，它不代表自有 UART/SD 已完成。
+`main` 已完成 **M0 底座瘦身重构**（[PR #69](https://github.com/MindScrath/Focos/pull/69)）并接入 **官方 RISC-V 测试入口**（[PR #64](https://github.com/MindScrath/Focos/pull/64)）：
 
-本分支新增：统一块设备接口与内存盘，开发机测试覆盖单块读写、边界和同步错误。运行 `make test` 单独验证；`make check` 同时执行这些测试和原有启动检查。内存盘不提供断电持久化，真实 SD 驱动另行实现。行为约定见 [HAL-001](specs/HAL-001.md)。
+- **启动与平台**：QEMU RISC-V 启动、SBI 输出与关机、可嵌套本核中断开关（`with_local_irqs_disabled`）及 CI。2026-11-05 的首次 VisionFive2 启动证据见 [PR #16](https://github.com/MindScrath/Focos/pull/16)，它不代表自有 UART/SD 已完成。
+- **内存与分页（M0）**：引入 `buddy_system_allocator`（16 MiB 内核全局堆）、`fdt`、`spin`、`bitflags`；通过 DTB 动态读取物理 RAM 与时钟基频，实现 $O(1)$ 页帧分配与简洁 Sv39 页表（2 MiB 大页加速、高地址 MMIO 映射、支持 `copy_from_user`/`copy_to_user`）。运行 `make check` 可同时验证 `128M` 与 `1G` 启动。
+- **块设备接口**：已有统一 512 字节 `BlockDevice` trait 与内存盘（[HAL-001](specs/HAL-001.md)），真实 VirtIO 与 VisionFive2 SD 驱动待 M1/M3 接入。
+- **官方测试入口**：宿主入口 [scripts/official_test.py](scripts/official_test.py) 已合入，保留比赛固定镜像的原始串口与运行日志（[TEST-001](specs/TEST-001.md)）。
 
-共享块接口检查按 [TEST-002](specs/TEST-002.md) 接收独立镜像模型，复用已知数据、边界、写后读和同步判据。当前仅完成 host 接入；有限读回观察不替代真实驱动、DMA 安全或重启持久化验收。
-
-本分支已实现 [MM-001](specs/MM-001.md) 的页分配、回收与错误处理，并按 [MM-002](specs/MM-002.md) 接入 QEMU 真实内存，完成整页写入、读回、释放和再次分配。运行 `make test` 验证开发机行为，`make mm-smoke` 验证 QEMU 内存自检。
-
-本分支新增可嵌套的本核临界区 `with_local_irqs_disabled`：保存并恢复 RISC-V `sstatus.SIE`，闭包只执行一次并透传返回值。单层/两层与初态开/关由 `make irq-smoke` 的 QEMU 状态自检核对；自检入口为仅限启动期的 `unsafe` 接口，`make test` 编译调用方验证此边界。编译器屏障的静态审阅和负例见[参考页](docs/reference/local-irq-critical-section.md)。真实定时中断屏蔽仍待 #2/#5 的时钟与异常入口联调。
-
-本分支按 [MM-003](specs/MM-003.md) 实现 QEMU 内核 Sv39 分页，新增 `make vm-smoke` 验证非恒等地址写读、只读与不可执行保护、撤销、重映射及页表回收。接口与验收约定见[参考页](docs/reference/sv39-paging.md)，运行方法见[上手指南](docs/getting-started.md)。实现待人工审阅；用户态隔离与真板分页另行验收。
-
-运行 `make user-vm-smoke` 可在单核 QEMU 中验证用户地址空间切换、内核对用户页的读写与取指保护、受控拷贝和表页回收。进入用户态后的硬件隔离由 #5 联调。行为约定见 [MM-004](specs/MM-004.md)。
-
-测试接入目标已调整为提供官方测试入口，沿用比赛对应版本的脚本与原始输出；旧自研解析和判分路线已停用。范围与停用说明见 [TEST-001](specs/TEST-001.md)，后续工作见 [Issue #8](https://github.com/MindScrath/Focos/issues/8)。官方流程与小范围实验见[核查记录](docs/reference/official-test-entry.md)；宿主入口已可运行，当前 FocOS 在 1G 配置下会报告内存初始化失败。运行命令见规格，判分版本见 #48。
-
-接下来：VisionFive2 启动、内存管理、任务与用户程序、SD 驱动、FAT32。它们目前都还没有验收通过。历史官方测例和性能实验也还没有运行结果。
+接下来全面进入 **M1 最小用户态垂直闭环**（Trap/Timer/Syscall + 进程/ELF + VirtIO-blk + Ext4 + 最小 VFS，跑通官方 `basic`），再依次推进 M2–M4（详见 [路线](docs/roadmap.md) 与 [任务导航](docs/backlog.md)）。
 
 **历史测试、开发工具和文件系统性能均无通过成绩。** 本页目标不是已有功能。
 
 ## 第一天怎么做
 
-1. 按 [上手指南](docs/getting-started.md) 运行 `make check`，看到 `PASS: BOOT-001`。
-2. 从 [任务导航](docs/backlog.md) 找到对应 Issue，认领一小步并约队友审阅。
-3. 用 [SPEC 模板](specs/TEMPLATE.md) 约定行为，按 [六步 SOP](docs/collaboration.md) 实现并提交 PR。
+1. 按 [上手指南](docs/getting-started.md) 运行 `make check`，看到 `128M` 与 `1G` 均输出 `PASS: BOOT-001`。
+2. 从 [任务导航](docs/backlog.md) 或 GitHub [Milestones](https://github.com/MindScrath/Focos/milestones) 认领一个当前里程碑（M1）的 Issue。
+3. 按 [AGENTS.md](AGENTS.md) 与 [协作流程](docs/collaboration.md) 直接以“代码 + 简要 PR 说明 + 实测证据”提交 PR。
 
 | 想了解什么 | 去哪里 |
 | --- | --- |

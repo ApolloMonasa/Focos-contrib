@@ -100,3 +100,7 @@
 Codex 核查固定上游 README、BusyBox/LTP judge 与镜像脚本，重新提取镜像输入进行参考 Linux 小范围实验，整理 TEST-001 草案。原始输出保存在本地；未实现正式入口，未取得 FocOS 兼容成绩，待人工审阅。
 
 同轮继续复查两套 libc 的 24 个组入口脚本，并实际对照 FocOS 在官方 1G 与现有 128M 配置下的启动：前者 panic、后者完成启动自检，均非官方测例成绩。规格明确内存配置依赖，组间后台服务隔离仍待完整运行设计验证。
+
+## 2026-11-30：冲刺期策略重整、M0 底座瘦身重构与文档同步
+
+Antigravity（Gemini）辅助盘点项目进度与代码复杂度后，按负责人决策执行：合入官方测试入口 PR #64，关闭旧流程 PR #62/#66/#67，按 M0–M4 原生里程碑重排 Issues，通过 PR #68 切换至轻量冲刺协作规范，并通过 PR #69 完成 M0 底座瘦身重构（`+1,040 / -8,761`，接入 `buddy_system_allocator`/`fdt`/`spin`/`bitflags`，实现 O(1) 页帧分配、DTB 动态 128M/1G 内存与简洁 Sv39 页表，`make check` 全部通过）。本轮同步更新 `README.md`、`docs/backlog.md`、`docs/getting-started.md`、`docs/collaboration.md` 与 `docs/roadmap.md`，使仓库文档与最新里程碑和构建入口保持一致。尚未运行官方兼容测例，无兼容成绩新增。
