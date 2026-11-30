@@ -61,3 +61,15 @@
 - [Devicetree Specification v0.4：DTB 格式](https://github.com/devicetree-org/devicetree-specification/blob/v0.4/source/chapter5-flattened-format.rst)：板级最小频率读取器的编码与边界依据。
 
 以上用于 [ARCH-002](../specs/ARCH-002.md) 设计；沿用 RISC-V 特权规范 20240411，未导入外部实现，运行验收待后续实现。
+
+## 第三方 Rust `no_std` 依赖来源与许可
+
+以下 crate 通过 `Cargo.lock` 锁定精确版本，引入前已核对开源许可（均兼容本仓库开源交付）：
+
+| Crate | 锁定版本 | 上游来源 | 许可证 | 用途 |
+| --- | --- | --- | --- | --- |
+| `buddy_system_allocator` | `0.9.1` | [rcore-os/buddy_system_allocator](https://github.com/rcore-os/buddy_system_allocator) | MIT | 内核全局堆分配器（M0） |
+| `spin` | `0.9.9` | [mvdnes/spin-rs](https://github.com/mvdnes/spin-rs) | MIT | `no_std` 自旋锁与互斥原语（M0） |
+| `bitflags` | `2.13.2` | [bitflags/bitflags](https://github.com/bitflags/bitflags) | MIT OR Apache-2.0 | Sv39 页表项标志位定义（M0） |
+| `fdt` | `0.1.5` | [repnop/fdt](https://github.com/repnop/fdt) | MIT | 设备树（DTB）物理内存、时钟与设备探测（M0/M1） |
+| `virtio-drivers` | `0.7.5` | [rcore-os/virtio-drivers](https://github.com/rcore-os/virtio-drivers) | MIT | QEMU VirtIO-MMIO 块设备驱动（#3） |

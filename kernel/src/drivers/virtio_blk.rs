@@ -19,6 +19,8 @@ use crate::mm::frame::{alloc_raw_frames, dealloc_raw_frames};
 const IO_TIMEOUT_SECS: u64 = 5;
 /// 当 DTB 未提供有效基频时的默认超时 tick 数（按 10 MHz × 5s 估算）。
 const FALLBACK_TIMEOUT_TICKS: u64 = 50_000_000;
+/// VirtIO 块设备 `VIRTIO_BLK_F_FLUSH` 特性位（VirtIO 1.2 规范 5.2.3 节）。
+const VIRTIO_BLK_F_FLUSH: u64 = 1 << 9;
 
 /// 为 `virtio-drivers` 提供的 DMA 与 MMIO 适配层。
 pub struct VirtIOHal;
@@ -65,6 +67,7 @@ struct IoBuffers {
 pub struct VirtIOBlock {
     inner: VirtIOBlk<VirtIOHal, MmioTransport>,
     capacity: u64,
+    supports_flush: bool,
     timeout_ticks: u64,
     buffers: Option<IoBuffers>,
     timed_out: bool,
@@ -89,12 +92,13 @@ impl VirtIOBlock {
             let vaddr = paddr.checked_add(KERNEL_MMIO_OFFSET)?;
             let header = NonNull::new(vaddr as *mut VirtIOHeader)?;
             // SAFETY: 地址来自 DTB `virtio,mmio` 节点，已映射在 KERNEL_MMIO_OFFSET。
-            let Ok(transport) = (unsafe { MmioTransport::new(header) }) else {
+            let Ok(mut transport) = (unsafe { MmioTransport::new(header) }) else {
                 continue;
             };
             if transport.device_type() != DeviceType::Block {
                 continue;
             }
+            let supports_flush = (transport.read_device_features() & VIRTIO_BLK_F_FLUSH) != 0;
             let Ok(blk) = VirtIOBlk::<VirtIOHal, MmioTransport>::new(transport) else {
                 continue;
             };
@@ -107,6 +111,7 @@ impl VirtIOBlock {
             return Some(Self {
                 inner: blk,
                 capacity,
+                supports_flush,
                 timeout_ticks,
                 buffers: Some(buffers),
                 timed_out: false,
@@ -228,10 +233,16 @@ impl BlockDevice for VirtIOBlock {
     }
 
     fn flush(&mut self) -> Result<(), BlockError> {
+        if !self.supports_flush {
+            return Err(BlockError::Unsupported);
+        }
         if self.timed_out {
             return Err(BlockError::Io);
         }
         // 注：virtio-drivers 0.7.5 未暴露非阻塞 flush_nb，此处调用其同步 flush 接口。
-        self.inner.flush().map_err(|_| BlockError::Io)
+        self.inner.flush().map_err(|err| match err {
+            virtio_drivers::Error::Unsupported => BlockError::Unsupported,
+            _ => BlockError::Io,
+        })
     }
 }
