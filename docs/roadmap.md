@@ -15,9 +15,9 @@ FAT32 是基础与研究对象；Ext4 用于历史原版镜像。动态链接、
 | 里程碑 | 目标日期 | 完成时能看到什么 | 对应 Issue |
 | --- | --- | --- | --- |
 | **M0 底座瘦身重构** | 11/30（已完成） | `alloc` 堆、`fdt` 动态 128M/1G 内存、O(1) 页帧分配、简洁 Sv39 页表，官方入口接入 | [PR #64](https://github.com/MindScrath/Focos/pull/64)、[PR #69](https://github.com/MindScrath/Focos/pull/69) |
-| **M1 最小用户态垂直闭环** | 12/06 | 通用 Trap/Timer/Syscall + 进程/ELF + `virtio-drivers` + Ext4 + 最小 VFS/FD，跑通官方 `basic` | `#5`、`#3`、`#22`、`#7`、`#8` |
+| **M1 最小用户态垂直闭环** | 12/06 | 通用 Trap/Timer/Syscall + 进程/ELF + `virtio-drivers`（[PR #71](https://github.com/MindScrath/Focos/pull/71) 已合入）+ Ext4 + 最小 VFS/FD，跑通官方 `basic` | `#5`、`#22`、`#7`、`#8` |
 | **M2 2025 兼容与工具冲刺** | 12/13 | `mmap`/`brk`/COW、动态链接/线程/信号、`smoltcp` 回环、原 11 组与 LTP 逐组冲刺、`vim`/`gcc`/`make` 闭环 | `#4`、`#23`、`#24`、`#25` |
-| **M3 VF2 真板与 FAT32/缓存** | 12/17 | VisionFive2 启动/UART/Timer/`visionfive2-sd`、自研 FAT32 重启校验、块缓存对照实验与图表 | `#2`、`#6`、`#9` |
+| **M3 VF2 真板与 FAT32/缓存** | 12/17 | VisionFive2 启动/UART/Timer/`visionfive2-sd`、自研 FAT32 重启校验、块缓存对照实验与图表 | `#2`、`#3`、`#6`、`#9` |
 | **M4 冻结与区域赛提交** | 12/20 | 队友独立复现、开源许可、设计/教学文档、演示与赛方 GitLab 提交（留至 12/24 缓冲） | `#10` |
 
 三人按“执行与兼容（Trap/进程/Syscall/ABI）”“存储与设备（VirtIO/Ext4/VFS/FAT32/缓存）”“真板与测试（VF2/工具/官方测试回归）”并行推进，具体认领与阻塞以 Issue 为准。

@@ -18,10 +18,10 @@ FocOS（读作 Focus）是 Rust `no_std` 操作系统。我们要在 VisionFive2
 
 - **启动与平台**：QEMU RISC-V 启动、SBI 输出与关机、可嵌套本核中断开关（`with_local_irqs_disabled`）及 CI。2026-11-05 的首次 VisionFive2 启动证据见 [PR #16](https://github.com/MindScrath/Focos/pull/16)，它不代表自有 UART/SD 已完成。
 - **内存与分页（M0）**：引入 `buddy_system_allocator`（16 MiB 内核全局堆）、`fdt`、`spin`、`bitflags`；通过 DTB 动态读取物理 RAM 与时钟基频，实现 $O(1)$ 页帧分配与简洁 Sv39 页表（2 MiB 大页加速、高地址 MMIO 映射、支持 `copy_from_user`/`copy_to_user`）。运行 `make check` 可同时验证 `128M` 与 `1G` 启动。
-- **块设备与驱动**：已有统一 512 字节 `BlockDevice` trait、内存盘（[HAL-001](specs/HAL-001.md)）及 QEMU VirtIO-MMIO 块设备驱动（`drivers/virtio_blk.rs`，基于 `virtio-drivers`，支持 DTB 发现、有界超时读写与落盘验收）；VisionFive2 SD 驱动待 M3 接入。
+- **块设备与驱动**：已有统一 512 字节 `BlockDevice` trait、内存盘（[HAL-001](specs/HAL-001.md)）及 QEMU VirtIO-MMIO 块设备驱动（[PR #71](https://github.com/MindScrath/Focos/pull/71)，`drivers/virtio_blk.rs`，基于 `virtio-drivers`，支持 DTB 发现、有界超时读写与落盘验收）；VisionFive2 SD 驱动待 M3 接入（`#3`）。
 - **官方测试入口**：宿主入口 [scripts/official_test.py](scripts/official_test.py) 已合入，保留比赛固定镜像的原始串口与运行日志（[TEST-001](specs/TEST-001.md)）。
 
-接下来全面进入 **M1 最小用户态垂直闭环**（Trap/Timer/Syscall + 进程/ELF + VirtIO-blk + Ext4 + 最小 VFS，跑通官方 `basic`），再依次推进 M2–M4（详见 [路线](docs/roadmap.md) 与 [任务导航](docs/backlog.md)）。
+接下来继续推进 **M1 最小用户态垂直闭环**（Trap/Timer/Syscall + 进程/ELF + Ext4 + 最小 VFS，跑通官方 `basic`），再依次推进 M2–M4（详见 [路线](docs/roadmap.md) 与 [任务导航](docs/backlog.md)）。
 
 **历史测试、开发工具和文件系统性能均无通过成绩。** 本页目标不是已有功能。
 
