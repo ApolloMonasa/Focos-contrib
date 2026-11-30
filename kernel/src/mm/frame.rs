@@ -121,6 +121,27 @@ pub fn dealloc_frame(ppn: PhysPageNum) {
     FRAME_ALLOCATOR.lock().dealloc(ppn);
 }
 
+/// 分配 `count` 个连续已清零的原始物理页（供 DMA 手动配对释放使用）。
+pub fn alloc_raw_frames(count: usize) -> Option<PhysPageNum> {
+    let base = FRAME_ALLOCATOR.lock().alloc_contiguous(count)?;
+    #[cfg(target_arch = "riscv64")]
+    for i in 0..count {
+        // SAFETY: 新分配的连续物理页由调用者独占，清零避免信息泄漏。
+        unsafe {
+            PhysPageNum(base.0 + i).clear();
+        }
+    }
+    Some(base)
+}
+
+/// 归还由 `alloc_raw_frames` 分配的 `count` 个连续物理页。
+pub fn dealloc_raw_frames(base: PhysPageNum, count: usize) {
+    let mut alloc = FRAME_ALLOCATOR.lock();
+    for i in 0..count {
+        alloc.dealloc(PhysPageNum(base.0 + i));
+    }
+}
+
 /// 查询全局分配器剩余可用页数。
 pub fn available_frames() -> usize {
     FRAME_ALLOCATOR.lock().available_pages()

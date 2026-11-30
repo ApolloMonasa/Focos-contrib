@@ -6,6 +6,7 @@ extern crate alloc;
 
 pub mod arch;
 pub mod block;
+pub mod drivers;
 pub mod hal;
 pub mod mm;
 pub mod platform;

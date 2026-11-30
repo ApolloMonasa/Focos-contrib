@@ -1,10 +1,11 @@
 //! QEMU virt 板级启动信息：通过 DTB 动态读取物理内存范围与时钟基频，兼容 128 MiB / 1 GiB+。
 
+use alloc::vec::Vec;
 use core::ops::Range;
 
 use crate::mm::PAGE_SIZE;
 
-/// 启动阶段从 DTB 与链接符号汇总的平台内存与时钟信息。
+/// 启动阶段从 DTB 与链接符号汇总的平台内存、时钟与设备信息。
 #[derive(Debug, Clone)]
 pub struct BootInfo {
     /// 完整物理 RAM 区间 `[ram_start, ram_end)`。
@@ -17,6 +18,8 @@ pub struct BootInfo {
     pub writable: Range<usize>,
     /// CPU 时钟基频（Hz），来自 DTB `/cpus/timebase-frequency`。
     pub timebase_hz: u64,
+    /// DTB 中发现的 `virtio,mmio` 设备物理基址列表。
+    pub virtio_mmio: Vec<usize>,
 }
 
 /// 根据 RAM、内核末尾和 DTB 占用区间计算最大连续可用物理页区间。
@@ -114,6 +117,19 @@ pub unsafe fn probe_boot_info(dtb_start: usize) -> BootInfo {
         .map(|cpu| cpu.timebase_frequency() as u64)
         .unwrap_or(10_000_000);
 
+    let mut virtio_mmio = Vec::new();
+    for node in fdt.all_nodes() {
+        let is_virtio = node
+            .compatible()
+            .is_some_and(|c| c.all().any(|s| s == "virtio,mmio"));
+        if is_virtio
+            && let Some(mut regs) = node.reg()
+            && let Some(region) = regs.next()
+        {
+            virtio_mmio.push(region.starting_address as usize);
+        }
+    }
+
     BootInfo {
         ram,
         usable,
@@ -121,6 +137,7 @@ pub unsafe fn probe_boot_info(dtb_start: usize) -> BootInfo {
         rodata,
         writable,
         timebase_hz,
+        virtio_mmio,
     }
 }
 
