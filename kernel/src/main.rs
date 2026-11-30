@@ -11,6 +11,7 @@ use alloc::{
 };
 use focos_kernel::block::{BLOCK_SIZE, BlockDevice, BlockError};
 use focos_kernel::drivers::virtio_blk::VirtIOBlock;
+use focos_kernel::fs::{Ext4Fs, FsError};
 use focos_kernel::process::{self, BootVolume, ProgramFiles};
 use focos_kernel::{hal, mm, platform};
 
@@ -119,8 +120,71 @@ extern "C" fn kernel_main(_hart_id: usize, dtb_start: usize) -> ! {
                 blk.read_block(2, &mut superblock)
                     .expect("root disk read failed");
                 if superblock[56..58] == [0x53, 0xef] {
-                    let root = BootVolume::mount(blk).expect("Ext4 boot volume mount failed");
-                    run_init(&root, &boot.bootargs, boot.timebase_hz);
+                    if boot
+                        .bootargs
+                        .split_whitespace()
+                        .take_while(|word| *word != "--")
+                        .any(|s| s == "focos.ext4-smoke")
+                    {
+                        let mut fs = Ext4Fs::mount(blk).expect("ext4 mount failed");
+                        // 仅当存在专用测试标记文件时执行可写验收，避免修改真实比赛镜像。
+                        if fs.resolve_path("/.focos_ext4_test", true).is_ok() {
+                            let seed = fs
+                                .read_file_all("/seed.txt")
+                                .expect("ext4 read /seed.txt failed");
+                            assert_eq!(seed, b"FOCOS_EXT4_SEED_V1\n");
+
+                            let root = fs.root_inode();
+                            let out = fs
+                                .create_dir(root, "out", 0o755)
+                                .expect("ext4 mkdir /out failed");
+                            let mut payload = Vec::with_capacity(8192);
+                            for i in 0..8192usize {
+                                payload.push(((i * 11 + 5) & 0xff) as u8);
+                            }
+                            fs.write_file_all("/out/hello.txt", &payload)
+                                .expect("ext4 write /out/hello.txt failed");
+                            assert_eq!(
+                                fs.read_file_all("/out/hello.txt")
+                                    .expect("ext4 readback failed"),
+                                payload
+                            );
+
+                            fs.create_symlink(out.ino, "link.txt", "/out/hello.txt")
+                                .expect("ext4 symlink failed");
+                            assert_eq!(
+                                fs.read_file_all("/out/link.txt")
+                                    .expect("ext4 read symlink failed"),
+                                payload
+                            );
+
+                            fs.rename(out.ino, "hello.txt", out.ino, "renamed.txt")
+                                .expect("ext4 rename failed");
+                            assert_eq!(
+                                fs.resolve_path("/out/hello.txt", false),
+                                Err(FsError::NotFound)
+                            );
+
+                            fs.write_file_all("/out/temp.txt", b"remove-me")
+                                .expect("ext4 write temp failed");
+                            let removed = fs
+                                .unlink(out.ino, "temp.txt")
+                                .expect("ext4 unlink temp failed");
+                            if removed.requires_reap() {
+                                fs.reap_unlinked(removed.ino)
+                                    .expect("ext4 reap temp failed");
+                            }
+
+                            fs.sync().expect("ext4 sync failed");
+                            fs.unmount().expect("ext4 unmount failed");
+                            hal::console_write("FOCOS_EXT4_OK\n");
+                        } else {
+                            fs.unmount().expect("ext4 unmount failed");
+                        }
+                    } else {
+                        let root = BootVolume::mount(blk).expect("Ext4 boot volume mount failed");
+                        run_init(&root, &boot.bootargs, boot.timebase_hz);
+                    }
                 }
             }
         }
