@@ -9,6 +9,7 @@ bitflags = "2.6"
 buddy_system_allocator = { version = "0.9", default-features = false, features = ["use_spin"] }
 fdt = "0.1"
 spin = "0.9"
+virtio-drivers = "0.7.5"
 
 [[bin]]
 name = "focos-kernel"
