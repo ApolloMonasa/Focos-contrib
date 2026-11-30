@@ -1,9 +1,6 @@
-//! 板级统一入口；构建脚本选择板型，开发机仅编译布局测试。
+//! 板级抽象入口。
 
-#[cfg(any(focos_platform = "qemu_riscv64", test))]
-mod qemu_riscv64;
+pub mod qemu_riscv64;
 
-#[cfg(any(focos_platform = "qemu_riscv64", test))]
-pub use qemu_riscv64::{MemoryInitError, user_address_range};
 #[cfg(focos_platform = "qemu_riscv64")]
-pub use qemu_riscv64::{boot_page_allocator, kernel_layout};
+pub use qemu_riscv64::{BootInfo, probe_boot_info};

@@ -1,85 +1,65 @@
 #![no_std]
 #![no_main]
 
-use focos_kernel::hal;
+extern crate alloc;
+
+use alloc::vec::Vec;
+use focos_kernel::{hal, mm, platform};
 
 #[cfg(not(target_arch = "riscv64"))]
-compile_error!("BOOT-001 currently supports only RISC-V; LoongArch is a future milestone");
+compile_error!("FocOS currently supports only riscv64; LoongArch is a future milestone");
 
-/// 接收固件参数，验收真实页、中断状态和内核分页，持有基础页表至关机。
+/// 内核早期启动入口：初始化堆、解析 DTB 动态内存、初始化 O(1) 页帧分配与 Sv39 页表。
 #[unsafe(no_mangle)]
 extern "C" fn kernel_main(_hart_id: usize, dtb_start: usize) -> ! {
-    // SAFETY: entry.S 只让启动 hart 进入，已关闭中断与分页，a1 保留固件的 DTB 地址。
-    // 这是唯一初始化点，当前 QEMU 配置遵循 MM-002，返回后不再创建同区间分配器。
-    let (range, mut allocator) = unsafe { focos_kernel::platform::boot_page_allocator(dtb_start) }
-        .unwrap_or_else(|error| panic!("memory initialization failed: {error:?}"));
+    // SAFETY: 单核启动早期初始化全局静态堆，仅调用一次。
+    unsafe { mm::init_heap() };
+
+    // SAFETY: entry.S 保持 a1 为 OpenSBI 传入的设备树地址，当前恒等访问有效。
+    let boot = unsafe { platform::probe_boot_info(dtb_start) };
     hal::console_write_fmt(format_args!(
-        "FocOS memory: [{:#x}, {:#x})\n",
-        range.start, range.end,
+        "FocOS RAM: [{:#x}, {:#x}) ({} MiB), usable: [{:#x}, {:#x}), timebase: {} Hz\n",
+        boot.ram.start,
+        boot.ram.end,
+        (boot.ram.end - boot.ram.start) / (1024 * 1024),
+        boot.usable.start,
+        boot.usable.end,
+        boot.timebase_hz,
     ));
-    // SAFETY: 板级实现已将固件、内核镜像、启动栈、分配标记和设备树排除在可分配范围外。
-    // entry.S 已将分页控制寄存器 satp 设为 Bare（地址翻译关闭），此处尚未启用分页，
-    // 因而代码使用的地址就是物理地址。按 MM-002 的 128 MiB 配置，可分配页均位于
-    // QEMU virt 的普通内存（DRAM）区间 [0x80000000, 0x88000000)，
-    // 不属于设备寄存器所在的内存映射 I/O（MMIO）地址。因此写入测试图样只改变这些页的内容，
-    // 不会覆盖保留区或触发设备操作，随后可从同一物理页读回。
-    // 启动流程独占分配器，自检归还页后不保留引用，也没有其他内核任务访问这些页。
-    unsafe { focos_kernel::mm::boot_check::check_pages(&mut allocator) }
-        .unwrap_or_else(|error| panic!("memory self-test failed: {error:?}"));
-    hal::console_write("FOCOS_MM_OK\n");
-    // SAFETY: entry.S 已清零当前 hart 的 sie；此处仍由启动流程独占当前 hart，
-    // 尚未安装或启用中断源，前面的页分配与内存自检也未修改 sie。
-    unsafe { hal::check_local_irq_state() }
-        .unwrap_or_else(|error| panic!("local IRQ state check failed: {error:?}"));
-    hal::console_write("FOCOS_IRQ_OK\n");
-    let layout = focos_kernel::platform::kernel_layout(range);
-    hal::console_write_fmt(format_args!("FocOS VM layout: {layout:?}\n"));
-    let live = focos_kernel::mm::vm_check::PageCount::default();
-    // SAFETY: MM-002 的唯一分配器管理独占 RAM；该范围在 Bare 和基础页表中恒等可访问。
-    let mut physical_memory = unsafe { focos_kernel::mm::IdentityMemory::new(allocator) };
-    let mut memory = focos_kernel::mm::vm_check::ObservedMemory::new(&mut physical_memory, &live);
-    // SAFETY: 仅启动 hart，IRQ 状态自检已恢复 SIE=0，当前仍是 Bare。
-    let mut arch = unsafe { hal::init_vm_arch() }
-        .unwrap_or_else(|error| panic!("VM CPU initialization failed: {error:?}"));
-    // SAFETY: 布局来自实际链接符号；单核关中断，计数对应此唯一服务。
-    // 回调在基础页表建好后安装异常入口；最终空间及探针均持有至关机。
-    let (address_space, mut fault_probe) = unsafe {
-        focos_kernel::mm::vm_check::check_paging(
-            &mut memory,
-            &mut arch,
-            layout,
-            &live,
-            hal::probe_return_code(),
-            || hal::install_fault_probe(),
-            hal::console_write,
-        )
+
+    mm::init_frame_allocator(
+        mm::PhysAddr(boot.usable.start),
+        mm::PhysAddr(boot.usable.end),
+    );
+
+    // SAFETY: 单核关中断，按实际链接段与 DTB RAM 上界建立内核 Sv39 页表并激活。
+    let root_ppn =
+        unsafe { mm::init_kernel_paging(boot.code, boot.rodata, boot.writable, boot.ram.end) };
+
+    // 轻量底座冒烟：验证堆、O(1) 页帧回收与 Sv39 地址翻译。
+    let frames_before = mm::available_frames();
+    {
+        let mut v = Vec::new();
+        for i in 0..64usize {
+            v.push(i);
+        }
+        assert_eq!(v.iter().sum::<usize>(), 63 * 64 / 2);
+
+        let f1 = mm::alloc_frame().expect("alloc frame failed");
+        let f2 = mm::alloc_frame().expect("alloc second frame failed");
+        assert_ne!(f1.ppn, f2.ppn);
+        let (pa, flags) = mm::translate_kernel_va(mm::VirtAddr(f1.ppn.start_addr().0))
+            .expect("kernel identity translation missing");
+        assert_eq!(pa, f1.ppn.start_addr());
+        assert!(flags.contains(mm::PTEFlags::R | mm::PTEFlags::W));
     }
-    .unwrap_or_else(|error| panic!("paging self-test failed: {error:?}"));
+    assert_eq!(mm::available_frames(), frames_before);
+
     hal::console_write_fmt(format_args!(
-        "FocOS VM retained table pages: {}\n",
-        live.get()
+        "FocOS Sv39 active: root={:#x}, free_frames={}\n",
+        root_ppn.start_addr().0,
+        frames_before,
     ));
-    hal::console_write("FOCOS_VM_OK\n");
-    let kernel = address_space
-        .into_kernel_base(focos_kernel::platform::user_address_range())
-        .unwrap_or_else(|(error, _)| panic!("active kernel handoff: {error:?}"));
-    // SAFETY: 继续使用同一启动核、计数器、分配服务和同步入口；基础根持续活动。
-    unsafe {
-        focos_kernel::mm::user_vm_check::check_user_paging(
-            &kernel,
-            &mut memory,
-            &mut arch,
-            &mut fault_probe,
-            &live,
-            hal::probe_return_code(),
-            hal::console_write,
-        )
-    };
-    hal::console_write_fmt(format_args!(
-        "FocOS USER VM retained table pages: {}\n",
-        live.get()
-    ));
-    hal::console_write("FOCOS_USER_VM_CLEAN_OK\nFOCOS_USER_VM_OK\n");
     hal::console_write("FocOS: early S-mode boot\nFOCOS_BOOT_OK\n");
     hal::shutdown(false)
 }

@@ -95,23 +95,3 @@ unsafe fn restore_local_irqs(saved: usize) {
         }
     }
 }
-
-/// 仅供启动自检切换 SIE 初始状态；不用于生产临界区。
-///
-/// # Safety
-/// `enabled = true` 只能在尚未启用任何中断源时调用；`enabled = false`
-/// 只清除 SIE，可在任何上下文调用。
-#[inline]
-pub(super) unsafe fn set_local_irqs_enabled(enabled: bool) {
-    if enabled {
-        // SAFETY: 只置位 SIE；调用前提保证没有可触发的已启用中断源。
-        unsafe {
-            asm!("csrsi sstatus, 2", options(nomem, nostack));
-        }
-    } else {
-        // SAFETY: 只清零 SIE。
-        unsafe {
-            asm!("csrci sstatus, 2", options(nomem, nostack));
-        }
-    }
-}

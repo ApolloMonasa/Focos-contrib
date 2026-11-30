@@ -1,107 +1,115 @@
-//! MM-001：物理页分配与回收。
-//!
-//! 页分配器只管理页地址与占用状态，不访问物理内存；`boot_check` 提供启动时的页读写检查。
+//! FocOS 内存管理：内核堆、O(1) 物理页帧分配与简洁 Sv39 页表。
 
-pub mod boot_check;
-pub mod user_vm_check;
-pub(crate) mod vm;
-pub mod vm_check;
-pub use vm::*;
+pub mod address;
+pub mod frame;
+pub mod heap;
+pub mod page_table;
 
-/// 每个物理页的大小，单位为字节。
-pub(crate) const PAGE_SIZE: usize = 4096;
+pub use address::{
+    HUGE_PAGE_1G, HUGE_PAGE_2M, KERNEL_MMIO_OFFSET, PAGE_SIZE, PhysAddr, PhysPageNum, VirtAddr,
+    VirtPageNum,
+};
+pub use frame::{FrameTracker, alloc_frame, alloc_frames, available_frames, init_frame_allocator};
+pub use heap::init_heap;
+pub use page_table::{PTEFlags, PageTable, PageTableEntry, UserCopyError};
 
-/// 页分配器初始化、分配或回收失败的原因。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PageAllocError {
-    /// 地址范围反向，或任一边界未按 4096 字节对齐。
-    InvalidRange,
-    /// 调用者提供的标记数少于管理范围内的页数。
-    MetadataTooSmall,
-    /// 当前没有空闲页。
-    OutOfMemory,
-    /// 释放地址不对齐，或不在管理范围内。
-    InvalidAddress,
-    /// 待释放的页当前未被分配。
-    NotAllocated,
-}
+#[cfg(target_arch = "riscv64")]
+use spin::Mutex;
 
-/// 管理 `[start, end)` 内的 4096 字节物理页，支持分配、回收和复用。
+#[cfg(target_arch = "riscv64")]
+static KERNEL_PAGE_TABLE: Mutex<Option<PageTable>> = Mutex::new(None);
+
+/// 构建并激活内核 Sv39 页表：
+/// - 内核 `.text` / `.rodata` / `.data+.bss` 按 4 KiB 精细权限恒等映射；
+/// - 剩余可用 RAM 使用 2 MiB 大页 + 边界 4 KiB 恒等映射（兼容 128 MiB / 1 GiB+）；
+/// - 低 1 GiB MMIO 区间映射到 `KERNEL_MMIO_OFFSET`（不占用户态低地址槽位）。
 ///
-/// 返回空闲页的页首地址，检查耗尽和非法释放；不访问或清零页内容。
-pub struct PageAllocator<'a> {
-    /// 管理范围的起始地址，按页对齐。
-    start: usize,
-    /// 管理范围的结束地址，按页对齐且不包含在范围内。
-    end: usize,
-    /// 每页一个占用标记（`true` 为已分配），仅覆盖管理范围。
-    used: &'a mut [bool],
+/// # Safety
+/// 仅在早期单核关中断阶段调用一次，且各段边界须与链接脚本和 DTB 物理 RAM 匹配。
+#[cfg(target_arch = "riscv64")]
+pub unsafe fn init_kernel_paging(
+    code: core::ops::Range<usize>,
+    rodata: core::ops::Range<usize>,
+    writable: core::ops::Range<usize>,
+    ram_end: usize,
+) -> PhysPageNum {
+    let mut pt = PageTable::new().expect("failed to allocate kernel root page table");
+
+    map_identity_4k(&mut pt, code.start, code.end, PTEFlags::R | PTEFlags::X);
+    map_identity_4k(&mut pt, rodata.start, rodata.end, PTEFlags::R);
+    map_identity_4k(
+        &mut pt,
+        writable.start,
+        writable.end,
+        PTEFlags::R | PTEFlags::W,
+    );
+    map_identity_fast(&mut pt, writable.end, ram_end, PTEFlags::R | PTEFlags::W);
+
+    // 映射低 1 GiB MMIO（UART / PLIC / CLINT / VirtIO）到高地址，保留用户低地址空间干净。
+    assert!(pt.map_huge_1g(
+        VirtAddr(KERNEL_MMIO_OFFSET).floor(),
+        PhysAddr(0).floor(),
+        PTEFlags::R | PTEFlags::W,
+    ));
+
+    let root_ppn = pt.root_ppn();
+    // SAFETY: 当前代码、栈与数据段均已恒等映射。
+    unsafe { pt.activate() };
+    *KERNEL_PAGE_TABLE.lock() = Some(pt);
+    root_ppn
 }
 
-impl<'a> PageAllocator<'a> {
-    /// 创建页分配器，将 `[start, end)` 内的页标记为空闲。
-    ///
-    /// # 参数
-    /// - `start`、`end`：均须按页对齐，且 `start <= end`；允许空范围。
-    /// - `used`：调用者提供的页状态存储，每页一个标记，长度至少为总页数。
-    ///
-    /// # 返回与错误
-    /// 成功时只将管理范围需要的标记设为空闲，多余标记不变。
-    /// 先检查范围，再检查容量，分别返回 [`PageAllocError::InvalidRange`]
-    /// 或 [`PageAllocError::MetadataTooSmall`]；失败不修改标记。
-    pub fn new(start: usize, end: usize, used: &'a mut [bool]) -> Result<Self, PageAllocError> {
-        if start > end || !start.is_multiple_of(PAGE_SIZE) || !end.is_multiple_of(PAGE_SIZE) {
-            return Err(PageAllocError::InvalidRange);
-        }
+/// 获取已激活内核页表的根页号（供创建用户页表共享内核槽位）。
+#[cfg(target_arch = "riscv64")]
+pub fn kernel_root_ppn() -> PhysPageNum {
+    KERNEL_PAGE_TABLE
+        .lock()
+        .as_ref()
+        .expect("kernel paging not initialized")
+        .root_ppn()
+}
 
-        // 先排除反向范围，再相减，避免无符号整数下溢。
-        let page_count = (end - start) / PAGE_SIZE;
-        if used.len() < page_count {
-            return Err(PageAllocError::MetadataTooSmall);
-        }
+/// 在内核页表中翻译虚拟地址（用于调试或冒烟检查）。
+#[cfg(target_arch = "riscv64")]
+pub fn translate_kernel_va(va: VirtAddr) -> Option<(PhysAddr, PTEFlags)> {
+    KERNEL_PAGE_TABLE
+        .lock()
+        .as_ref()
+        .and_then(|pt| pt.translate_va(va))
+}
 
-        // 全部校验通过后才修改标记，保证错误返回时调用者的数据不变。
-        let used = &mut used[..page_count];
-        used.fill(false);
-        Ok(Self { start, end, used })
-    }
-
-    /// 返回一个范围内、按页对齐且当前未占用的页首地址，并标记为已分配。
-    ///
-    /// 不约定分配顺序；耗尽返回 [`PageAllocError::OutOfMemory`]，状态不变。
-    pub fn alloc(&mut self) -> Result<usize, PageAllocError> {
-        let index = self
-            .used
-            .iter()
-            .position(|&used| !used)
-            .ok_or(PageAllocError::OutOfMemory)?;
-
-        // new 已将标记裁剪到总页数，地址计算始终落在 [start, end) 内，不会溢出。
-        let addr = self.start + index * PAGE_SIZE;
-        self.used[index] = true;
-        Ok(addr)
-    }
-
-    /// 归还本分配器中当前已分配的页，调用者须确保该页已不再使用。
-    ///
-    /// `addr` 必须为页首地址。先检查地址，再检查分配状态，分别返回
-    /// [`PageAllocError::InvalidAddress`] 或 [`PageAllocError::NotAllocated`]。
-    /// 失败不修改状态；成功后允许再次分配该页。
-    pub fn dealloc(&mut self, addr: usize) -> Result<(), PageAllocError> {
-        if !addr.is_multiple_of(PAGE_SIZE) || addr < self.start || addr >= self.end {
-            return Err(PageAllocError::InvalidAddress);
-        }
-
-        // 先检查地址，再相减和索引，避免下溢或访问管理范围外的标记。
-        let index = (addr - self.start) / PAGE_SIZE;
-        if !self.used[index] {
-            return Err(PageAllocError::NotAllocated);
-        }
-
-        self.used[index] = false;
-        Ok(())
+#[cfg(target_arch = "riscv64")]
+fn map_identity_4k(pt: &mut PageTable, start: usize, end: usize, flags: PTEFlags) {
+    let mut addr = start & !(PAGE_SIZE - 1);
+    let end = end.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+    while addr < end {
+        let vpn = VirtAddr(addr).floor();
+        let ppn = PhysAddr(addr).floor();
+        assert!(
+            pt.map(vpn, ppn, flags),
+            "map_identity_4k failed at {addr:#x}"
+        );
+        addr += PAGE_SIZE;
     }
 }
 
-#[cfg(test)]
-mod tests;
+#[cfg(target_arch = "riscv64")]
+fn map_identity_fast(pt: &mut PageTable, start: usize, end: usize, flags: PTEFlags) {
+    let mut addr = start & !(PAGE_SIZE - 1);
+    let end = end.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+    while addr < end {
+        if addr.is_multiple_of(HUGE_PAGE_2M) && addr + HUGE_PAGE_2M <= end {
+            assert!(
+                pt.map_huge_2m(VirtAddr(addr).floor(), PhysAddr(addr).floor(), flags),
+                "map_huge_2m failed at {addr:#x}"
+            );
+            addr += HUGE_PAGE_2M;
+        } else {
+            assert!(
+                pt.map(VirtAddr(addr).floor(), PhysAddr(addr).floor(), flags),
+                "map_identity_fast 4k failed at {addr:#x}"
+            );
+            addr += PAGE_SIZE;
+        }
+    }
+}
