@@ -224,7 +224,9 @@ extern "C" fn kernel_main(_hart_id: usize, dtb_start: usize) -> ! {
                                 Arc::new(MutexBlockDevice::new(blk2, ro2));
                             dev_blocks.push(("vdb".to_string(), dev2.clone()));
                             let vda2 = probe_mbr_partition(&dev2, 1)
-                                .unwrap_or(None)
+                                .ok()
+                                .flatten()
+                                .or_else(|| probe_mbr_partition(&dev2, 0).ok().flatten())
                                 .unwrap_or(dev2);
                             dev_blocks.push(("vda2".to_string(), vda2));
                         } else {

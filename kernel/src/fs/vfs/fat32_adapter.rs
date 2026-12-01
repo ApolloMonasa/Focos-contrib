@@ -100,6 +100,13 @@ impl<D: BlockDevice + Send + 'static> Filesystem for Fat32Filesystem<D> {
         self.inner.lock().write_at(ino, offset, data)
     }
 
+    fn append_at(&self, ino: u64, data: &[u8]) -> Result<(u64, usize), FsError> {
+        let mut fs = self.inner.lock();
+        let end = fs.stat(ino)?.size;
+        let n = fs.write_at(ino, end, data)?;
+        Ok((end.saturating_add(n as u64), n))
+    }
+
     fn truncate(&self, ino: u64, size: u64) -> Result<(), FsError> {
         self.inner.lock().truncate(ino, size)
     }

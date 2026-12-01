@@ -814,6 +814,9 @@ fn check_vfat_mount() {
     assert_eq!(umount_call(c"/no_such_dir", 0), -2);
 
     // 正常挂载、重复挂载拒绝、statfs、LFN 与跨簇读写、busy 卸载拒绝、卸载与只读重挂载校验。
+    // 兼容 BusyBox mount 默认传入的 MS_SILENT (0x8000)。
+    assert_eq!(mount_call(c"/dev/vda2", c"/vfat_mnt", c"vfat", 0x8000), 0);
+    assert_eq!(umount_call(c"/vfat_mnt", 0), 0);
     assert_eq!(mount_call(c"/dev/vda2", c"/vfat_mnt", c"vfat", 0), 0);
     assert_eq!(mount_call(c"/dev/vda2", c"/vfat_other", c"vfat", 0), -16);
     let mut stats = [0u64; 15];
@@ -857,8 +860,11 @@ fn check_vfat_mount() {
     assert_eq!(call(57, fd, 0, 0), 0);
     assert_eq!(umount_call(c"/vfat_mnt", 0), 0);
 
-    // 只读重挂载并读回之前写入的字节。
-    assert_eq!(mount_call(c"/dev/vda2", c"/vfat_mnt", c"vfat", 1), 0);
+    // 只读重挂载（带 MS_MGC_VAL | MS_SILENT | MS_RDONLY）并读回之前写入的字节。
+    assert_eq!(
+        mount_call(c"/dev/vda2", c"/vfat_mnt", c"vfat", 0xc0ed_8001),
+        0
+    );
     assert_eq!(
         syscall(
             56,

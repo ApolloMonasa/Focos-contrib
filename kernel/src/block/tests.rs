@@ -258,4 +258,23 @@ fn sparse_and_partition_block_devices_enforce_bounds_and_sharing() {
         Err(BlockError::OutOfBounds)
     );
     assert!(PartitionBlockDevice::new(shared, 60, 10).is_err());
+
+    // 单分区 MBR（仅第 1 分区 part_index=0 有效）应返回 None on 1、Some on 0。
+    let mut single_mbr = [0u8; BLOCK_SIZE];
+    single_mbr[510..512].copy_from_slice(&[0x55, 0xAA]);
+    single_mbr[446 + 4] = 0x0c;
+    single_mbr[446 + 8..446 + 12].copy_from_slice(&4u32.to_le_bytes());
+    single_mbr[446 + 12..446 + 16].copy_from_slice(&12u32.to_le_bytes());
+    let mut single_disk = SparseBlockDevice::new(32, 4);
+    single_disk.write_block(0, &single_mbr).unwrap();
+    let single_shared: Arc<dyn SharedBlockDevice> =
+        Arc::new(MutexBlockDevice::new(single_disk, false));
+    assert!(probe_mbr_partition(&single_shared, 1).unwrap().is_none());
+    assert_eq!(
+        probe_mbr_partition(&single_shared, 0)
+            .unwrap()
+            .unwrap()
+            .block_count(),
+        12
+    );
 }

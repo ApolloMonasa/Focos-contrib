@@ -1002,7 +1002,15 @@ fn mount_fs(
     data_ptr: usize,
 ) -> Result<()> {
     const MS_RDONLY: usize = 1;
-    const SUPPORTED_MOUNT_FLAGS: usize = MS_RDONLY;
+    const MS_SILENT: usize = 0x8000;
+    const MS_MGC_MSK: usize = 0xffff_0000;
+    const MS_MGC_VAL: usize = 0xc0ed_0000;
+    const SUPPORTED_MOUNT_FLAGS: usize = MS_RDONLY | MS_SILENT;
+    let flags = if (flags & MS_MGC_MSK) == MS_MGC_VAL {
+        flags & !MS_MGC_MSK
+    } else {
+        flags
+    };
     if flags & !SUPPORTED_MOUNT_FLAGS != 0 {
         return Err(EINVAL);
     }

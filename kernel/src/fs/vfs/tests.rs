@@ -267,6 +267,36 @@ fn vfs_mount_on_case_insensitive_fat32_matches_host_inode_for_all_aliases() {
     child.write(b"sfn").unwrap();
     drop(child);
     assert!(vfs.stat("/", "/fat/LongMountDir/child.txt", true).is_ok());
+
+    // 同一 inode 两个独立 O_APPEND FD 并发追加必须按同一锁内原子 EOF 顺序落盘。
+    let a1 = vfs
+        .open(
+            "/",
+            "/fat/LONGMO~1/append.txt",
+            OpenFlags::WRONLY | OpenFlags::CREAT | OpenFlags::APPEND,
+            0o644,
+        )
+        .unwrap();
+    let a2 = vfs
+        .open(
+            "/",
+            "/fat/LongMountDir/append.txt",
+            OpenFlags::WRONLY | OpenFlags::APPEND,
+            0o644,
+        )
+        .unwrap();
+    assert_eq!(a1.write(b"FIRST").unwrap(), 5);
+    assert_eq!(a2.write(b"SECOND").unwrap(), 6);
+    drop(a1);
+    drop(a2);
+    let r = vfs
+        .open("/", "/fat/LongMountDir/append.txt", OpenFlags::RDONLY, 0)
+        .unwrap();
+    let mut abuf = [0u8; 11];
+    assert_eq!(r.read(&mut abuf).unwrap(), 11);
+    assert_eq!(&abuf, b"FIRSTSECOND");
+    drop(r);
+
     vfs.umount_existing("/", "/fat/LONGMO~1", false).unwrap();
 
     vfs.umount("/fat").unwrap();
