@@ -120,6 +120,11 @@ impl VirtIOBlock {
         None
     }
 
+    /// 返回底层 VirtIO 块设备是否为只读（`VIRTIO_BLK_F_RO`）。
+    pub fn is_read_only(&self) -> bool {
+        self.inner.readonly()
+    }
+
     /// 以 `time` CSR 做有界等待，直到目标 `token` 出现在 used ring 或超时。
     fn wait_token(&mut self, token: u16) -> Result<(), BlockError> {
         let start = hal::read_time();

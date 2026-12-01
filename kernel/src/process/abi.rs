@@ -6,6 +6,15 @@ pub mod nr {
     pub const FCNTL: usize = 25;
     pub const IOCTL: usize = 29;
     pub const MKDIRAT: usize = 34;
+    pub const UNLINKAT: usize = 35;
+    pub const SYMLINKAT: usize = 36;
+    pub const LINKAT: usize = 37;
+    pub const RENAMEAT: usize = 38;
+    pub const UMOUNT2: usize = 39;
+    pub const MOUNT: usize = 40;
+    pub const STATFS: usize = 43;
+    pub const FSTATFS: usize = 44;
+    pub const FTRUNCATE: usize = 46;
     pub const FACCESSAT: usize = 48;
     pub const CHDIR: usize = 49;
     pub const OPENAT: usize = 56;
@@ -19,8 +28,13 @@ pub mod nr {
     pub const WRITEV: usize = 66;
     pub const PSELECT6: usize = 72;
     pub const PPOLL: usize = 73;
+    pub const READLINKAT: usize = 78;
     pub const NEWFSTATAT: usize = 79;
     pub const FSTAT: usize = 80;
+    pub const SYNC: usize = 81;
+    pub const FSYNC: usize = 82;
+    pub const FDATASYNC: usize = 83;
+    pub const UTIMENSAT: usize = 88;
     pub const EXIT: usize = 93;
     pub const EXIT_GROUP: usize = 94;
     pub const SET_TID_ADDRESS: usize = 96;
@@ -49,6 +63,7 @@ pub mod nr {
     pub const MMAP: usize = 222;
     pub const MPROTECT: usize = 226;
     pub const WAIT4: usize = 260;
+    pub const RENAMEAT2: usize = 276;
     pub const GETRANDOM: usize = 278;
     pub const STATX: usize = 291;
     pub const FACCESSAT2: usize = 439;
@@ -65,7 +80,9 @@ pub const WALL: u32 = 0x4000_0000;
 pub const WCLONE: u32 = 0x8000_0000;
 
 pub const MAP_TYPE: usize = 0x0f;
+pub const MAP_SHARED: usize = 1;
 pub const MAP_PRIVATE: usize = 2;
+pub const MAP_FIXED: usize = 0x10;
 pub const MAP_ANONYMOUS: usize = 0x20;
 pub const MAP_NORESERVE: usize = 0x4000;
 pub const MAP_STACK: usize = 0x20000;

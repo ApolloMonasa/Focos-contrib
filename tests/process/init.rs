@@ -650,7 +650,8 @@ extern "C" fn start(stack: *const usize) -> ! {
         0
     );
     let mask = u32::from_le_bytes(stat[..4].try_into().unwrap());
-    assert!(mask & 0x200 != 0 && mask & 0x100 == 0);
+    assert!(mask & 0x200 != 0 && mask & 0x100 != 0);
+    assert!(u64::from_le_bytes(stat[32..40].try_into().unwrap()) > 0);
     assert_eq!(u64::from_le_bytes(stat[40..48].try_into().unwrap()), 2);
     let mut private = 19u8;
     let child = fork();

@@ -70,6 +70,24 @@ impl OpenFileDescription {
         *self.offset.lock()
     }
 
+    pub fn abs_path(&self) -> &str {
+        &self.abs_path
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.fs.is_read_only()
+    }
+
+    pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        if !self.readable() {
+            return Err(FsError::BadFd);
+        }
+        if self.kind == NodeKind::Directory {
+            return Err(FsError::IsADirectory);
+        }
+        self.fs.read_at(self.ino, offset, buf)
+    }
+
     fn readable(&self) -> bool {
         !self.flags.contains(OpenFlags::WRONLY) || self.flags.contains(OpenFlags::RDWR)
     }

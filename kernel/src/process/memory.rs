@@ -598,6 +598,80 @@ impl Memory {
         Ok(addr)
     }
 
+    pub fn map_file(
+        &mut self,
+        hint: usize,
+        len: usize,
+        prot: usize,
+        fixed: bool,
+        file: &super::fd::OpenFile,
+        offset: u64,
+    ) -> Result<usize> {
+        if prot & 6 == 6 {
+            return Err(EACCES);
+        }
+        if len == 0 || prot & !7 != 0 || !offset.is_multiple_of(PAGE_SIZE as u64) {
+            return Err(EINVAL);
+        }
+        let aligned = len.checked_next_multiple_of(PAGE_SIZE).ok_or(ENOMEM)?;
+        let addr = if fixed {
+            if !hint.is_multiple_of(PAGE_SIZE)
+                || hint < USER_MIN
+                || hint.checked_add(aligned).is_none_or(|end| end > MMAP_END)
+            {
+                return Err(EINVAL);
+            }
+            self.release(hint..hint + aligned);
+            let mut flags = Flags::empty();
+            if prot & 3 != 0 {
+                flags |= Flags::R;
+            }
+            if prot & 2 != 0 {
+                flags |= Flags::W;
+            }
+            if prot & 4 != 0 {
+                flags |= Flags::X;
+            }
+            self.allocate(hint..hint + aligned, flags)?;
+            hint
+        } else {
+            self.anonymous(hint, len, prot)?
+        };
+        let mut done = 0usize;
+        while done < len {
+            let vpn = VirtAddr(addr + done).floor();
+            let i = self.index(vpn).map_err(|_| ENOMEM)?;
+            let chunk = (len - done).min(PAGE_SIZE);
+            // SAFETY: 刚分配的独占用户页，填充文件映射内容（未覆盖部分保持为 0）。
+            let dest = unsafe { self.pages[i].frame.ppn.as_bytes_mut() };
+            let mut page_read = 0usize;
+            while page_read < chunk {
+                let n = match file.read_at(
+                    offset.saturating_add((done + page_read) as u64),
+                    &mut dest[page_read..chunk],
+                ) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        self.release(addr..addr + aligned);
+                        return Err(e);
+                    }
+                };
+                if n == 0 {
+                    done = len;
+                    break;
+                }
+                page_read += n;
+            }
+            if done < len {
+                done += chunk;
+            }
+        }
+        if prot & 4 != 0 {
+            crate::hal::sync_instruction_cache();
+        }
+        Ok(addr)
+    }
+
     pub fn munmap(&mut self, addr: usize, len: usize) -> Result<()> {
         let end = addr
             .checked_add(len)

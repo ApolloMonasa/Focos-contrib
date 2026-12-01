@@ -14,10 +14,10 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use focos_kernel::block::{BLOCK_SIZE, BlockDevice, BlockError};
 use focos_kernel::drivers::virtio_blk::VirtIOBlock;
 use focos_kernel::fs::{
-    DevFs, Ext4Filesystem, Ext4Fs, FsClock, FsError, NullConsole, OpenFlags, ProcFs,
+    ConsoleIo, DevFs, Ext4Filesystem, Ext4Fs, FsClock, FsError, NullConsole, OpenFlags, ProcFs,
     ProcStateProvider, Vfs,
 };
-use focos_kernel::process::{self, BootVolume, ProgramFiles};
+use focos_kernel::process::{self, CountingBlockDevice, ProgramFiles, VfsVolume};
 use focos_kernel::{hal, mm, platform};
 
 static BOOT_TIMEBASE_HZ: AtomicU64 = AtomicU64::new(0);
@@ -34,6 +34,30 @@ fn kernel_fs_timespec() -> (i64, u32) {
         }
     });
     ((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as u32)
+}
+
+struct KernelConsole;
+
+impl ConsoleIo for KernelConsole {
+    fn read(&self, buf: &mut [u8]) -> Result<usize, FsError> {
+        let mut n = 0;
+        for out in buf.iter_mut() {
+            let Some(byte) = hal::console_try_read() else {
+                break;
+            };
+            *out = if byte == b'\r' { b'\n' } else { byte };
+            n += 1;
+            if *out == b'\n' {
+                break;
+            }
+        }
+        Ok(n)
+    }
+
+    fn write(&self, data: &[u8]) -> Result<usize, FsError> {
+        hal::console_write_bytes(data);
+        Ok(data.len())
+    }
 }
 
 struct KernelProcProvider {
@@ -166,8 +190,34 @@ extern "C" fn kernel_main(_hart_id: usize, dtb_start: usize) -> ! {
                     {
                         run_ext4_smoke(blk, (boot.ram.end - boot.ram.start) / 1024);
                     } else {
-                        let root = BootVolume::mount(blk).expect("Ext4 boot volume mount failed");
+                        let read_only = blk.is_read_only();
+                        let sectors_read = Arc::new(AtomicU64::new(0));
+                        let counted = CountingBlockDevice::new(blk, sectors_read.clone());
+                        let root_fs = Arc::new(Ext4Filesystem::new(
+                            Ext4Fs::mount_with_clock(
+                                counted,
+                                FsClock::new(kernel_fs_timespec),
+                                read_only,
+                            )
+                            .expect("Ext4 root filesystem mount failed"),
+                        ));
+                        let vfs = Vfs::new(root_fs.clone());
+                        vfs.mount("/dev", Arc::new(DevFs::new(Arc::new(KernelConsole))))
+                            .expect("mount /dev failed");
+                        vfs.mount(
+                            "/proc",
+                            Arc::new(ProcFs::new(Arc::new(KernelProcProvider {
+                                vfs: vfs.clone(),
+                                total_kib: ((boot.ram.end - boot.ram.start) / 1024) as u64,
+                            }))),
+                        )
+                        .expect("mount /proc failed");
+                        let root = VfsVolume::new(vfs.clone(), sectors_read);
                         run_init(&root, &boot.bootargs, boot.timebase_hz);
+                        if !read_only {
+                            vfs.sync_all().expect("vfs sync failed");
+                        }
+                        root_fs.unmount().expect("ext4 unmount failed");
                     }
                 }
             }
@@ -211,7 +261,7 @@ fn boot_words(input: &str) -> Vec<String> {
     words
 }
 
-fn run_init(root: &BootVolume, bootargs: &str, frequency: u64) {
+fn run_init(root: &VfsVolume, bootargs: &str, frequency: u64) {
     let words = boot_words(bootargs);
     let mut parts = words.splitn(2, |word| word == "--");
     let options = parts.next().unwrap_or_default();

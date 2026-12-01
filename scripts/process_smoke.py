@@ -21,40 +21,54 @@ JUDGE_SHA = {
 }
 
 
-def run_qemu(disk, bootargs, memory, log_name, verify, result_text, *, dtb=None, deadlock=False):
-    cmd = [
-        "qemu-system-riscv64", "-machine", "virt", "-bios", "default",
-        "-m", memory, "-smp", "1", "-nographic", "-no-reboot", "-append", bootargs,
-        "-drive", f"file={str(disk).replace(',', ',,')},format=raw,if=none,id=root,readonly=on",
-        "-device", "virtio-blk-device,drive=root", "-kernel", str(ELF),
-    ]
-    if dtb is not None:
-        cmd.extend(["-dtb", str(dtb)])
-    version = subprocess.check_output([cmd[0], "--version"], text=True).splitlines()[0]
-    log = EVIDENCE_DIR / log_name
+def run_qemu(disk, bootargs, memory, log_name, verify, result_text, *, dtb=None, deadlock=False, writable=False):
+    overlay_dir = tempfile.TemporaryDirectory(prefix="focos-overlay-") if writable else None
     try:
-        result = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, timeout=120, text=True, errors="replace")
-    except subprocess.TimeoutExpired as error:
-        write_log(log, version, cmd, (error.stdout or b"").decode(errors="replace"), "TIMEOUT")
-        raise SystemExit(f"FAIL: QEMU timed out; see {log}") from error
-    try:
-        lines = result.stdout.splitlines()
-        if deadlock:
-            # QEMU 的 SBI shutdown 可返回 0。此用例要求准确的诊断、errno 和失败关机。
-            if result.returncode < 0 or lines.count("FOCOS_PANIC") != 1 or "FOCOS_BOOT_OK" in lines:
-                raise ValueError("deadlock did not take the expected failure exit")
+        if writable:
+            overlay = Path(overlay_dir.name) / "overlay.qcow2"
+            subprocess.run(
+                ["qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw", "-b", str(disk), str(overlay)],
+                check=True,
+            )
+            drive_arg = f"file={str(overlay).replace(',', ',,')},format=qcow2,if=none,id=root"
         else:
-            validate_result(result.stdout, result.returncode)
-            if lines.count("FocOS init exit=0") != 1:
-                raise ValueError("PID 1 did not exit successfully")
-        verify(lines)
-    except ValueError as error:
-        write_log(log, version, cmd, result.stdout, f"FAIL: {error}")
-        raise SystemExit(f"FAIL: {error}; see {log}") from error
-    write_log(log, version, cmd, result.stdout, result_text)
-    print(f"{result_text}; log: {log}", flush=True)
-    return result.stdout
+            drive_arg = f"file={str(disk).replace(',', ',,')},format=raw,if=none,id=root,readonly=on"
+        cmd = [
+            "qemu-system-riscv64", "-machine", "virt", "-bios", "default",
+            "-m", memory, "-smp", "1", "-nographic", "-no-reboot", "-append", bootargs,
+            "-drive", drive_arg,
+            "-device", "virtio-blk-device,drive=root", "-kernel", str(ELF),
+        ]
+        if dtb is not None:
+            cmd.extend(["-dtb", str(dtb)])
+        version = subprocess.check_output([cmd[0], "--version"], text=True).splitlines()[0]
+        log = EVIDENCE_DIR / log_name
+        try:
+            result = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, timeout=120, text=True, errors="replace")
+        except subprocess.TimeoutExpired as error:
+            write_log(log, version, cmd, (error.stdout or b"").decode(errors="replace"), "TIMEOUT")
+            raise SystemExit(f"FAIL: QEMU timed out; see {log}") from error
+        try:
+            lines = result.stdout.splitlines()
+            if deadlock:
+                # QEMU 的 SBI shutdown 可返回 0。此用例要求准确的诊断、errno 和失败关机。
+                if result.returncode < 0 or lines.count("FOCOS_PANIC") != 1 or "FOCOS_BOOT_OK" in lines:
+                    raise ValueError("deadlock did not take the expected failure exit")
+            else:
+                validate_result(result.stdout, result.returncode)
+                if lines.count("FocOS init exit=0") != 1:
+                    raise ValueError("PID 1 did not exit successfully")
+            verify(lines)
+        except ValueError as error:
+            write_log(log, version, cmd, result.stdout, f"FAIL: {error}")
+            raise SystemExit(f"FAIL: {error}; see {log}") from error
+        write_log(log, version, cmd, result.stdout, result_text)
+        print(f"{result_text}; log: {log}", flush=True)
+        return result.stdout
+    finally:
+        if overlay_dir is not None:
+            overlay_dir.cleanup()
 
 
 def verify_processes(lines):
@@ -235,7 +249,8 @@ def run_image(image, judge_dir=None, groups=("basic",)):
     for suite in ("musl", "glibc"):
         args = f"init=/{suite}/busybox cwd=/{suite}/basic -- sh"
         run_qemu(image, f'{args} -c "{pipeline}"', "1G", f"shell-{suite}.log",
-                 verify_pipeline, f"PASS: BusyBox {suite} shell pipeline, image SHA256 {IMAGE_SHA}")
+                 verify_pipeline, f"PASS: BusyBox {suite} shell pipeline, image SHA256 {IMAGE_SHA}",
+                 writable=True)
         for group in groups:
             if group == "basic":
                 entry, check = f"{args} ./run-all.sh", verify_script_ran
@@ -243,7 +258,8 @@ def run_image(image, judge_dir=None, groups=("basic",)):
                 entry = f"init=/{suite}/busybox cwd=/{suite} -- sh ./{group}_testcode.sh"
                 check = partial(verify_group, group=group, suite=suite)
             output = run_qemu(image, entry, "1G", f"{group}-process-{suite}.log", check,
-                              f"Captured {suite} {group} cases, image SHA256 {IMAGE_SHA}")
+                              f"Captured {suite} {group} cases, image SHA256 {IMAGE_SHA}",
+                              writable=True)
             if judge_dir:
                 grade_group(output, judge_dir, group, suite)
 

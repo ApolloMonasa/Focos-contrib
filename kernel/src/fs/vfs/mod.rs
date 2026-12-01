@@ -17,7 +17,7 @@ use spin::Mutex;
 use crate::fs::error::FsError;
 pub use ext4_adapter::Ext4Filesystem;
 pub use fd::{FdTable, OpenFileDescription};
-pub use pseudo::{ConsoleIo, DevFs, NullConsole, ProcFs, ProcStateProvider};
+pub use pseudo::{ConsoleIo, DevFs, NullConsole, ProcFs, ProcStateProvider, TmpFs};
 
 const MAX_SYMLINK_DEPTH: usize = 40;
 
@@ -586,6 +586,17 @@ impl Vfs {
         Ok(self.resolve_existing(cwd, path, follow_last)?.meta)
     }
 
+    pub fn canonical_path(&self, cwd: &str, path: &str) -> Result<String, FsError> {
+        let _ns = self.inner.namespace_lock.lock();
+        Ok(self.resolve_existing(cwd, path, true)?.abs_path)
+    }
+
+    pub fn is_read_only(&self, cwd: &str, path: &str) -> Result<bool, FsError> {
+        let _ns = self.inner.namespace_lock.lock();
+        let node = self.resolve_existing(cwd, path, true)?;
+        Ok(node.fs.is_read_only() && node.meta.kind != NodeKind::CharDevice)
+    }
+
     pub fn read_dir(&self, cwd: &str, path: &str) -> Result<Vec<DirEntry>, FsError> {
         let _ns = self.inner.namespace_lock.lock();
         let node = self.resolve_existing(cwd, path, true)?;
@@ -602,7 +613,9 @@ impl Vfs {
         let _ns = self.inner.namespace_lock.lock();
         let (parent, name) = self.resolve_parent_and_name(cwd, path)?;
         let target_abs = child_abs_path(&parent.abs_path, &name);
-        if self.is_active_mount_point(&target_abs) {
+        if self.is_active_mount_point(&target_abs)
+            || parent.fs.lookup(parent.meta.ino, &name)?.is_some()
+        {
             return Err(FsError::AlreadyExists);
         }
         parent.fs.create_dir(parent.meta.ino, &name, mode)

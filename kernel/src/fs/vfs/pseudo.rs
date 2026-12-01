@@ -416,3 +416,338 @@ impl Filesystem for ProcFs {
         Ok(())
     }
 }
+
+/// 轻量内存文件系统（用于 `mount`/`umount2` 临时挂载及 `/tmp`）。
+pub struct TmpFs {
+    fs_name: &'static str,
+    dev_id: u64,
+    state: spin::Mutex<TmpFsState>,
+}
+
+struct TmpFsState {
+    next_ino: u64,
+    nodes: alloc::collections::BTreeMap<u64, TmpNode>,
+}
+
+struct TmpNode {
+    kind: NodeKind,
+    mode: u16,
+    nlink: u16,
+    data: alloc::vec::Vec<u8>,
+    entries: alloc::collections::BTreeMap<String, u64>,
+    parent: u64,
+}
+
+static NEXT_TMPFS_DEV_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1000);
+
+impl TmpFs {
+    pub fn new(fs_name: &'static str) -> Self {
+        let mut nodes = alloc::collections::BTreeMap::new();
+        nodes.insert(
+            1,
+            TmpNode {
+                kind: NodeKind::Directory,
+                mode: 0o040755,
+                nlink: 2,
+                data: alloc::vec::Vec::new(),
+                entries: alloc::collections::BTreeMap::new(),
+                parent: 1,
+            },
+        );
+        Self {
+            fs_name,
+            dev_id: NEXT_TMPFS_DEV_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+            state: spin::Mutex::new(TmpFsState { next_ino: 2, nodes }),
+        }
+    }
+
+    fn meta(&self, ino: u64, node: &TmpNode) -> Metadata {
+        Metadata {
+            dev: self.dev_id,
+            ino,
+            kind: node.kind,
+            mode: node.mode,
+            uid: 0,
+            gid: 0,
+            nlink: node.nlink,
+            size: node.data.len() as u64,
+            blocks: (node.data.len() as u64).div_ceil(512),
+            atime: 0,
+            mtime: 0,
+            ctime: 0,
+        }
+    }
+}
+
+impl Filesystem for TmpFs {
+    fn name(&self) -> &'static str {
+        self.fs_name
+    }
+
+    fn root_inode(&self) -> u64 {
+        1
+    }
+
+    fn stat(&self, ino: u64) -> Result<Metadata, FsError> {
+        let st = self.state.lock();
+        let node = st.nodes.get(&ino).ok_or(FsError::NotFound)?;
+        Ok(self.meta(ino, node))
+    }
+
+    fn lookup(&self, parent: u64, name: &str) -> Result<Option<Metadata>, FsError> {
+        let st = self.state.lock();
+        let dir = st.nodes.get(&parent).ok_or(FsError::NotFound)?;
+        if dir.kind != NodeKind::Directory {
+            return Err(FsError::NotADirectory);
+        }
+        let child_ino = match name {
+            "." => parent,
+            ".." => dir.parent,
+            other => match dir.entries.get(other) {
+                Some(&ino) => ino,
+                None => return Ok(None),
+            },
+        };
+        let child = st.nodes.get(&child_ino).ok_or(FsError::NotFound)?;
+        Ok(Some(self.meta(child_ino, child)))
+    }
+
+    fn read_dir(&self, dir_ino: u64) -> Result<Vec<DirEntry>, FsError> {
+        let st = self.state.lock();
+        let dir = st.nodes.get(&dir_ino).ok_or(FsError::NotFound)?;
+        if dir.kind != NodeKind::Directory {
+            return Err(FsError::NotADirectory);
+        }
+        let mut out = alloc::vec![
+            DirEntry {
+                ino: dir_ino,
+                kind: NodeKind::Directory,
+                name: ".".to_string(),
+            },
+            DirEntry {
+                ino: dir.parent,
+                kind: NodeKind::Directory,
+                name: "..".to_string(),
+            },
+        ];
+        for (name, &ino) in &dir.entries {
+            if let Some(node) = st.nodes.get(&ino) {
+                out.push(DirEntry {
+                    ino,
+                    kind: node.kind,
+                    name: name.clone(),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    fn read_at(&self, ino: u64, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let st = self.state.lock();
+        let node = st.nodes.get(&ino).ok_or(FsError::NotFound)?;
+        if node.kind == NodeKind::Directory {
+            return Err(FsError::IsADirectory);
+        }
+        let off = usize::try_from(offset).unwrap_or(usize::MAX);
+        if off >= node.data.len() {
+            return Ok(0);
+        }
+        let n = buf.len().min(node.data.len() - off);
+        buf[..n].copy_from_slice(&node.data[off..off + n]);
+        Ok(n)
+    }
+
+    fn write_at(&self, ino: u64, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        let mut st = self.state.lock();
+        let node = st.nodes.get_mut(&ino).ok_or(FsError::NotFound)?;
+        if node.kind == NodeKind::Directory {
+            return Err(FsError::IsADirectory);
+        }
+        let off = usize::try_from(offset).map_err(|_| FsError::InvalidInput)?;
+        let end = off.checked_add(data.len()).ok_or(FsError::InvalidInput)?;
+        if end > node.data.len() {
+            node.data.resize(end, 0);
+        }
+        node.data[off..end].copy_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn truncate(&self, ino: u64, size: u64) -> Result<(), FsError> {
+        let mut st = self.state.lock();
+        let node = st.nodes.get_mut(&ino).ok_or(FsError::NotFound)?;
+        if node.kind == NodeKind::Directory {
+            return Err(FsError::IsADirectory);
+        }
+        let new_len = usize::try_from(size).map_err(|_| FsError::InvalidInput)?;
+        node.data.resize(new_len, 0);
+        Ok(())
+    }
+
+    fn create_file(&self, parent: u64, name: &str, mode: u16) -> Result<Metadata, FsError> {
+        let mut st = self.state.lock();
+        let dir = st.nodes.get(&parent).ok_or(FsError::NotFound)?;
+        if dir.kind != NodeKind::Directory {
+            return Err(FsError::NotADirectory);
+        }
+        if dir.entries.contains_key(name) {
+            return Err(FsError::AlreadyExists);
+        }
+        let ino = st.next_ino;
+        st.next_ino += 1;
+        let node = TmpNode {
+            kind: NodeKind::RegularFile,
+            mode: 0o100000 | (mode & 0o7777),
+            nlink: 1,
+            data: alloc::vec::Vec::new(),
+            entries: alloc::collections::BTreeMap::new(),
+            parent,
+        };
+        let meta = self.meta(ino, &node);
+        st.nodes.insert(ino, node);
+        st.nodes
+            .get_mut(&parent)
+            .expect("parent verified")
+            .entries
+            .insert(name.to_string(), ino);
+        Ok(meta)
+    }
+
+    fn create_dir(&self, parent: u64, name: &str, mode: u16) -> Result<Metadata, FsError> {
+        let mut st = self.state.lock();
+        let dir = st.nodes.get(&parent).ok_or(FsError::NotFound)?;
+        if dir.kind != NodeKind::Directory {
+            return Err(FsError::NotADirectory);
+        }
+        if dir.entries.contains_key(name) {
+            return Err(FsError::AlreadyExists);
+        }
+        let ino = st.next_ino;
+        st.next_ino += 1;
+        let node = TmpNode {
+            kind: NodeKind::Directory,
+            mode: 0o040000 | (mode & 0o7777),
+            nlink: 2,
+            data: alloc::vec::Vec::new(),
+            entries: alloc::collections::BTreeMap::new(),
+            parent,
+        };
+        let meta = self.meta(ino, &node);
+        st.nodes.insert(ino, node);
+        let p = st.nodes.get_mut(&parent).expect("parent verified");
+        p.entries.insert(name.to_string(), ino);
+        p.nlink = p.nlink.saturating_add(1);
+        Ok(meta)
+    }
+
+    fn create_symlink(
+        &self,
+        _parent: u64,
+        _name: &str,
+        _target: &str,
+    ) -> Result<Metadata, FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    fn read_symlink(&self, _ino: u64) -> Result<String, FsError> {
+        Err(FsError::InvalidInput)
+    }
+
+    fn hard_link(&self, _target: u64, _parent: u64, _name: &str) -> Result<Metadata, FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    fn unlink(&self, parent: u64, name: &str) -> Result<(u64, bool), FsError> {
+        let mut st = self.state.lock();
+        let child_ino = {
+            let dir = st.nodes.get(&parent).ok_or(FsError::NotFound)?;
+            if dir.kind != NodeKind::Directory {
+                return Err(FsError::NotADirectory);
+            }
+            *dir.entries.get(name).ok_or(FsError::NotFound)?
+        };
+        if st.nodes.get(&child_ino).map(|n| n.kind) == Some(NodeKind::Directory) {
+            return Err(FsError::IsADirectory);
+        }
+        st.nodes
+            .get_mut(&parent)
+            .expect("parent verified")
+            .entries
+            .remove(name);
+        let reap = if let Some(n) = st.nodes.get_mut(&child_ino) {
+            n.nlink = n.nlink.saturating_sub(1);
+            n.nlink == 0
+        } else {
+            false
+        };
+        Ok((child_ino, reap))
+    }
+
+    fn rmdir(&self, parent: u64, name: &str) -> Result<(u64, bool), FsError> {
+        let mut st = self.state.lock();
+        let child_ino = {
+            let dir = st.nodes.get(&parent).ok_or(FsError::NotFound)?;
+            if dir.kind != NodeKind::Directory {
+                return Err(FsError::NotADirectory);
+            }
+            *dir.entries.get(name).ok_or(FsError::NotFound)?
+        };
+        let child = st.nodes.get(&child_ino).ok_or(FsError::NotFound)?;
+        if child.kind != NodeKind::Directory {
+            return Err(FsError::NotADirectory);
+        }
+        if !child.entries.is_empty() {
+            return Err(FsError::NotEmpty);
+        }
+        let p = st.nodes.get_mut(&parent).expect("parent verified");
+        p.entries.remove(name);
+        p.nlink = p.nlink.saturating_sub(1);
+        Ok((child_ino, true))
+    }
+
+    fn reap_unlinked(&self, ino: u64) -> Result<(), FsError> {
+        self.state.lock().nodes.remove(&ino);
+        Ok(())
+    }
+
+    fn rename(
+        &self,
+        old_parent: u64,
+        old_name: &str,
+        new_parent: u64,
+        new_name: &str,
+    ) -> Result<Option<(u64, bool)>, FsError> {
+        let mut st = self.state.lock();
+        let src_ino = *st
+            .nodes
+            .get(&old_parent)
+            .ok_or(FsError::NotFound)?
+            .entries
+            .get(old_name)
+            .ok_or(FsError::NotFound)?;
+        let replaced = st
+            .nodes
+            .get(&new_parent)
+            .ok_or(FsError::NotFound)?
+            .entries
+            .get(new_name)
+            .copied();
+        st.nodes
+            .get_mut(&old_parent)
+            .expect("old parent")
+            .entries
+            .remove(old_name);
+        st.nodes
+            .get_mut(&new_parent)
+            .expect("new parent")
+            .entries
+            .insert(new_name.to_string(), src_ino);
+        if let Some(node) = st.nodes.get_mut(&src_ino) {
+            node.parent = new_parent;
+        }
+        Ok(replaced.map(|ino| (ino, true)))
+    }
+
+    fn sync(&self) -> Result<(), FsError> {
+        Ok(())
+    }
+}

@@ -1,13 +1,13 @@
-//! fork/dup 共享打开文件描述，最后一个管道端关闭后唤醒读写者。
+//! fork/dup 共享打开文件描述，统一封装 VFS 文件/目录与管道/控制台。
 use super::{
     error::*,
-    files::{Info, InputFile, ProgramFiles},
+    files::{Info, ProgramFiles},
 };
+use crate::fs::{FsError, NodeKind, OpenFileDescription, OpenFlags, SeekFrom};
 use alloc::{
-    boxed::Box,
     collections::{BTreeMap, VecDeque},
     rc::Rc,
-    string::String,
+    sync::Arc,
 };
 use core::cell::{Cell, RefCell};
 
@@ -15,6 +15,16 @@ pub const CLOEXEC: usize = 0x80000;
 pub const NONBLOCK: usize = 0x800;
 pub(super) const FD_LIMIT: usize = 1024;
 pub const PIPE_BUF: usize = 4096;
+
+const O_ACCMODE: usize = 0o3;
+const O_WRONLY: usize = 0o1;
+const O_RDWR: usize = 0o2;
+const O_CREAT: usize = 0o100;
+const O_EXCL: usize = 0o200;
+const O_TRUNC: usize = 0o1000;
+const O_APPEND: usize = 0o2000;
+const O_DIRECTORY: usize = 0o200000;
+const O_NOFOLLOW: usize = 0o400000;
 
 struct Pipe {
     bytes: VecDeque<u8>,
@@ -25,15 +35,17 @@ struct Pipe {
 enum Kind {
     Input(Cell<Option<u8>>),
     Console,
-    Regular(RefCell<Box<dyn InputFile>>),
-    Directory(String),
+    Vfs {
+        desc: Arc<OpenFileDescription>,
+        dir_pos: Cell<usize>,
+    },
     ReadPipe(Rc<RefCell<Pipe>>),
     WritePipe(Rc<RefCell<Pipe>>),
 }
 
 pub struct OpenFile {
     kind: Kind,
-    pub info: Info,
+    info: Info,
     flags: Cell<usize>,
 }
 
@@ -51,6 +63,7 @@ impl OpenFile {
     pub fn is_console_input(&self) -> bool {
         matches!(self.kind, Kind::Input(_))
     }
+
     pub fn pipe_space(&self) -> Option<Result<usize>> {
         let Kind::WritePipe(pipe) = &self.kind else {
             return None;
@@ -70,7 +83,7 @@ impl OpenFile {
             Kind::Input(_) if requested & read != 0 && self.read_ready() => read,
             Kind::Input(_) => 0,
             Kind::Console => write,
-            Kind::Regular(_) | Kind::Directory(_) => read | write,
+            Kind::Vfs { .. } => read | write,
             Kind::ReadPipe(pipe) => {
                 let p = pipe.borrow();
                 (if p.bytes.is_empty() { 0 } else { read }) | (if p.writer { 0 } else { HUP })
@@ -83,35 +96,57 @@ impl OpenFile {
         };
         available & (requested | HUP | ERR)
     }
+
     fn new(kind: Kind, mode: u32, flags: usize) -> Rc<Self> {
         Rc::new(Self {
             kind,
             info: Info {
                 mode,
+                nlink: 1,
+                blksize: 4096,
                 ..Info::default()
             },
             flags: Cell::new(flags),
         })
     }
+
+    pub fn stat(&self) -> Result<Info> {
+        match &self.kind {
+            Kind::Vfs { desc, .. } => desc.stat().map(Info::from_vfs).map_err(FsError::to_errno),
+            _ => Ok(self.info),
+        }
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        match &self.kind {
+            Kind::Vfs { desc, .. } => desc.is_read_only() && desc.kind() != NodeKind::CharDevice,
+            _ => false,
+        }
+    }
+
     pub fn path(&self) -> Result<&str> {
         match &self.kind {
-            Kind::Directory(path) => Ok(path),
+            Kind::Vfs { desc, .. } if desc.kind() == NodeKind::Directory => Ok(desc.abs_path()),
             _ => Err(ENOTDIR),
         }
     }
+
     pub fn flags(&self) -> usize {
         self.flags.get()
     }
+
     pub fn set_flags(&self, flags: usize) {
         self.flags
             .set((self.flags.get() & !NONBLOCK) | (flags & NONBLOCK));
     }
+
     pub fn pipe_read_len(&self) -> Option<usize> {
         let Kind::ReadPipe(pipe) = &self.kind else {
             return None;
         };
         Some(pipe.borrow().bytes.len())
     }
+
     pub fn read_ready(&self) -> bool {
         match &self.kind {
             Kind::Input(next) => {
@@ -127,6 +162,7 @@ impl OpenFile {
             _ => true,
         }
     }
+
     pub fn read(&self, dst: &mut [u8]) -> Result<usize> {
         match &self.kind {
             Kind::Input(next) => {
@@ -147,8 +183,7 @@ impl OpenFile {
                     Ok(n)
                 }
             }
-            Kind::Directory(_) => Err(EISDIR),
-            Kind::Regular(f) => f.borrow_mut().read(dst),
+            Kind::Vfs { desc, .. } => desc.read(dst).map_err(FsError::to_errno),
             Kind::ReadPipe(p) => {
                 let mut p = p.borrow_mut();
                 if p.bytes.is_empty() && p.writer && !dst.is_empty() {
@@ -163,12 +198,21 @@ impl OpenFile {
             _ => Err(EBADF),
         }
     }
+
+    pub fn read_at(&self, offset: u64, dst: &mut [u8]) -> Result<usize> {
+        match &self.kind {
+            Kind::Vfs { desc, .. } => desc.read_at(offset, dst).map_err(FsError::to_errno),
+            _ => Err(EACCES),
+        }
+    }
+
     pub fn write(&self, data: &[u8]) -> Result<usize> {
         match &self.kind {
             Kind::Console => {
                 crate::hal::console_write_bytes(data);
                 Ok(data.len())
             }
+            Kind::Vfs { desc, .. } => desc.write(data).map_err(FsError::to_errno),
             Kind::WritePipe(p) => {
                 let mut p = p.borrow_mut();
                 if !p.reader && !data.is_empty() {
@@ -184,24 +228,115 @@ impl OpenFile {
             _ => Err(EBADF),
         }
     }
+
     pub fn seek(&self, offset: i64, whence: usize) -> Result<usize> {
-        let Kind::Regular(f) = &self.kind else {
+        let Kind::Vfs { desc, dir_pos } = &self.kind else {
             return Err(ESPIPE);
         };
-        let mut f = f.borrow_mut();
-        let base = match whence {
-            0 => 0,
-            1 => f.position(),
-            2 => self.info.size,
+        if desc.kind() == NodeKind::Directory {
+            if whence == 0 && offset == 0 {
+                dir_pos.set(0);
+                return Ok(0);
+            }
+            return Err(EINVAL);
+        }
+        let pos = match whence {
+            0 => SeekFrom::Start(u64::try_from(offset).map_err(|_| EINVAL)?),
+            1 => SeekFrom::Current(offset),
+            2 => SeekFrom::End(offset),
             _ => return Err(EINVAL),
         };
-        let pos = base
-            .checked_add_signed(offset)
-            .filter(|n| *n <= isize::MAX as u64)
-            .ok_or(EINVAL)?;
-        f.seek(pos)?;
-        Ok(pos as usize)
+        let next = desc.seek(pos).map_err(FsError::to_errno)?;
+        usize::try_from(next).map_err(|_| EINVAL)
     }
+
+    pub fn read_dir_into(&self, dst: &mut [u8]) -> Result<usize> {
+        let Kind::Vfs { desc, dir_pos } = &self.kind else {
+            return Err(ENOTDIR);
+        };
+        if desc.kind() != NodeKind::Directory {
+            return Err(ENOTDIR);
+        }
+        let entries = desc.read_dir().map_err(FsError::to_errno)?;
+        let mut idx = dir_pos.get();
+        let mut written = 0usize;
+        while idx < entries.len() {
+            let entry = &entries[idx];
+            let name = entry.name.as_bytes();
+            let reclen = (19 + name.len() + 1).next_multiple_of(8);
+            if written + reclen > dst.len() {
+                if written == 0 {
+                    return Err(EINVAL);
+                }
+                break;
+            }
+            let d_type: u8 = match entry.kind {
+                NodeKind::Fifo => 1,
+                NodeKind::CharDevice => 2,
+                NodeKind::Directory => 4,
+                NodeKind::BlockDevice => 6,
+                NodeKind::RegularFile => 8,
+                NodeKind::Symlink => 10,
+                NodeKind::Socket => 12,
+            };
+            let slot = &mut dst[written..written + reclen];
+            slot.fill(0);
+            slot[0..8].copy_from_slice(&entry.ino.to_le_bytes());
+            slot[8..16].copy_from_slice(&((idx + 1) as i64).to_le_bytes());
+            slot[16..18].copy_from_slice(&(reclen as u16).to_le_bytes());
+            slot[18] = d_type;
+            slot[19..19 + name.len()].copy_from_slice(name);
+            written += reclen;
+            idx += 1;
+        }
+        dir_pos.set(idx);
+        Ok(written)
+    }
+
+    pub fn truncate(&self, size: u64) -> Result<()> {
+        match &self.kind {
+            Kind::Vfs { desc, .. } => desc.truncate(size).map_err(FsError::to_errno),
+            _ => Err(EINVAL),
+        }
+    }
+
+    pub fn sync(&self) -> Result<()> {
+        match &self.kind {
+            Kind::Vfs { desc, .. } => desc.sync().map_err(FsError::to_errno),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn to_vfs_open_flags(flags: usize) -> Result<OpenFlags> {
+    let mut out = match flags & O_ACCMODE {
+        0 => OpenFlags::RDONLY,
+        O_WRONLY => OpenFlags::WRONLY,
+        O_RDWR => OpenFlags::RDWR,
+        _ => return Err(EINVAL),
+    };
+    if flags & O_CREAT != 0 {
+        out |= OpenFlags::CREAT;
+    }
+    if flags & O_EXCL != 0 {
+        out |= OpenFlags::EXCL;
+    }
+    if flags & O_TRUNC != 0 {
+        out |= OpenFlags::TRUNC;
+    }
+    if flags & O_APPEND != 0 {
+        out |= OpenFlags::APPEND;
+    }
+    if flags & O_DIRECTORY != 0 {
+        out |= OpenFlags::DIRECTORY;
+    }
+    if flags & O_NOFOLLOW != 0 {
+        out |= OpenFlags::NOFOLLOW;
+    }
+    if flags & CLOEXEC != 0 {
+        out |= OpenFlags::CLOEXEC;
+    }
+    Ok(out)
 }
 
 #[derive(Clone)]
@@ -222,6 +357,7 @@ impl Fds {
         fds.0.insert(2, (out, false));
         fds
     }
+
     fn add(&mut self, file: Rc<OpenFile>, from: usize, cloexec: bool) -> Result<usize> {
         let fd = (from..FD_LIMIT)
             .find(|i| !self.0.contains_key(i))
@@ -229,21 +365,26 @@ impl Fds {
         self.0.insert(fd, (file, cloexec));
         Ok(fd)
     }
+
     pub fn get(&self, n: usize) -> Result<&Rc<OpenFile>> {
         Ok(&self.0.get(&n).ok_or(EBADF)?.0)
     }
+
     pub fn close(&mut self, n: usize) -> Result<()> {
         self.0.remove(&n).map(|_| ()).ok_or(EBADF)
     }
+
     pub fn on_exec(&mut self) {
         self.0.retain(|_, (_, flag)| !*flag);
     }
+
     pub fn dup(&mut self, old: usize, from: usize, cloexec: bool) -> Result<usize> {
         if from >= FD_LIMIT {
             return Err(EINVAL);
         }
         self.add(self.get(old)?.clone(), from, cloexec)
     }
+
     pub fn dup3(&mut self, old: usize, new: usize, flags: usize) -> Result<usize> {
         if old == new || flags & !CLOEXEC != 0 {
             return Err(EINVAL);
@@ -254,6 +395,7 @@ impl Fds {
         self.0.insert(new, (self.get(old)?.clone(), flags != 0));
         Ok(new)
     }
+
     pub fn fcntl(&mut self, fd: usize, cmd: usize, arg: usize) -> Result<usize> {
         let (file, close) = self.0.get_mut(&fd).ok_or(EBADF)?;
         match cmd {
@@ -271,6 +413,7 @@ impl Fds {
             _ => Err(EINVAL),
         }
     }
+
     pub fn pipe(&mut self, flags: usize) -> Result<[i32; 2]> {
         if flags & !(CLOEXEC | NONBLOCK) != 0 {
             return Err(EINVAL);
@@ -299,22 +442,23 @@ impl Fds {
             }
         }
     }
-    pub fn open(&mut self, fs: &dyn ProgramFiles, path: &str, flags: usize) -> Result<usize> {
-        if flags & 3 != 0 || flags & (0o100 | 0o1000) != 0 {
-            return Err(EROFS);
-        }
-        let info = fs.info(path)?;
-        let kind = if info.directory() {
-            Kind::Directory(fs.canonical(path)?)
-        } else {
-            if flags & 0o200000 != 0 {
-                return Err(ENOTDIR);
-            }
-            Kind::Regular(RefCell::new(fs.open(path)?))
-        };
+
+    pub fn open(
+        &mut self,
+        fs: &dyn ProgramFiles,
+        path: &str,
+        flags: usize,
+        mode: usize,
+    ) -> Result<usize> {
+        let vfs_flags = to_vfs_open_flags(flags)?;
+        let desc = fs.open_vfs(path, vfs_flags, (mode & 0o7777) as u16)?;
+        let info = desc.stat().map(Info::from_vfs).map_err(FsError::to_errno)?;
         self.add(
             Rc::new(OpenFile {
-                kind,
+                kind: Kind::Vfs {
+                    desc,
+                    dir_pos: Cell::new(0),
+                },
                 info,
                 flags: Cell::new(flags & !CLOEXEC),
             }),

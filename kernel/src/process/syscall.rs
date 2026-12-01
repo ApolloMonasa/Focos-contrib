@@ -44,6 +44,98 @@ impl Scheduler {
                 task.files.mkdir(&path, c)?;
                 0
             }
+            nr::UNLINKAT => {
+                const AT_REMOVEDIR: usize = 0x200;
+                if c & !AT_REMOVEDIR != 0 {
+                    return Err(EINVAL);
+                }
+                let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
+                if c & AT_REMOVEDIR != 0 {
+                    task.files.rmdir(&path)?;
+                } else {
+                    task.files.unlink(&path)?;
+                }
+                0
+            }
+            nr::SYMLINKAT => {
+                let mem = task.memory.borrow();
+                let target = mem.string(a, 4096)?;
+                let link_name = mem.string(c, 4096)?;
+                drop(mem);
+                let link_path = task.path(b, &link_name)?;
+                task.files.symlink(&target, &link_path)?;
+                0
+            }
+            nr::LINKAT => {
+                if e & !0x400 != 0 {
+                    return Err(EINVAL);
+                }
+                let mem = task.memory.borrow();
+                let old_name = mem.string(b, 4096)?;
+                let new_name = mem.string(d, 4096)?;
+                drop(mem);
+                let old_path = task.path(a, &old_name)?;
+                let new_path = task.path(c, &new_name)?;
+                task.files.hard_link(&old_path, &new_path)?;
+                0
+            }
+            nr::RENAMEAT | nr::RENAMEAT2 => {
+                if number == nr::RENAMEAT2 && e != 0 {
+                    return Err(EINVAL);
+                }
+                let mem = task.memory.borrow();
+                let old_name = mem.string(b, 4096)?;
+                let new_name = mem.string(d, 4096)?;
+                drop(mem);
+                let old_path = task.path(a, &old_name)?;
+                let new_path = task.path(c, &new_name)?;
+                task.files.rename(&old_path, &new_path)?;
+                0
+            }
+            nr::MOUNT => {
+                let mem = task.memory.borrow();
+                let target_name = mem.string(b, 4096)?;
+                let fstype = if c != 0 {
+                    mem.string(c, 64)?
+                } else {
+                    alloc::string::String::from("tmpfs")
+                };
+                drop(mem);
+                let target = task.path((-100isize) as usize, &target_name)?;
+                if !task.files.info(&target)?.directory() {
+                    return Err(ENOTDIR);
+                }
+                let fs_label: &'static str = match fstype.as_str() {
+                    "vfat" => "vfat",
+                    "ext4" => "ext4",
+                    _ => "tmpfs",
+                };
+                task.files.mount_tmpfs(&target, fs_label)?;
+                0
+            }
+            nr::UMOUNT2 => {
+                let target_name = task.memory.borrow().string(a, 4096)?;
+                let target = task.path((-100isize) as usize, &target_name)?;
+                task.files.umount(&target)?;
+                0
+            }
+            nr::STATFS => {
+                let name = task.memory.borrow().string(a, 4096)?;
+                let path = task.path((-100isize) as usize, &name)?;
+                let info = task.files.info(&path)?;
+                write_statfs(task, b, info.dev)?;
+                0
+            }
+            nr::FSTATFS => {
+                let info = task.fds.get(a)?.stat()?;
+                write_statfs(task, b, info.dev)?;
+                0
+            }
+            nr::FTRUNCATE => {
+                let size = u64::try_from(b as i64).map_err(|_| EINVAL)?;
+                task.fds.get(a)?.truncate(size)?;
+                0
+            }
             nr::FACCESSAT | nr::FACCESSAT2 => {
                 // faccessat / faccessat2
                 if c & !7 != 0 || (number == nr::FACCESSAT2 && d != 0) {
@@ -51,7 +143,7 @@ impl Scheduler {
                 }
                 let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
                 let info = task.files.info(&path)?;
-                if c & 2 != 0 {
+                if c & 2 != 0 && task.files.is_read_only(&path)? {
                     return Err(EROFS);
                 }
                 if c & 1 != 0 && info.mode & 0o111 == 0 {
@@ -70,7 +162,7 @@ impl Scheduler {
             }
             nr::OPENAT => {
                 let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
-                task.fds.open(task.files.as_ref(), &path, c)?
+                task.fds.open(task.files.as_ref(), &path, c, d)?
             }
             nr::CLOSE => {
                 task.fds.close(a)?;
@@ -85,9 +177,16 @@ impl Scheduler {
                 0
             }
             nr::GETDENTS64 => {
-                // getdents64 需要每个目录项的 inode 编号，由完整 VFS 提供。
-                task.fds.get(a)?.path()?;
-                return Err(EOPNOTSUPP);
+                let file = task.fds.get(a)?;
+                let cap = c.min(64 * 1024);
+                let mem = task.memory.borrow();
+                mem.check(b, cap, true)?;
+                let mut buf = io_buffer(cap)?;
+                let n = file.read_dir_into(&mut buf)?;
+                if n != 0 {
+                    mem.write(b, &buf[..n])?;
+                }
+                n
             }
             nr::LSEEK => task.fds.get(a)?.seek(b as i64, c)?,
             nr::READ | nr::WRITE => {
@@ -125,14 +224,72 @@ impl Scheduler {
             nr::PSELECT6 | nr::PPOLL => {
                 return super::poll::start(task, number, args, self.timer.frequency);
             }
+            nr::READLINKAT => {
+                let name = task.memory.borrow().string(b, 4096)?;
+                let path = task.path(a, &name)?;
+                let target = task.files.readlink(&path)?;
+                let bytes = target.as_bytes();
+                let n = bytes.len().min(d);
+                if n != 0 {
+                    task.memory.borrow().write(c, &bytes[..n])?;
+                }
+                n
+            }
             nr::NEWFSTATAT => {
-                self.info_at(task, a, b, d)?;
-                return Err(EOPNOTSUPP);
+                let info = self.info_at(task, a, b, d)?;
+                write_stat(task, c, info)?;
+                0
             }
             nr::FSTAT => {
-                task.fds.get(a)?;
-                // fstat 的旧 ABI 无法标记缺失字段；不要伪造磁盘 inode 或链接数。
-                return Err(EOPNOTSUPP);
+                let info = task.fds.get(a)?.stat()?;
+                write_stat(task, b, info)?;
+                0
+            }
+            nr::SYNC => {
+                task.files.sync_all()?;
+                0
+            }
+            nr::FSYNC | nr::FDATASYNC => {
+                task.fds.get(a)?.sync()?;
+                0
+            }
+            nr::UTIMENSAT => {
+                const AT_SYMLINK_NOFOLLOW: usize = 0x100;
+                const UTIME_NOW: i64 = 0x3fff_ffff;
+                const UTIME_OMIT: i64 = 0x3fff_fffe;
+                if d & !AT_SYMLINK_NOFOLLOW != 0 {
+                    return Err(EINVAL);
+                }
+                if c != 0 {
+                    let mut raw = [0u8; 32];
+                    task.memory.borrow().read(c, &mut raw)?;
+                    for slot in [8usize, 24usize] {
+                        let ns = i64::from_le_bytes(raw[slot..slot + 8].try_into().unwrap());
+                        if ns != UTIME_NOW && ns != UTIME_OMIT && !(0..1_000_000_000).contains(&ns)
+                        {
+                            return Err(EINVAL);
+                        }
+                    }
+                }
+                if b == 0 {
+                    let file = task.fds.get(a)?;
+                    file.stat()?;
+                    if file.is_read_only() {
+                        return Err(EROFS);
+                    }
+                } else {
+                    let name = task.memory.borrow().string(b, 4096)?;
+                    let path = task.path(a, &name)?;
+                    if d & AT_SYMLINK_NOFOLLOW != 0 {
+                        task.files.symlink_info(&path)?;
+                    } else {
+                        task.files.info(&path)?;
+                    }
+                    if task.files.is_read_only(&path)? {
+                        return Err(EROFS);
+                    }
+                }
+                0
             }
             nr::EXIT | nr::EXIT_GROUP => return Ok(Action::Exit(((a as i32) & 255) << 8)),
             nr::SET_TID_ADDRESS => {
@@ -302,19 +459,28 @@ impl Scheduler {
                 return Ok(Action::Exec);
             }
             nr::MMAP => {
-                // 当前支持私有匿名映射。文件映射与共享写回交给完整 VFS。
-                if d & abi::MAP_TYPE != abi::MAP_PRIVATE
-                    || d & abi::MAP_ANONYMOUS == 0
-                    || d & !(abi::MAP_PRIVATE
-                        | abi::MAP_ANONYMOUS
-                        | abi::MAP_STACK
-                        | abi::MAP_NORESERVE)
-                        != 0
-                    || f != 0
-                {
+                let map_type = d & abi::MAP_TYPE;
+                let supported = abi::MAP_SHARED
+                    | abi::MAP_PRIVATE
+                    | abi::MAP_FIXED
+                    | abi::MAP_ANONYMOUS
+                    | abi::MAP_STACK
+                    | abi::MAP_NORESERVE;
+                if !matches!(map_type, abi::MAP_PRIVATE | abi::MAP_SHARED) || d & !supported != 0 {
                     return Err(ENOSYS);
                 }
-                task.memory.borrow_mut().anonymous(a, b, c)?
+                if d & abi::MAP_ANONYMOUS != 0 {
+                    if map_type != abi::MAP_PRIVATE || d & abi::MAP_FIXED != 0 || f != 0 {
+                        return Err(ENOSYS);
+                    }
+                    task.memory.borrow_mut().anonymous(a, b, c)?
+                } else {
+                    let file = task.fds.get(e)?;
+                    let fixed = d & abi::MAP_FIXED != 0;
+                    task.memory
+                        .borrow_mut()
+                        .map_file(a, b, c, fixed, file, f as u64)?
+                }
             }
             nr::MPROTECT => {
                 task.memory.borrow_mut().protect(a, b, c)?;
@@ -360,7 +526,7 @@ impl Scheduler {
             return if dirfd as isize == -100 {
                 task.files.info(&task.cwd)
             } else {
-                Ok(task.fds.get(dirfd)?.info)
+                task.fds.get(dirfd)?.stat()
             };
         }
         let path = task.path(dirfd, &name)?;
@@ -584,20 +750,70 @@ fn time_pair(task: &Task, address: usize, seconds: u64, fraction: u64) -> Result
     task.memory.borrow().write(address, &data)
 }
 
+fn write_statfs(task: &Task, address: usize, dev: u64) -> Result<()> {
+    // Linux RV64 struct statfs（120 字节）。
+    let mut data = [0u8; 120];
+    let f_type: i64 = match dev {
+        2 => 0x0102_1994,              // devfs
+        3 => 0x9fa0,                   // procfs
+        d if d >= 1000 => 0x0102_1994, // tmpfs
+        _ => 0xef53,                   // ext4
+    };
+    data[0..8].copy_from_slice(&f_type.to_le_bytes());
+    data[8..16].copy_from_slice(&4096i64.to_le_bytes());
+    data[16..24].copy_from_slice(&1024u64.to_le_bytes());
+    data[24..32].copy_from_slice(&512u64.to_le_bytes());
+    data[32..40].copy_from_slice(&512u64.to_le_bytes());
+    data[40..48].copy_from_slice(&1024u64.to_le_bytes());
+    data[48..56].copy_from_slice(&512u64.to_le_bytes());
+    data[64..72].copy_from_slice(&255i64.to_le_bytes());
+    data[72..80].copy_from_slice(&4096i64.to_le_bytes());
+    task.memory.borrow().write(address, &data)
+}
+
+fn write_stat(task: &Task, address: usize, info: Info) -> Result<()> {
+    // Linux RV64 asm-generic struct stat（128 字节）。
+    let mut data = [0u8; 128];
+    data[0..8].copy_from_slice(&info.dev.to_le_bytes());
+    data[8..16].copy_from_slice(&info.ino.to_le_bytes());
+    data[16..20].copy_from_slice(&info.mode.to_le_bytes());
+    data[20..24].copy_from_slice(&info.nlink.to_le_bytes());
+    data[24..28].copy_from_slice(&info.uid.to_le_bytes());
+    data[28..32].copy_from_slice(&info.gid.to_le_bytes());
+    data[32..40].copy_from_slice(&info.rdev.to_le_bytes());
+    data[48..56].copy_from_slice(&(info.size as i64).to_le_bytes());
+    data[56..60].copy_from_slice(&(info.blksize as i32).to_le_bytes());
+    data[64..72].copy_from_slice(&(info.blocks as i64).to_le_bytes());
+    data[72..80].copy_from_slice(&info.accessed.0.to_le_bytes());
+    data[80..88].copy_from_slice(&i64::from(info.accessed.1).to_le_bytes());
+    data[88..96].copy_from_slice(&info.modified.0.to_le_bytes());
+    data[96..104].copy_from_slice(&i64::from(info.modified.1).to_le_bytes());
+    data[104..112].copy_from_slice(&info.changed.0.to_le_bytes());
+    data[112..120].copy_from_slice(&i64::from(info.changed.1).to_le_bytes());
+    task.memory.borrow().write(address, &data)
+}
+
 fn statx(task: &Task, address: usize, info: Info) -> Result<()> {
     let mut data = [0u8; 256];
-    // TYPE, MODE, UID, GID, SIZE；Ext4 文件和目录额外提供 ATIME 与 MTIME。
-    let mut mask = 0x21bu32;
-    if matches!(info.mode & 0o170000, 0o040000 | 0o100000 | 0o120000) {
-        mask |= 0x60;
+    // TYPE, MODE, NLINK, UID, GID, INO, SIZE, BLOCKS；普通文件/目录/链接额外提供 ATIME/CTIME/MTIME。
+    let mut mask = 0x7ffu32;
+    if !matches!(info.mode & 0o170000, 0o040000 | 0o100000 | 0o120000) {
+        mask &= !0xe0;
     }
     data[..4].copy_from_slice(&mask.to_le_bytes());
-    data[4..8].copy_from_slice(&4096u32.to_le_bytes());
+    data[4..8].copy_from_slice(&info.blksize.to_le_bytes());
+    data[16..20].copy_from_slice(&info.nlink.to_le_bytes());
     data[20..24].copy_from_slice(&info.uid.to_le_bytes());
     data[24..28].copy_from_slice(&info.gid.to_le_bytes());
     data[28..30].copy_from_slice(&(info.mode as u16).to_le_bytes());
+    data[32..40].copy_from_slice(&info.ino.to_le_bytes());
     data[40..48].copy_from_slice(&info.size.to_le_bytes());
-    for (offset, (sec, nsec)) in [(64, info.accessed), (112, info.modified)] {
+    data[48..56].copy_from_slice(&info.blocks.to_le_bytes());
+    for (offset, (sec, nsec)) in [
+        (64, info.accessed),
+        (96, info.changed),
+        (112, info.modified),
+    ] {
         data[offset..offset + 8].copy_from_slice(&sec.to_le_bytes());
         data[offset + 8..offset + 12].copy_from_slice(&nsec.to_le_bytes());
     }

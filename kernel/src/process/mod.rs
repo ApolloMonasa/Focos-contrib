@@ -23,7 +23,7 @@ use alloc::{
 use core::cell::RefCell;
 use error::*;
 use fd::Fds;
-pub use files::{BootVolume, Info, InputFile, ProgramFiles};
+pub use files::{CountingBlockDevice, Info, ProgramFiles, VfsVolume};
 use memory::Memory;
 
 #[derive(Clone, Copy, Default)]

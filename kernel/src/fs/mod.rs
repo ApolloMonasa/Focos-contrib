@@ -8,5 +8,5 @@ pub use error::FsError;
 pub use ext4::{Ext4DirEntry, Ext4Fs, Ext4NodeKind, Ext4Stat, Ext4UnlinkOutcome, FsClock};
 pub use vfs::{
     ConsoleIo, DevFs, DirEntry, Ext4Filesystem, FdTable, Filesystem, Metadata, NodeKind,
-    NullConsole, OpenFileDescription, OpenFlags, ProcFs, ProcStateProvider, SeekFrom, Vfs,
+    NullConsole, OpenFileDescription, OpenFlags, ProcFs, ProcStateProvider, SeekFrom, TmpFs, Vfs,
 };
