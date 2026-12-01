@@ -57,6 +57,44 @@ pub struct Metadata {
     pub ctime: u32,
 }
 
+/// 挂载实例的容量和 inode 计数。无块设备的伪文件系统没有可分配的磁盘块。
+#[derive(Debug, Default)]
+pub struct FsStats {
+    pub magic: u64,
+    pub block_size: u64,
+    pub blocks: u64,
+    pub free: u64,
+    pub available: u64,
+    pub inodes: u64,
+    pub free_inodes: u64,
+    pub id: u64,
+    pub read_only: bool,
+}
+
+impl FsStats {
+    pub fn devtmpfs() -> Self {
+        Self::pseudo(0x0102_1994, 2, false)
+    }
+
+    pub fn pseudo(magic: u64, id: u64, read_only: bool) -> Self {
+        Self {
+            magic,
+            block_size: 4096,
+            id,
+            read_only,
+            ..Default::default()
+        }
+    }
+}
+
+/// 当前 VFS 以整秒表示文件时间；Now 由挂载时注入的时钟提供。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FileTime {
+    Set(u32),
+    Now,
+    Omit,
+}
+
 /// 统一 VFS 目录项。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirEntry {
@@ -92,9 +130,28 @@ bitflags! {
 
 /// 统一文件系统后端抽象（Ext4、FAT32、DevFs、ProcFs 均实现此接口）。
 pub trait Filesystem: Send + Sync {
+    /// 串口输入来自外部设备，调度器等待时仍需检查新字节。
+    fn console_io(&self, _ino: u64) -> Option<&dyn ConsoleIo> {
+        None
+    }
+
+    /// 已完成的 512 字节读、写扇区数，供进程资源统计使用。
+    fn io_sectors(&self) -> (u64, u64) {
+        (0, 0)
+    }
     fn name(&self) -> &'static str;
     fn is_read_only(&self) -> bool {
         false
+    }
+    fn stats(&self) -> Result<FsStats, FsError> {
+        Err(FsError::Unsupported)
+    }
+    fn set_times(&self, _ino: u64, _times: [FileTime; 2]) -> Result<(), FsError> {
+        Err(if self.is_read_only() {
+            FsError::ReadOnly
+        } else {
+            FsError::Unsupported
+        })
     }
     fn root_inode(&self) -> u64;
     fn stat(&self, ino: u64) -> Result<Metadata, FsError>;
@@ -581,6 +638,46 @@ impl Vfs {
         )))
     }
 
+    pub fn canonical(&self, cwd: &str, path: &str) -> Result<String, FsError> {
+        let _ns = self.inner.namespace_lock.lock();
+        Ok(self.resolve_existing(cwd, path, true)?.abs_path)
+    }
+
+    pub fn read_only(&self, path: &str) -> Result<bool, FsError> {
+        let _ns = self.inner.namespace_lock.lock();
+        Ok(self.resolve_existing("/", path, true)?.fs.is_read_only())
+    }
+
+    pub fn io_sectors(&self) -> (u64, u64) {
+        let mounts = self.inner.mounts.lock();
+        let (mut read, mut written) = (0u64, 0u64);
+        for (i, mount) in mounts.iter().enumerate() {
+            if !mounts[..i].iter().any(|other| other.fs_key == mount.fs_key) {
+                let (r, w) = mount.fs.io_sectors();
+                read = read.saturating_add(r);
+                written = written.saturating_add(w);
+            }
+        }
+        (read, written)
+    }
+
+    pub fn stats(&self, cwd: &str, path: &str) -> Result<FsStats, FsError> {
+        let _ns = self.inner.namespace_lock.lock();
+        self.resolve_existing(cwd, path, true)?.fs.stats()
+    }
+
+    pub fn set_times(
+        &self,
+        cwd: &str,
+        path: &str,
+        follow: bool,
+        times: [FileTime; 2],
+    ) -> Result<(), FsError> {
+        let _ns = self.inner.namespace_lock.lock();
+        let node = self.resolve_existing(cwd, path, follow)?;
+        node.fs.set_times(node.meta.ino, times)
+    }
+
     pub fn stat(&self, cwd: &str, path: &str, follow_last: bool) -> Result<Metadata, FsError> {
         let _ns = self.inner.namespace_lock.lock();
         Ok(self.resolve_existing(cwd, path, follow_last)?.meta)
@@ -600,21 +697,16 @@ impl Vfs {
 
     pub fn mkdir(&self, cwd: &str, path: &str, mode: u16) -> Result<Metadata, FsError> {
         let _ns = self.inner.namespace_lock.lock();
-        let (parent, name) = self.resolve_parent_and_name(cwd, path)?;
-        let target_abs = child_abs_path(&parent.abs_path, &name);
-        if self.is_active_mount_point(&target_abs) {
-            return Err(FsError::AlreadyExists);
-        }
+        let (parent, name) = self.vacant_entry(cwd, path, true)?;
         parent.fs.create_dir(parent.meta.ino, &name, mode)
     }
 
     pub fn symlink(&self, cwd: &str, target: &str, linkpath: &str) -> Result<Metadata, FsError> {
         let _ns = self.inner.namespace_lock.lock();
-        let (parent, name) = self.resolve_parent_and_name(cwd, linkpath)?;
-        let target_abs = child_abs_path(&parent.abs_path, &name);
-        if self.is_active_mount_point(&target_abs) {
-            return Err(FsError::AlreadyExists);
+        if target.is_empty() {
+            return Err(FsError::NotFound);
         }
+        let (parent, name) = self.vacant_entry(cwd, linkpath, false)?;
         parent.fs.create_symlink(parent.meta.ino, &name, target)
     }
 
@@ -628,16 +720,19 @@ impl Vfs {
     }
 
     pub fn hard_link(&self, cwd: &str, oldpath: &str, newpath: &str) -> Result<Metadata, FsError> {
+        self.link_at(cwd, oldpath, newpath, false)
+    }
+
+    pub fn link_at(
+        &self,
+        cwd: &str,
+        oldpath: &str,
+        newpath: &str,
+        follow_source: bool,
+    ) -> Result<Metadata, FsError> {
         let _ns = self.inner.namespace_lock.lock();
-        if newpath.ends_with('/') {
-            return Err(FsError::NotADirectory);
-        }
-        let target = self.resolve_existing(cwd, oldpath, false)?;
-        let (new_parent, new_name) = self.resolve_parent_and_name(cwd, newpath)?;
-        let new_abs = child_abs_path(&new_parent.abs_path, &new_name);
-        if self.is_active_mount_point(&new_abs) {
-            return Err(FsError::AlreadyExists);
-        }
+        let target = self.resolve_existing(cwd, oldpath, follow_source)?;
+        let (new_parent, new_name) = self.vacant_entry(cwd, newpath, false)?;
         if target.mount_id != new_parent.mount_id {
             return Err(FsError::CrossDevice);
         }
@@ -993,6 +1088,24 @@ impl Vfs {
         }
 
         Ok(WalkOutcome::Found(cur))
+    }
+
+    /// 创建目录项时，已存在的末级链接占用该名字。只有 mkdir 能在尾斜杠下创建新名字。
+    fn vacant_entry(
+        &self,
+        cwd: &str,
+        path: &str,
+        directory: bool,
+    ) -> Result<(ResolvedNode, String), FsError> {
+        let trimmed = path.trim_end_matches('/');
+        let lookup = if trimmed.is_empty() { path } else { trimmed };
+        match self.walk_path(cwd, lookup, false)? {
+            WalkOutcome::Found(_) => Err(FsError::AlreadyExists),
+            WalkOutcome::MissingLeaf { .. } if !directory && path.ends_with('/') => {
+                Err(FsError::NotFound)
+            }
+            WalkOutcome::MissingLeaf { parent, name, .. } => Ok((parent, name)),
+        }
     }
 
     /// 逐组件解析父目录（展开父路径中的所有符号链接后再处理 `..`），返回 `(父目录节点, 末级名)`。

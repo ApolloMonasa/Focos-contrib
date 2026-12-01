@@ -17,7 +17,7 @@ use focos_kernel::fs::{
     DevFs, Ext4Filesystem, Ext4Fs, FsClock, FsError, NullConsole, OpenFlags, ProcFs,
     ProcStateProvider, Vfs,
 };
-use focos_kernel::process::{self, BootVolume, ProgramFiles};
+use focos_kernel::process::{self, BootVolume};
 use focos_kernel::{hal, mm, platform};
 
 static BOOT_TIMEBASE_HZ: AtomicU64 = AtomicU64::new(0);
@@ -34,6 +34,46 @@ fn kernel_fs_timespec() -> (i64, u32) {
         }
     });
     ((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as u32)
+}
+
+#[derive(Default)]
+struct KernelConsole {
+    pending: spin::Mutex<Option<u8>>,
+}
+
+impl focos_kernel::fs::ConsoleIo for KernelConsole {
+    fn read_ready(&self) -> bool {
+        let mut pending = self.pending.lock();
+        if pending.is_none() {
+            *pending = hal::console_try_read();
+        }
+        pending.is_some()
+    }
+
+    fn read(&self, buf: &mut [u8]) -> Result<usize, FsError> {
+        let mut pending = self.pending.lock();
+        let mut n = 0;
+        for out in buf.iter_mut() {
+            let Some(byte) = pending.take().or_else(hal::console_try_read) else {
+                break;
+            };
+            *out = if byte == b'\r' { b'\n' } else { byte };
+            n += 1;
+            if *out == b'\n' {
+                break;
+            }
+        }
+        if n == 0 && !buf.is_empty() {
+            Err(FsError::WouldBlock)
+        } else {
+            Ok(n)
+        }
+    }
+
+    fn write(&self, data: &[u8]) -> Result<usize, FsError> {
+        hal::console_write_bytes(data);
+        Ok(data.len())
+    }
 }
 
 struct KernelProcProvider {
@@ -166,8 +206,34 @@ extern "C" fn kernel_main(_hart_id: usize, dtb_start: usize) -> ! {
                     {
                         run_ext4_smoke(blk, (boot.ram.end - boot.ram.start) / 1024);
                     } else {
-                        let root = BootVolume::mount(blk).expect("Ext4 boot volume mount failed");
-                        run_init(&root, &boot.bootargs, boot.timebase_hz);
+                        let ro = blk.read_only();
+                        let fs = Arc::new(Ext4Filesystem::new(
+                            Ext4Fs::mount_with_clock(blk, FsClock::new(kernel_fs_timespec), ro)
+                                .expect("Ext4 boot volume mount failed"),
+                        ));
+                        let vfs = Vfs::new(fs.clone());
+                        vfs.mount(
+                            "/dev",
+                            Arc::new(DevFs::new(Arc::new(KernelConsole::default()))),
+                        )
+                        .expect("mount /dev");
+                        vfs.mount(
+                            "/proc",
+                            Arc::new(ProcFs::new(Arc::new(KernelProcProvider {
+                                vfs: vfs.clone(),
+                                total_kib: ((boot.ram.end - boot.ram.start) / 1024) as u64,
+                            }))),
+                        )
+                        .expect("mount /proc");
+                        run_init(
+                            &BootVolume::new(vfs.clone()),
+                            &boot.bootargs,
+                            boot.timebase_hz,
+                        );
+                        vfs.umount("/proc").expect("unmount /proc");
+                        vfs.umount("/dev").expect("unmount /dev");
+                        vfs.sync_all().expect("sync root");
+                        fs.unmount().expect("unmount root");
                     }
                 }
             }
