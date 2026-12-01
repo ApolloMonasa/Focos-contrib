@@ -101,6 +101,14 @@ impl<D: BlockDevice + Send + 'static> Filesystem for Ext4Filesystem<D> {
         self.inner.lock().write_at(ino_u32(ino)?, offset, data)
     }
 
+    fn append_at(&self, ino: u64, data: &[u8]) -> Result<(u64, usize), FsError> {
+        let ino = ino_u32(ino)?;
+        let mut fs = self.inner.lock();
+        let end = fs.stat(ino)?.size;
+        let n = fs.write_at(ino, end, data)?;
+        Ok((end.saturating_add(n as u64), n))
+    }
+
     fn truncate(&self, ino: u64, size: u64) -> Result<(), FsError> {
         self.inner.lock().truncate(ino_u32(ino)?, size)
     }
@@ -170,5 +178,9 @@ impl<D: BlockDevice + Send + 'static> Filesystem for Ext4Filesystem<D> {
 
     fn sync(&self) -> Result<(), FsError> {
         self.inner.lock().sync()
+    }
+
+    fn unmount(&self) -> Result<(), FsError> {
+        self.inner.lock().unmount()
     }
 }

@@ -12,13 +12,13 @@ use spin::Mutex;
 
 use crate::fs::error::FsError;
 use crate::fs::vfs::{
-    DirEntry, Filesystem, Metadata, MountId, NodeKind, OpenFlags, SeekFrom, VfsInner,
+    DirEntry, Filesystem, FsKey, Metadata, NodeKind, OpenFlags, SeekFrom, VfsInner,
 };
 
 /// 打开文件描述（对应 Linux `struct file`），由 `FdTable` 通过 `Arc` 共享。
 pub struct OpenFileDescription {
     fs: Arc<dyn Filesystem>,
-    mount_id: MountId,
+    fs_key: FsKey,
     ino: u64,
     kind: NodeKind,
     flags: OpenFlags,
@@ -29,7 +29,7 @@ pub struct OpenFileDescription {
 impl OpenFileDescription {
     pub(crate) fn new(
         fs: Arc<dyn Filesystem>,
-        mount_id: MountId,
+        fs_key: FsKey,
         ino: u64,
         kind: NodeKind,
         flags: OpenFlags,
@@ -37,7 +37,7 @@ impl OpenFileDescription {
     ) -> Self {
         Self {
             fs,
-            mount_id,
+            fs_key,
             ino,
             kind,
             flags,
@@ -92,8 +92,9 @@ impl OpenFileDescription {
         }
         let mut off = self.offset.lock();
         if self.flags.contains(OpenFlags::APPEND) && self.kind == NodeKind::RegularFile {
-            let st = self.fs.stat(self.ino)?;
-            *off = st.size;
+            let (new_end, n) = self.fs.append_at(self.ino, data)?;
+            *off = new_end;
+            return Ok(n);
         }
         let n = self.fs.write_at(self.ino, *off, data)?;
         *off = off.saturating_add(n as u64);
@@ -149,7 +150,7 @@ impl OpenFileDescription {
 impl Drop for OpenFileDescription {
     fn drop(&mut self) {
         if let Some(vfs) = self.vfs.upgrade() {
-            vfs.release_open_inode(self.mount_id, self.ino, &self.fs);
+            vfs.release_open_inode(self.fs_key, self.ino, &self.fs);
         }
     }
 }
