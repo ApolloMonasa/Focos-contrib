@@ -139,6 +139,8 @@ struct MountEntry {
     mount_point: String,
     fs_key: FsKey,
     fs: Arc<dyn Filesystem>,
+    /// 该挂载点在宿主路径上经过的所有 `(fs_key, ino)`（含挂载点自身若已存在），用于跨重复挂载点保护 `rename`/`rmdir`。
+    ancestor_inodes: Vec<(FsKey, u64)>,
 }
 
 #[derive(Default)]
@@ -356,6 +358,7 @@ impl Vfs {
             mount_point: "/".to_string(),
             fs_key: fs_instance_key(&root_fs),
             fs: root_fs,
+            ancestor_inodes: Vec::new(),
         };
         Self {
             inner: Arc::new(VfsInner {
@@ -383,15 +386,21 @@ impl Vfs {
         if canonical_mp == "/" {
             return Err(FsError::Busy);
         }
-        if let Some(existing) = parent.fs.lookup(parent.meta.ino, &name)?
+        let existing_target = parent.fs.lookup(parent.meta.ino, &name)?;
+        if let Some(existing) = existing_target
             && existing.kind != NodeKind::Directory
         {
             return Err(FsError::NotADirectory);
         }
-        let mut mounts = self.inner.mounts.lock();
-        if mounts.iter().any(|m| m.mount_point == canonical_mp) {
+        // 拒绝重复挂载以及覆盖已有活动子挂载（保留原挂载树）。
+        if self.has_mount_at_or_under(&canonical_mp) {
             return Err(FsError::Busy);
         }
+        let mut ancestor_inodes = self.collect_path_inodes(&parent.abs_path)?;
+        if let Some(existing) = existing_target {
+            ancestor_inodes.push((parent.fs_key, existing.ino));
+        }
+        let mut mounts = self.inner.mounts.lock();
         let mut next_id = self.inner.next_mount_id.lock();
         let id = *next_id;
         *next_id += 1;
@@ -401,6 +410,7 @@ impl Vfs {
             mount_point: canonical_mp,
             fs_key,
             fs,
+            ancestor_inodes,
         });
         Ok(())
     }
@@ -667,6 +677,11 @@ impl Vfs {
         if self.has_mount_at_or_under(&target_abs) {
             return Err(FsError::Busy);
         }
+        if let Some(target) = parent.fs.lookup(parent.meta.ino, &name)?
+            && self.has_mount_on_node(parent.fs_key, target.ino)
+        {
+            return Err(FsError::Busy);
+        }
         let (ino, requires_reap) = parent.fs.rmdir(parent.meta.ino, &name)?;
         self.inner
             .handle_unlinked_inode(parent.fs_key, ino, requires_reap, &parent.fs)
@@ -679,6 +694,16 @@ impl Vfs {
         let old_abs = child_abs_path(&old_parent.abs_path, &old_name);
         let new_abs = child_abs_path(&new_parent.abs_path, &new_name);
         if self.has_mount_at_or_under(&old_abs) || self.has_mount_at_or_under(&new_abs) {
+            return Err(FsError::Busy);
+        }
+        if let Some(old_meta) = old_parent.fs.lookup(old_parent.meta.ino, &old_name)?
+            && self.has_mount_on_node(old_parent.fs_key, old_meta.ino)
+        {
+            return Err(FsError::Busy);
+        }
+        if let Some(new_meta) = new_parent.fs.lookup(new_parent.meta.ino, &new_name)?
+            && self.has_mount_on_node(new_parent.fs_key, new_meta.ino)
+        {
             return Err(FsError::Busy);
         }
         if old_parent.mount_id != new_parent.mount_id {
@@ -765,6 +790,27 @@ impl Vfs {
                     .strip_prefix(abs_path)
                     .is_some_and(|rest| rest.starts_with('/'))
         })
+    }
+
+    fn has_mount_on_node(&self, fs_key: FsKey, ino: u64) -> bool {
+        let mounts = self.inner.mounts.lock();
+        mounts
+            .iter()
+            .any(|m| m.ancestor_inodes.contains(&(fs_key, ino)))
+    }
+
+    fn collect_path_inodes(&self, abs_path: &str) -> Result<Vec<(FsKey, u64)>, FsError> {
+        let parts: Vec<String> = abs_path
+            .split('/')
+            .filter(|c| !c.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        let mut out = Vec::new();
+        for len in 0..=parts.len() {
+            let node = self.resolve_real_parts(&parts[..len])?;
+            out.push((node.fs_key, node.meta.ino));
+        }
+        Ok(out)
     }
 
     fn find_exact_mount(&self, abs_path: &str) -> Option<(MountId, FsKey, Arc<dyn Filesystem>)> {

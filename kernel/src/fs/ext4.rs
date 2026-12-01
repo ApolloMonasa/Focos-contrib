@@ -690,12 +690,14 @@ mod tests {
         {
             let disk = MemoryDisk::new(&mut backing).unwrap();
             let disk = Ext4Fs::format(disk).unwrap();
-            let mut fs = Ext4Fs::mount(disk).unwrap();
+            let mut fs =
+                Ext4Fs::mount_with_clock(disk, FsClock::new(|| (1_700_000_000, 0)), false).unwrap();
             assert!(!fs.is_read_only());
 
             let root = fs.root_inode();
             let dir = fs.create_dir(root, "work", 0o755).unwrap();
             assert_eq!(dir.kind, Ext4NodeKind::Directory);
+            assert_eq!(dir.mtime, 1_700_000_000);
 
             // 多块写入（12 KiB > 3 个 4 KiB Ext4 块）
             let mut payload = vec![0u8; 12 * 1024];

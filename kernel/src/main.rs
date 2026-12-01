@@ -340,12 +340,14 @@ fn run_ext4_smoke(mut blk: VirtIOBlock, total_kib: usize) {
         vfs.stat("/", "/out/hello.txt", false),
         Err(FsError::NotFound)
     );
-    assert!(
-        vfs.stat("/", "/out/renamed.txt", true)
-            .expect("stat renamed failed")
-            .mtime
-            > 0
-    );
+    if process::runtime::realtime_ns().is_some() {
+        assert!(
+            vfs.stat("/", "/out/renamed.txt", true)
+                .expect("stat renamed failed")
+                .mtime
+                > 0
+        );
+    }
 
     let mf = vfs
         .open("/", "/proc/mounts", OpenFlags::RDONLY, 0)
