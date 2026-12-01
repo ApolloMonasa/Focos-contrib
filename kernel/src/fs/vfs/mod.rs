@@ -22,6 +22,7 @@ pub use pseudo::{ConsoleIo, DevFs, NullConsole, ProcFs, ProcStateProvider};
 const MAX_SYMLINK_DEPTH: usize = 40;
 
 pub(crate) type FsKey = usize;
+type MountId = u64;
 
 fn fs_instance_key(fs: &Arc<dyn Filesystem>) -> FsKey {
     Arc::as_ptr(fs) as *const () as usize
@@ -92,6 +93,9 @@ bitflags! {
 /// 统一文件系统后端抽象（Ext4、FAT32、DevFs、ProcFs 均实现此接口）。
 pub trait Filesystem: Send + Sync {
     fn name(&self) -> &'static str;
+    fn is_read_only(&self) -> bool {
+        false
+    }
     fn root_inode(&self) -> u64;
     fn stat(&self, ino: u64) -> Result<Metadata, FsError>;
     fn lookup(&self, parent: u64, name: &str) -> Result<Option<Metadata>, FsError>;
@@ -131,6 +135,7 @@ pub trait Filesystem: Send + Sync {
 }
 
 struct MountEntry {
+    id: MountId,
     mount_point: String,
     fs_key: FsKey,
     fs: Arc<dyn Filesystem>,
@@ -147,6 +152,7 @@ pub(crate) struct VfsInner {
     /// 串行化路径解析/打开引用登记、解除链接/回收以及挂载/卸载，避免并发窗口导致节点提前回收。
     namespace_lock: Mutex<()>,
     mounts: Mutex<Vec<MountEntry>>,
+    next_mount_id: Mutex<MountId>,
     /// 按 `(文件系统实例键, inode)` 共享打开引用与待回收状态，同一后端多处挂载共享生命周期。
     open_inodes: Mutex<BTreeMap<(FsKey, u64), OpenInodeState>>,
 }
@@ -268,14 +274,20 @@ impl VfsInner {
 }
 
 struct ResolvedNode {
+    mount_id: MountId,
     fs_key: FsKey,
     fs: Arc<dyn Filesystem>,
     meta: Metadata,
+    abs_path: String,
 }
 
 enum WalkOutcome {
     Found(ResolvedNode),
-    MissingLeaf { parent: ResolvedNode, name: String },
+    MissingLeaf {
+        parent: ResolvedNode,
+        name: String,
+        trailing_slash: bool,
+    },
 }
 
 /// 统一 VFS 入口，管理挂载表、路径解析、文件打开与生命周期。
@@ -287,6 +299,7 @@ pub struct Vfs {
 impl Vfs {
     pub fn new(root_fs: Arc<dyn Filesystem>) -> Self {
         let root = MountEntry {
+            id: 1,
             mount_point: "/".to_string(),
             fs_key: fs_instance_key(&root_fs),
             fs: root_fs,
@@ -295,6 +308,7 @@ impl Vfs {
             inner: Arc::new(VfsInner {
                 namespace_lock: Mutex::new(()),
                 mounts: Mutex::new(alloc::vec![root]),
+                next_mount_id: Mutex::new(2),
                 open_inodes: Mutex::new(BTreeMap::new()),
             }),
         }
@@ -311,8 +325,12 @@ impl Vfs {
         if mounts.iter().any(|m| m.mount_point == norm) {
             return Err(FsError::Busy);
         }
+        let mut next_id = self.inner.next_mount_id.lock();
+        let id = *next_id;
+        *next_id += 1;
         let fs_key = fs_instance_key(&fs);
         mounts.push(MountEntry {
+            id,
             mount_point: norm,
             fs_key,
             fs,
@@ -361,13 +379,17 @@ impl Vfs {
         Ok(())
     }
 
-    /// 格式化当前挂载表，供 `/proc/mounts` 使用。
+    /// 格式化当前挂载表，供 `/proc/mounts` 使用（按后端实际只读状态输出 `ro`/`rw`）。
     pub fn mounts_text(&self) -> String {
         let mounts = self.inner.mounts.lock();
         let mut out = String::new();
         for m in mounts.iter() {
             let fs_name = m.fs.name();
-            out.push_str(&format!("{fs_name} {} {fs_name} rw 0 0\n", m.mount_point));
+            let opts = if m.fs.is_read_only() { "ro" } else { "rw" };
+            out.push_str(&format!(
+                "{fs_name} {} {fs_name} {opts} 0 0\n",
+                m.mount_point
+            ));
         }
         out
     }
@@ -394,15 +416,28 @@ impl Vfs {
                 }
                 node
             }
-            WalkOutcome::MissingLeaf { parent, name } => {
+            WalkOutcome::MissingLeaf {
+                parent,
+                name,
+                trailing_slash,
+            } => {
                 if !flags.contains(OpenFlags::CREAT) {
                     return Err(FsError::NotFound);
                 }
+                if trailing_slash {
+                    return Err(FsError::IsADirectory);
+                }
+                if parent.fs.is_read_only() {
+                    return Err(FsError::ReadOnly);
+                }
                 let meta = parent.fs.create_file(parent.meta.ino, &name, mode)?;
+                let abs_path = child_abs_path(&parent.abs_path, &name);
                 ResolvedNode {
+                    mount_id: parent.mount_id,
                     fs_key: parent.fs_key,
                     fs: parent.fs,
                     meta,
+                    abs_path,
                 }
             }
         };
@@ -413,6 +448,12 @@ impl Vfs {
         let writable = flags.contains(OpenFlags::WRONLY) || flags.contains(OpenFlags::RDWR);
         if resolved.meta.kind == NodeKind::Directory && writable {
             return Err(FsError::IsADirectory);
+        }
+        if (writable || flags.contains(OpenFlags::TRUNC))
+            && resolved.fs.is_read_only()
+            && resolved.meta.kind != NodeKind::CharDevice
+        {
+            return Err(FsError::ReadOnly);
         }
         if flags.contains(OpenFlags::TRUNC)
             && writable
@@ -470,9 +511,12 @@ impl Vfs {
 
     pub fn hard_link(&self, cwd: &str, oldpath: &str, newpath: &str) -> Result<Metadata, FsError> {
         let _ns = self.inner.namespace_lock.lock();
+        if newpath.ends_with('/') {
+            return Err(FsError::NotADirectory);
+        }
         let target = self.resolve_existing(cwd, oldpath, false)?;
         let (new_parent, new_name) = self.resolve_parent_and_name(cwd, newpath)?;
-        if target.fs_key != new_parent.fs_key {
+        if target.mount_id != new_parent.mount_id {
             return Err(FsError::CrossDevice);
         }
         new_parent
@@ -482,6 +526,18 @@ impl Vfs {
 
     pub fn unlink(&self, cwd: &str, path: &str) -> Result<(), FsError> {
         let _ns = self.inner.namespace_lock.lock();
+        if path.ends_with('/') {
+            let trimmed = path.trim_end_matches('/');
+            if trimmed.is_empty() {
+                return Err(FsError::IsADirectory);
+            }
+            let target = self.resolve_existing(cwd, trimmed, true)?;
+            return if target.meta.kind == NodeKind::Directory {
+                Err(FsError::IsADirectory)
+            } else {
+                Err(FsError::NotADirectory)
+            };
+        }
         let (parent, name) = self.resolve_parent_and_name(cwd, path)?;
         let (ino, requires_reap) = parent.fs.unlink(parent.meta.ino, &name)?;
         self.inner
@@ -491,6 +547,10 @@ impl Vfs {
     pub fn rmdir(&self, cwd: &str, path: &str) -> Result<(), FsError> {
         let _ns = self.inner.namespace_lock.lock();
         let (parent, name) = self.resolve_parent_and_name(cwd, path)?;
+        let target_abs = child_abs_path(&parent.abs_path, &name);
+        if self.is_active_mount_point(&target_abs) {
+            return Err(FsError::Busy);
+        }
         let (ino, requires_reap) = parent.fs.rmdir(parent.meta.ino, &name)?;
         self.inner
             .handle_unlinked_inode(parent.fs_key, ino, requires_reap, &parent.fs)
@@ -500,8 +560,36 @@ impl Vfs {
         let _ns = self.inner.namespace_lock.lock();
         let (old_parent, old_name) = self.resolve_parent_and_name(cwd, oldpath)?;
         let (new_parent, new_name) = self.resolve_parent_and_name(cwd, newpath)?;
-        if old_parent.fs_key != new_parent.fs_key {
+        let old_abs = child_abs_path(&old_parent.abs_path, &old_name);
+        let new_abs = child_abs_path(&new_parent.abs_path, &new_name);
+        if self.is_active_mount_point(&old_abs) || self.is_active_mount_point(&new_abs) {
+            return Err(FsError::Busy);
+        }
+        if old_parent.mount_id != new_parent.mount_id {
             return Err(FsError::CrossDevice);
+        }
+        if oldpath.ends_with('/') {
+            let old_meta = old_parent
+                .fs
+                .lookup(old_parent.meta.ino, &old_name)?
+                .ok_or(FsError::NotFound)?;
+            if old_meta.kind != NodeKind::Directory {
+                return Err(FsError::NotADirectory);
+            }
+        }
+        if newpath.ends_with('/') {
+            let old_meta = old_parent
+                .fs
+                .lookup(old_parent.meta.ino, &old_name)?
+                .ok_or(FsError::NotFound)?;
+            if old_meta.kind != NodeKind::Directory {
+                return Err(FsError::NotADirectory);
+            }
+            if let Some(new_meta) = new_parent.fs.lookup(new_parent.meta.ino, &new_name)?
+                && new_meta.kind != NodeKind::Directory
+            {
+                return Err(FsError::NotADirectory);
+            }
         }
         let replaced = old_parent.fs.rename(
             old_parent.meta.ino,
@@ -545,15 +633,20 @@ impl Vfs {
         Ok(())
     }
 
-    fn find_exact_mount(&self, abs_path: &str) -> Option<(FsKey, Arc<dyn Filesystem>)> {
+    fn is_active_mount_point(&self, abs_path: &str) -> bool {
+        let mounts = self.inner.mounts.lock();
+        mounts.iter().any(|m| m.mount_point == abs_path)
+    }
+
+    fn find_exact_mount(&self, abs_path: &str) -> Option<(MountId, FsKey, Arc<dyn Filesystem>)> {
         let mounts = self.inner.mounts.lock();
         mounts
             .iter()
             .find(|m| m.mount_point == abs_path)
-            .map(|m| (m.fs_key, m.fs.clone()))
+            .map(|m| (m.id, m.fs_key, m.fs.clone()))
     }
 
-    fn find_mount(&self, abs_path: &str) -> (FsKey, Arc<dyn Filesystem>, String) {
+    fn find_mount(&self, abs_path: &str) -> (MountId, FsKey, Arc<dyn Filesystem>, String) {
         let mounts = self.inner.mounts.lock();
         let mut best: Option<&MountEntry> = None;
         for m in mounts.iter() {
@@ -576,13 +669,13 @@ impl Vfs {
                 .trim_start_matches('/')
                 .to_string()
         };
-        (m.fs_key, m.fs.clone(), rel)
+        (m.id, m.fs_key, m.fs.clone(), rel)
     }
 
     /// 根据已展开符号链接的真实路径组件列表定位挂载点与节点。
     fn resolve_real_parts(&self, real_parts: &[String]) -> Result<ResolvedNode, FsError> {
         let abs = join_parts(real_parts);
-        let (fs_key, fs, rel) = self.find_mount(&abs);
+        let (mount_id, fs_key, fs, rel) = self.find_mount(&abs);
         let mut cur_ino = fs.root_inode();
         let mut cur_meta = fs.stat(cur_ino)?;
         for comp in rel.split('/').filter(|c| !c.is_empty()) {
@@ -593,9 +686,11 @@ impl Vfs {
             cur_ino = cur_meta.ino;
         }
         Ok(ResolvedNode {
+            mount_id,
             fs_key,
             fs,
             meta: cur_meta,
+            abs_path: abs,
         })
     }
 
@@ -611,11 +706,14 @@ impl Vfs {
         }
     }
 
-    /// 逐组件解析路径：先展开符号链接再处理 `..`，并支持跨挂载点回退与悬空链接末级创建定位。
+    /// 逐组件解析路径：先展开符号链接再处理 `..`，保留末尾 `/` 的目录约束，并支持跨挂载点回退与悬空链接末级创建定位。
     fn walk_path(&self, cwd: &str, path: &str, follow_last: bool) -> Result<WalkOutcome, FsError> {
         if path.is_empty() {
             return Err(FsError::NotFound);
         }
+        let trailing_slash = path.len() > 1 && path.ends_with('/');
+        let effective_follow_last = follow_last || trailing_slash;
+
         let mut queue: VecDeque<String> = VecDeque::new();
         if !path.starts_with('/') {
             for comp in cwd.split('/').filter(|c| !c.is_empty()) {
@@ -654,13 +752,16 @@ impl Vfs {
             // 优先匹配子挂载点（允许 `/dev`、`/proc` 等在根盘上不存在空目录时直接挂载）。
             real_parts.push(comp.clone());
             let candidate_abs = join_parts(&real_parts);
-            if let Some((mount_fs_key, mount_fs)) = self.find_exact_mount(&candidate_abs) {
+            if let Some((mount_id, mount_fs_key, mount_fs)) = self.find_exact_mount(&candidate_abs)
+            {
                 let root_ino = mount_fs.root_inode();
                 let root_meta = mount_fs.stat(root_ino)?;
                 cur = ResolvedNode {
+                    mount_id,
                     fs_key: mount_fs_key,
                     fs: mount_fs,
                     meta: root_meta,
+                    abs_path: candidate_abs,
                 };
                 continue;
             }
@@ -672,12 +773,13 @@ impl Vfs {
                         return Ok(WalkOutcome::MissingLeaf {
                             parent: cur,
                             name: comp,
+                            trailing_slash,
                         });
                     }
                     return Err(FsError::NotFound);
                 }
                 Some(next_meta) => {
-                    if next_meta.kind == NodeKind::Symlink && (!is_last || follow_last) {
+                    if next_meta.kind == NodeKind::Symlink && (!is_last || effective_follow_last) {
                         symlink_depth += 1;
                         if symlink_depth > MAX_SYMLINK_DEPTH {
                             return Err(FsError::TooManySymlinks);
@@ -701,9 +803,14 @@ impl Vfs {
                     } else {
                         real_parts.push(comp);
                         cur.meta = next_meta;
+                        cur.abs_path = join_parts(&real_parts);
                     }
                 }
             }
+        }
+
+        if trailing_slash && cur.meta.kind != NodeKind::Directory {
+            return Err(FsError::NotADirectory);
         }
 
         Ok(WalkOutcome::Found(cur))
@@ -735,6 +842,14 @@ impl Vfs {
             return Err(FsError::NotADirectory);
         }
         Ok((parent, name.to_string()))
+    }
+}
+
+fn child_abs_path(parent_abs: &str, name: &str) -> String {
+    if parent_abs == "/" {
+        format!("/{name}")
+    } else {
+        format!("{parent_abs}/{name}")
     }
 }
 

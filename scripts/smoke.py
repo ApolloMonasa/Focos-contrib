@@ -212,6 +212,39 @@ def run_ext4_smoke(mem="128M"):
         write_log(log, version, command, result.stdout, "PASS")
         print(f"PASS: EXT4-001 virtio-ext4 ({mem}, {version}); log: {log}")
 
+        # 回归：未带 `.focos_ext4_test` 标记的镜像运行 focos.ext4-smoke 后 SHA-256 必须完全不变。
+        unmarked_dir = tmp / "unmarked_seed"
+        unmarked_dir.mkdir()
+        (unmarked_dir / "keep.txt").write_text("do-not-touch\n", encoding="utf-8")
+        unmarked_disk = tmp / "ext4-unmarked.img"
+        with unmarked_disk.open("wb") as f:
+            f.truncate(8 * 1024 * 1024)
+        subprocess.run(
+            [mkfs_ext4, "-q", "-F", "-b", "4096", "-d", str(unmarked_dir), str(unmarked_disk)],
+            check=True,
+        )
+        before_sha = hashlib.sha256(unmarked_disk.read_bytes()).hexdigest()
+        unmarked_cmd = [
+            "qemu-system-riscv64", "-machine", "virt", "-bios", "default",
+            "-m", mem, "-smp", "1", "-nographic", "-no-reboot",
+            "-drive", f"file={unmarked_disk},if=none,format=raw,id=x0",
+            "-device", "virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0",
+            "-append", "focos.ext4-smoke",
+            "-kernel", str(ELF),
+        ]
+        unmarked_res = subprocess.run(
+            unmarked_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, timeout=30, check=False,
+        )
+        validate_result(unmarked_res.stdout, unmarked_res.returncode)
+        if "FOCOS_EXT4_OK" in unmarked_res.stdout:
+            sys.exit("FAIL: unmarked ext4 image unexpectedly triggered FOCOS_EXT4_OK")
+        after_sha = hashlib.sha256(unmarked_disk.read_bytes()).hexdigest()
+        if after_sha != before_sha:
+            sys.exit(
+                f"FAIL: unmarked ext4 image SHA-256 changed ({before_sha} -> {after_sha})"
+            )
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

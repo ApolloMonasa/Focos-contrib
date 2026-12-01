@@ -667,3 +667,136 @@ fn umount_syncs_and_retains_mount_on_failure_and_retries_failed_reap() {
     vfs.sync_all().unwrap();
     root_fs.unmount().unwrap();
 }
+
+#[test]
+fn trailing_slash_on_regular_file_returns_enotdir_without_modifying_file() {
+    let (vfs, root_fs) = make_ext4_vfs();
+    let f = vfs
+        .open(
+            "/",
+            "/report.txt",
+            OpenFlags::RDWR | OpenFlags::CREAT,
+            0o644,
+        )
+        .unwrap();
+    f.write(b"keep-intact").unwrap();
+    drop(f);
+
+    assert_eq!(
+        vfs.open("/", "/report.txt/", OpenFlags::WRONLY | OpenFlags::TRUNC, 0)
+            .err(),
+        Some(FsError::NotADirectory)
+    );
+    assert_eq!(vfs.unlink("/", "/report.txt/"), Err(FsError::NotADirectory));
+
+    let rf = vfs.open("/", "/report.txt", OpenFlags::RDONLY, 0).unwrap();
+    let mut buf = [0u8; 16];
+    let n = rf.read(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"keep-intact");
+    drop(rf);
+
+    vfs.sync_all().unwrap();
+    root_fs.unmount().unwrap();
+}
+
+#[test]
+fn active_mount_point_rejects_rmdir_and_rename_with_ebusy() {
+    let (vfs, root_fs) = make_ext4_vfs();
+    let (_, sub_ext4) = make_ext4_vfs();
+    vfs.mkdir("/", "/mnt", 0o755).unwrap();
+    vfs.mkdir("/", "/other", 0o755).unwrap();
+    vfs.mount("/mnt", sub_ext4).unwrap();
+
+    assert_eq!(vfs.rmdir("/", "/mnt"), Err(FsError::Busy));
+    assert_eq!(vfs.rename("/", "/mnt", "/moved"), Err(FsError::Busy));
+    assert_eq!(vfs.rename("/", "/other", "/mnt"), Err(FsError::Busy));
+
+    vfs.umount("/mnt").unwrap();
+    assert!(vfs.stat("/", "/mnt", true).is_ok());
+
+    vfs.sync_all().unwrap();
+    root_fs.unmount().unwrap();
+}
+
+#[test]
+fn cross_mount_rename_on_same_backend_returns_exdev() {
+    let (vfs, root_fs) = make_ext4_vfs();
+    vfs.mount("/alias", root_fs.clone()).unwrap();
+
+    let f = vfs
+        .open("/", "/a", OpenFlags::RDWR | OpenFlags::CREAT, 0o644)
+        .unwrap();
+    f.write(b"x").unwrap();
+    drop(f);
+
+    assert_eq!(vfs.rename("/", "/a", "/alias/b"), Err(FsError::CrossDevice));
+    assert_eq!(
+        vfs.hard_link("/", "/a", "/alias/b"),
+        Err(FsError::CrossDevice)
+    );
+
+    vfs.umount("/alias").unwrap();
+    vfs.sync_all().unwrap();
+    root_fs.unmount().unwrap();
+}
+
+#[test]
+fn readonly_ext4_rejects_writable_open_with_erofs_and_shows_ro_in_proc_mounts() {
+    let (vfs, root_fs) = make_ext4_vfs();
+
+    // 构造只读 Ext4 镜像并挂载到 `/ro`
+    let mut ro_disk = Ext4Fs::format(OwnedVecDisk::new(32 * 1024 * 1024)).unwrap();
+    {
+        let mut rw = Ext4Fs::mount(&mut ro_disk).unwrap();
+        rw.write_file_all("/ro_file.txt", b"readonly-data").unwrap();
+        rw.sync().unwrap();
+        rw.unmount().unwrap();
+    }
+    let ro_ext4 = Ext4Fs::mount_readonly(ro_disk).unwrap();
+    vfs.mount("/ro", Arc::new(Ext4Filesystem::new(ro_ext4)))
+        .unwrap();
+    let proc_provider = Arc::new(LiveProcProvider { vfs: vfs.clone() });
+    vfs.mount("/proc", Arc::new(ProcFs::new(proc_provider)))
+        .unwrap();
+
+    assert_eq!(
+        vfs.open("/", "/ro/ro_file.txt", OpenFlags::WRONLY, 0).err(),
+        Some(FsError::ReadOnly)
+    );
+    assert_eq!(
+        vfs.open("/", "/ro/ro_file.txt", OpenFlags::RDWR, 0).err(),
+        Some(FsError::ReadOnly)
+    );
+    assert_eq!(
+        vfs.open(
+            "/",
+            "/ro/new.txt",
+            OpenFlags::RDWR | OpenFlags::CREAT,
+            0o644
+        )
+        .err(),
+        Some(FsError::ReadOnly)
+    );
+
+    let rf = vfs
+        .open("/", "/ro/ro_file.txt", OpenFlags::RDONLY, 0)
+        .unwrap();
+    let mut buf = [0u8; 16];
+    let n = rf.read(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"readonly-data");
+    drop(rf);
+
+    let mf = vfs.open("/", "/proc/mounts", OpenFlags::RDONLY, 0).unwrap();
+    let mut mbuf = vec![0u8; 256];
+    let mn = mf.read(&mut mbuf).unwrap();
+    let mstr = core::str::from_utf8(&mbuf[..mn]).unwrap();
+    assert!(mstr.contains("ext4 / ext4 rw 0 0"));
+    assert!(mstr.contains("ext4 /ro ext4 ro 0 0"));
+    assert!(mstr.contains("proc /proc proc ro 0 0"));
+    drop(mf);
+
+    vfs.umount("/ro").unwrap();
+    vfs.umount("/proc").unwrap();
+    vfs.sync_all().unwrap();
+    root_fs.unmount().unwrap();
+}

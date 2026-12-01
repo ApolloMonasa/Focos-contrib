@@ -146,11 +146,18 @@ extern "C" fn kernel_main(_hart_id: usize, dtb_start: usize) -> ! {
                         .take_while(|word| *word != "--")
                         .any(|s| s == "focos.ext4-smoke")
                     {
-                        let ext4 = Ext4Fs::mount(blk).expect("ext4 mount failed");
-                        let root_fs = Arc::new(Ext4Filesystem::new(ext4));
-                        let vfs = Vfs::new(root_fs.clone());
-                        // 仅当存在专用测试标记文件时执行可写验收，避免修改真实比赛镜像。
-                        if vfs.stat("/", "/.focos_ext4_test", true).is_ok() {
+                        // 先以只读不重放日志模式探测专用测试标记，确保未标记镜像零写入、哈希不变。
+                        let is_test_disk = {
+                            let mut ro =
+                                Ext4Fs::mount_readonly(&mut blk).expect("ext4 ro probe failed");
+                            let has_marker = ro.resolve_path("/.focos_ext4_test", true).is_ok();
+                            ro.unmount().expect("ext4 ro unmount failed");
+                            has_marker
+                        };
+                        if is_test_disk {
+                            let ext4 = Ext4Fs::mount(blk).expect("ext4 mount failed");
+                            let root_fs = Arc::new(Ext4Filesystem::new(ext4));
+                            let vfs = Vfs::new(root_fs.clone());
                             vfs.mount("/dev", Arc::new(DevFs::new(Arc::new(NullConsole))))
                                 .expect("mount /dev failed");
                             let total_kib = ((boot.ram.end - boot.ram.start) / 1024) as u64;
@@ -262,16 +269,14 @@ extern "C" fn kernel_main(_hart_id: usize, dtb_start: usize) -> ! {
                             let mut mbuf = [0u8; 128];
                             let mn = mf.read(&mut mbuf).unwrap();
                             let mstr = core::str::from_utf8(&mbuf[..mn]).unwrap();
-                            assert!(mstr.contains("ext4 / ext4"));
-                            assert!(mstr.contains("devtmpfs /dev"));
-                            assert!(mstr.contains("proc /proc"));
+                            assert!(mstr.contains("ext4 / ext4 rw"));
+                            assert!(mstr.contains("devtmpfs /dev devtmpfs rw"));
+                            assert!(mstr.contains("proc /proc proc ro"));
                             drop(mf);
 
                             vfs.sync_all().expect("vfs sync failed");
                             root_fs.unmount().expect("ext4 unmount failed");
                             hal::console_write("FOCOS_EXT4_OK\n");
-                        } else {
-                            root_fs.unmount().expect("ext4 unmount failed");
                         }
                     } else {
                         let root = BootVolume::mount(blk).expect("Ext4 boot volume mount failed");

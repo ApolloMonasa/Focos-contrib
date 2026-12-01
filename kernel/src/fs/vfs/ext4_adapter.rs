@@ -67,6 +67,10 @@ impl<D: BlockDevice + Send + 'static> Filesystem for Ext4Filesystem<D> {
         "ext4"
     }
 
+    fn is_read_only(&self) -> bool {
+        self.inner.lock().is_read_only()
+    }
+
     fn root_inode(&self) -> u64 {
         u64::from(self.inner.lock().root_inode())
     }

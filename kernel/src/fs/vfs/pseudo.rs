@@ -269,6 +269,10 @@ impl Filesystem for ProcFs {
         "proc"
     }
 
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
     fn root_inode(&self) -> u64 {
         PROC_ROOT_INO
     }
