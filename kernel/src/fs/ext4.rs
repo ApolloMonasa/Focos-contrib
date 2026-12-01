@@ -220,27 +220,30 @@ impl<D: BlockDevice> BlockIo for BlockDeviceIo<D> {
     }
 }
 
-/// 平台无关时钟适配（可注入自定义时间函数，默认返回 Unix epoch）。
+/// 平台无关时钟适配（可注入自定义 `(秒, 纳秒)` 时间函数，默认返回 Unix epoch）。
 #[derive(Clone, Copy)]
 pub struct FsClock {
-    now_secs: fn() -> i64,
+    now_timespec: fn() -> (i64, u32),
 }
 
 impl FsClock {
-    pub const fn new(now_secs: fn() -> i64) -> Self {
-        Self { now_secs }
+    pub const fn new(now_timespec: fn() -> (i64, u32)) -> Self {
+        Self { now_timespec }
     }
 }
 
 impl Default for FsClock {
     fn default() -> Self {
-        Self { now_secs: || 0 }
+        Self {
+            now_timespec: || (0, 0),
+        }
     }
 }
 
 impl Clock for FsClock {
     fn now(&self) -> Ext4Result<Ext4Timestamp> {
-        Ok(Ext4Timestamp::new((self.now_secs)(), 0))
+        let (sec, nsec) = (self.now_timespec)();
+        Ok(Ext4Timestamp::new(sec, nsec))
     }
 }
 

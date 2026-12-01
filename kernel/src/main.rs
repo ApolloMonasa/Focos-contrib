@@ -10,13 +10,31 @@ use alloc::{
     string::{String, ToString},
     vec,
 };
+use core::sync::atomic::{AtomicU64, Ordering};
 use focos_kernel::block::{BLOCK_SIZE, BlockDevice, BlockError};
 use focos_kernel::drivers::virtio_blk::VirtIOBlock;
 use focos_kernel::fs::{
-    DevFs, Ext4Filesystem, Ext4Fs, FsError, NullConsole, OpenFlags, ProcFs, ProcStateProvider, Vfs,
+    DevFs, Ext4Filesystem, Ext4Fs, FsClock, FsError, NullConsole, OpenFlags, ProcFs,
+    ProcStateProvider, Vfs,
 };
 use focos_kernel::process::{self, BootVolume, ProgramFiles};
 use focos_kernel::{hal, mm, platform};
+
+static BOOT_TIMEBASE_HZ: AtomicU64 = AtomicU64::new(0);
+
+/// 提供给文件系统层的时间戳回调：优先使用 RTC 实时时间，无 RTC 时退化为单调时钟，保证增量 `make` 语义。
+fn kernel_fs_timespec() -> (i64, u32) {
+    let ns = process::runtime::realtime_ns().unwrap_or_else(|| {
+        let freq = BOOT_TIMEBASE_HZ.load(Ordering::Relaxed);
+        if freq == 0 {
+            0
+        } else {
+            let ns = u128::from(hal::read_time()) * 1_000_000_000 / u128::from(freq);
+            u64::try_from(ns).unwrap_or(u64::MAX)
+        }
+    });
+    ((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as u32)
+}
 
 struct KernelProcProvider {
     vfs: Vfs,
@@ -45,6 +63,7 @@ extern "C" fn kernel_main(_hart_id: usize, dtb_start: usize) -> ! {
 
     // SAFETY: entry.S 保持 a1 为 OpenSBI 传入的设备树地址，当前恒等访问有效。
     let boot = unsafe { platform::probe_boot_info(dtb_start) };
+    BOOT_TIMEBASE_HZ.store(boot.timebase_hz, Ordering::Relaxed);
     process::runtime::init(boot.random_seed, boot.realtime, boot.timebase_hz);
     hal::console_write_fmt(format_args!(
         "FocOS RAM: [{:#x}, {:#x}) ({} MiB), usable: [{:#x}, {:#x}), timebase: {} Hz\n",
@@ -278,7 +297,8 @@ fn run_ext4_smoke(mut blk: VirtIOBlock, total_kib: usize) {
         return;
     }
     let root_fs = Arc::new(Ext4Filesystem::new(
-        Ext4Fs::mount(blk).expect("ext4 mount failed"),
+        Ext4Fs::mount_with_clock(blk, FsClock::new(kernel_fs_timespec), false)
+            .expect("ext4 mount failed"),
     ));
     let vfs = Vfs::new(root_fs.clone());
     vfs.mount("/dev", Arc::new(DevFs::new(Arc::new(NullConsole))))
@@ -319,6 +339,12 @@ fn run_ext4_smoke(mut blk: VirtIOBlock, total_kib: usize) {
     assert_eq!(
         vfs.stat("/", "/out/hello.txt", false),
         Err(FsError::NotFound)
+    );
+    assert!(
+        vfs.stat("/", "/out/renamed.txt", true)
+            .expect("stat renamed failed")
+            .mtime
+            > 0
     );
 
     let mf = vfs
