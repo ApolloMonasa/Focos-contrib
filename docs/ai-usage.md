@@ -108,3 +108,7 @@ Antigravity（Gemini）辅助盘点项目进度与代码复杂度后，按负责
 ## 2026-11-30 单核用户进程与管道
 
 Codex 辅助实现并复核了 [CORE-001](../specs/CORE-001.md)。QEMU 8.2.2 上通过 `make check`，并实测了中断恢复、用户任务切换、退出回收和两套 BusyBox 的管道。固定比赛盘的默认入口因内层脚本缺少执行权限，两套 basic 均执行 0 项。显式用 `sh` 运行原脚本后，官方判分器对 musl 和 glibc 均给出 21/32 项完整通过、65/102 条断言通过。跨模块联调和真板验证待完成。
+
+## 2026-12-01 可读写 Ext4 后端与统一 VFS/FD（#22 / #7）
+
+Antigravity（Gemini）辅助实现并按 Codex 与队友审阅意见修订了架构无关的 `kernel/src/fs/` 模块：引入 `rsext4 0.9.2`（Apache-2.0）对接统一 `BlockDevice` 与实时/单调 `FsClock`，实现统一 `Vfs`/`FdTable`、多挂载点管理、符号链接与末尾 `/` 约束、原子 `O_APPEND`、`unlink`-while-open 延迟回收与重试、唯一 `dev_id` 及 `/dev` `/proc` 伪文件系统。本地（Rust 1.99.0、QEMU 11.1.3）`make check` 通过 19 项 Rust 单测、36 项 Python 测试、QEMU `128M`/`1G` 启动、VirtIO-blk、VirtIO-Ext4 落盘（含 `e2fsck -fn`、`debugfs`、`mtime > 0` 与未标记盘 SHA-256 不变校验）及全部 `process-smoke`。尚未将 `process/syscall.rs` 切换至统一 VFS，亦未在 VisionFive2 真板验证。

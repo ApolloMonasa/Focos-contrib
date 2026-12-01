@@ -3,16 +3,54 @@
 
 extern crate alloc;
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use alloc::{
     format,
     string::{String, ToString},
     vec,
 };
+use core::sync::atomic::{AtomicU64, Ordering};
 use focos_kernel::block::{BLOCK_SIZE, BlockDevice, BlockError};
 use focos_kernel::drivers::virtio_blk::VirtIOBlock;
+use focos_kernel::fs::{
+    DevFs, Ext4Filesystem, Ext4Fs, FsClock, FsError, NullConsole, OpenFlags, ProcFs,
+    ProcStateProvider, Vfs,
+};
 use focos_kernel::process::{self, BootVolume, ProgramFiles};
 use focos_kernel::{hal, mm, platform};
+
+static BOOT_TIMEBASE_HZ: AtomicU64 = AtomicU64::new(0);
+
+/// 提供给文件系统层的时间戳回调：优先使用 RTC 实时时间，无 RTC 时退化为单调时钟，保证增量 `make` 语义。
+fn kernel_fs_timespec() -> (i64, u32) {
+    let ns = process::runtime::realtime_ns().unwrap_or_else(|| {
+        let freq = BOOT_TIMEBASE_HZ.load(Ordering::Relaxed);
+        if freq == 0 {
+            0
+        } else {
+            let ns = u128::from(hal::read_time()) * 1_000_000_000 / u128::from(freq);
+            u64::try_from(ns).unwrap_or(u64::MAX)
+        }
+    });
+    ((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as u32)
+}
+
+struct KernelProcProvider {
+    vfs: Vfs,
+    total_kib: u64,
+}
+
+impl ProcStateProvider for KernelProcProvider {
+    fn mounts_text(&self) -> String {
+        self.vfs.mounts_text()
+    }
+
+    fn memory_kib(&self) -> (u64, u64) {
+        let free_kib = (mm::available_frames() as u64) * 4;
+        (free_kib, self.total_kib)
+    }
+}
 
 #[cfg(not(target_arch = "riscv64"))]
 compile_error!("FocOS currently supports only riscv64; LoongArch is a future milestone");
@@ -25,6 +63,7 @@ extern "C" fn kernel_main(_hart_id: usize, dtb_start: usize) -> ! {
 
     // SAFETY: entry.S 保持 a1 为 OpenSBI 传入的设备树地址，当前恒等访问有效。
     let boot = unsafe { platform::probe_boot_info(dtb_start) };
+    BOOT_TIMEBASE_HZ.store(boot.timebase_hz, Ordering::Relaxed);
     process::runtime::init(boot.random_seed, boot.realtime, boot.timebase_hz);
     hal::console_write_fmt(format_args!(
         "FocOS RAM: [{:#x}, {:#x}) ({} MiB), usable: [{:#x}, {:#x}), timebase: {} Hz\n",
@@ -119,8 +158,17 @@ extern "C" fn kernel_main(_hart_id: usize, dtb_start: usize) -> ! {
                 blk.read_block(2, &mut superblock)
                     .expect("root disk read failed");
                 if superblock[56..58] == [0x53, 0xef] {
-                    let root = BootVolume::mount(blk).expect("Ext4 boot volume mount failed");
-                    run_init(&root, &boot.bootargs, boot.timebase_hz);
+                    if boot
+                        .bootargs
+                        .split_whitespace()
+                        .take_while(|word| *word != "--")
+                        .any(|s| s == "focos.ext4-smoke")
+                    {
+                        run_ext4_smoke(blk, (boot.ram.end - boot.ram.start) / 1024);
+                    } else {
+                        let root = BootVolume::mount(blk).expect("Ext4 boot volume mount failed");
+                        run_init(&root, &boot.bootargs, boot.timebase_hz);
+                    }
                 }
             }
         }
@@ -230,4 +278,87 @@ fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
     hal::console_write("FOCOS_PANIC\n");
     hal::console_write_fmt(format_args!("{info}\n"));
     hal::shutdown(true)
+}
+
+/// 临时 VirtIO-Ext4 落盘冒烟（仅在 `focos.ext4-smoke` 且盘带 `/.focos_ext4_test` 标记时运行；
+/// 待系统调用接入统一 VFS 后由官方测试替代）。
+fn run_ext4_smoke(mut blk: VirtIOBlock, total_kib: usize) {
+    let is_test_disk = {
+        let mut ro = Ext4Fs::mount_readonly(&mut blk).expect("ext4 ro probe failed");
+        let has_marker = match ro.resolve_path("/.focos_ext4_test", true) {
+            Ok(_) => true,
+            Err(FsError::NotFound) => false,
+            Err(err) => panic!("ext4 ro marker probe failed: {err:?}"),
+        };
+        ro.unmount().expect("ext4 ro unmount failed");
+        has_marker
+    };
+    if !is_test_disk {
+        return;
+    }
+    let root_fs = Arc::new(Ext4Filesystem::new(
+        Ext4Fs::mount_with_clock(blk, FsClock::new(kernel_fs_timespec), false)
+            .expect("ext4 mount failed"),
+    ));
+    let vfs = Vfs::new(root_fs.clone());
+    vfs.mount("/dev", Arc::new(DevFs::new(Arc::new(NullConsole))))
+        .expect("mount /dev failed");
+    vfs.mount(
+        "/proc",
+        Arc::new(ProcFs::new(Arc::new(KernelProcProvider {
+            vfs: vfs.clone(),
+            total_kib: total_kib as u64,
+        }))),
+    )
+    .expect("mount /proc failed");
+
+    let seed_f = vfs
+        .open("/", "/seed.txt", OpenFlags::RDONLY, 0)
+        .expect("open /seed.txt failed");
+    let mut seed = [0u8; 32];
+    let sn = seed_f.read(&mut seed).expect("read /seed.txt failed");
+    assert_eq!(&seed[..sn], b"FOCOS_EXT4_SEED_V1\n");
+    drop(seed_f);
+
+    vfs.mkdir("/", "/out", 0o755).expect("mkdir /out failed");
+    let payload: Vec<u8> = (0..8192usize)
+        .map(|i| ((i * 11 + 5) & 0xff) as u8)
+        .collect();
+    let f = vfs
+        .open(
+            "/out",
+            "hello.txt",
+            OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::TRUNC,
+            0o644,
+        )
+        .expect("create /out/hello.txt failed");
+    assert_eq!(f.write(&payload).expect("write failed"), payload.len());
+    drop(f);
+    vfs.rename("/out", "hello.txt", "renamed.txt")
+        .expect("rename failed");
+    assert_eq!(
+        vfs.stat("/", "/out/hello.txt", false),
+        Err(FsError::NotFound)
+    );
+    if process::runtime::realtime_ns().is_some() {
+        assert!(
+            vfs.stat("/", "/out/renamed.txt", true)
+                .expect("stat renamed failed")
+                .mtime
+                > 0
+        );
+    }
+
+    let mf = vfs
+        .open("/", "/proc/mounts", OpenFlags::RDONLY, 0)
+        .expect("open /proc/mounts failed");
+    let mut mbuf = [0u8; 128];
+    let mn = mf.read(&mut mbuf).unwrap();
+    let mstr = core::str::from_utf8(&mbuf[..mn]).unwrap();
+    assert!(mstr.contains("ext4 / ext4 rw") && mstr.contains("proc /proc proc ro"));
+    drop(mf);
+
+    vfs.sync_all().expect("vfs sync failed");
+    root_fs.unmount().expect("ext4 unmount failed");
+    hal::console_write("FOCOS_EXT4_OK\n");
 }
