@@ -520,7 +520,6 @@ impl<D: BlockDevice> Ext4Fs<D> {
             return self.stat(cur);
         }
 
-        let mut stack: Vec<u32> = vec![cur];
         for (idx, comp) in components.iter().enumerate() {
             let is_last = idx + 1 == components.len();
             if *comp == "." {
@@ -529,7 +528,6 @@ impl<D: BlockDevice> Ext4Fs<D> {
             if *comp == ".." {
                 if let Some(parent) = self.lookup(cur, "..")? {
                     cur = parent.ino;
-                    stack.push(cur);
                 }
                 continue;
             }
@@ -543,13 +541,10 @@ impl<D: BlockDevice> Ext4Fs<D> {
                 let target = self.read_symlink(next.ino)?;
                 let resolved = self.resolve_path_inner(cur, &target, true, depth + 1)?;
                 cur = resolved.ino;
-                stack.push(cur);
             } else {
                 cur = next.ino;
-                stack.push(cur);
             }
         }
-        let _ = stack;
         self.stat(cur)
     }
 
