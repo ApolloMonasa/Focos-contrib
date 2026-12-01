@@ -303,3 +303,68 @@ fn vfs_mount_on_case_insensitive_fat32_matches_host_inode_for_all_aliases() {
     vfs.sync_all().unwrap();
     root_fs.unmount().unwrap();
 }
+
+#[test]
+fn devfs_block_device_sync_and_truncate_semantics() {
+    use crate::block::SharedBlockDevice;
+    use crate::fs::vfs::Filesystem;
+
+    struct CustomFlushDev {
+        flush_res: fn() -> Result<(), BlockError>,
+    }
+
+    impl SharedBlockDevice for CustomFlushDev {
+        fn read_only(&self) -> bool {
+            false
+        }
+        fn block_count(&self) -> u64 {
+            16
+        }
+        fn read_block(&self, _block: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
+            buffer.fill(0);
+            Ok(())
+        }
+        fn write_block(&self, _block: u64, _buffer: &[u8]) -> Result<(), BlockError> {
+            Ok(())
+        }
+        fn flush(&self) -> Result<(), BlockError> {
+            (self.flush_res)()
+        }
+    }
+
+    let (vfs, root_fs) = make_ext4_vfs();
+    let dev_fs = Arc::new(DevFs::with_block_devices(
+        Arc::new(NullConsole),
+        vec![
+            (
+                "unsup".into(),
+                Arc::new(CustomFlushDev {
+                    flush_res: || Err(BlockError::Unsupported),
+                }),
+            ),
+            (
+                "iofail".into(),
+                Arc::new(CustomFlushDev {
+                    flush_res: || Err(BlockError::Io),
+                }),
+            ),
+        ],
+    ));
+    vfs.mount("/dev", dev_fs.clone()).unwrap();
+
+    let unsup_fd = vfs.open("/", "/dev/unsup", OpenFlags::RDWR, 0).unwrap();
+    assert_eq!(unsup_fd.sync(), Ok(()));
+    assert_eq!(
+        dev_fs.truncate(unsup_fd.ino(), 0),
+        Err(FsError::InvalidInput)
+    );
+    drop(unsup_fd);
+
+    let iofail_fd = vfs.open("/", "/dev/iofail", OpenFlags::RDWR, 0).unwrap();
+    assert_eq!(iofail_fd.sync(), Err(FsError::Io));
+    drop(iofail_fd);
+
+    vfs.umount("/dev").unwrap();
+    vfs.sync_all().unwrap();
+    root_fs.unmount().unwrap();
+}

@@ -55,6 +55,7 @@ pub struct Fat32DirEntry {
 struct FatNode {
     ino: u64,
     kind: NodeKind,
+    attr: u8,
     first_cluster: u32,
     size: u64,
     mode: u16,
@@ -335,6 +336,7 @@ impl<D: BlockDevice> Fat32Fs<D> {
             FatNode {
                 ino: ROOT_INO,
                 kind: NodeKind::Directory,
+                attr: ATTR_DIRECTORY,
                 first_cluster: root_clus,
                 size: 0,
                 mode: 0o040755,
@@ -765,7 +767,9 @@ impl<D: BlockDevice> Fat32Fs<D> {
         slot: usize,
     ) -> Result<[u8; DIR_ENTRY_SIZE], FsError> {
         let entries_per_clus = self.geo.bytes_per_clus / DIR_ENTRY_SIZE;
-        let clus = chain[slot / entries_per_clus];
+        let clus = *chain
+            .get(slot / entries_per_clus)
+            .ok_or(FsError::Corrupted)?;
         let off = (slot % entries_per_clus) * DIR_ENTRY_SIZE;
         let mut entry = [0u8; DIR_ENTRY_SIZE];
         self.read_cluster_slice(clus, off, &mut entry)?;
@@ -779,7 +783,9 @@ impl<D: BlockDevice> Fat32Fs<D> {
         entry: &[u8; DIR_ENTRY_SIZE],
     ) -> Result<(), FsError> {
         let entries_per_clus = self.geo.bytes_per_clus / DIR_ENTRY_SIZE;
-        let clus = chain[slot / entries_per_clus];
+        let clus = *chain
+            .get(slot / entries_per_clus)
+            .ok_or(FsError::Corrupted)?;
         let off = (slot % entries_per_clus) * DIR_ENTRY_SIZE;
         self.write_cluster_slice(clus, off, entry)
     }
@@ -894,6 +900,7 @@ impl<D: BlockDevice> Fat32Fs<D> {
                             FatNode {
                                 ino: id,
                                 kind,
+                                attr,
                                 first_cluster: fst_clus,
                                 size,
                                 mode,
@@ -1259,18 +1266,29 @@ impl<D: BlockDevice> Fat32Fs<D> {
             return Err(FsError::ReadOnly);
         }
         let now = self.now_sec();
-        let node = self.nodes.get_mut(&ino).ok_or(FsError::NotFound)?;
-        match times[0] {
-            FileTime::Set(t) => node.atime = t,
-            FileTime::Now => node.atime = now,
-            FileTime::Omit => {}
+        let (old_atime, old_mtime) = {
+            let node = self.nodes.get_mut(&ino).ok_or(FsError::NotFound)?;
+            let prev = (node.atime, node.mtime);
+            match times[0] {
+                FileTime::Set(t) => node.atime = t,
+                FileTime::Now => node.atime = now,
+                FileTime::Omit => {}
+            }
+            match times[1] {
+                FileTime::Set(t) => node.mtime = t,
+                FileTime::Now => node.mtime = now,
+                FileTime::Omit => {}
+            }
+            prev
+        };
+        if let Err(err) = self.sync_node_dirent(ino) {
+            if let Some(node) = self.nodes.get_mut(&ino) {
+                node.atime = old_atime;
+                node.mtime = old_mtime;
+            }
+            return Err(err);
         }
-        match times[1] {
-            FileTime::Set(t) => node.mtime = t,
-            FileTime::Now => node.mtime = now,
-            FileTime::Omit => {}
-        }
-        self.sync_node_dirent(ino)
+        Ok(())
     }
 
     fn alloc_dir_slots(
@@ -1432,6 +1450,7 @@ impl<D: BlockDevice> Fat32Fs<D> {
         let node = FatNode {
             ino,
             kind: NodeKind::RegularFile,
+            attr: ATTR_ARCHIVE,
             first_cluster: 0,
             size: 0,
             mode: 0o100644,
@@ -1494,6 +1513,7 @@ impl<D: BlockDevice> Fat32Fs<D> {
         let node = FatNode {
             ino,
             kind: NodeKind::Directory,
+            attr: ATTR_DIRECTORY,
             first_cluster: new_clus,
             size: 0,
             mode: 0o040755,
@@ -1628,11 +1648,7 @@ impl<D: BlockDevice> Fat32Fs<D> {
             }
             // 同 inode 仅改大小写：新分配目录项后清理旧目录项，绝不回收自身 inode。
             let src_node = self.node(src_stat.ino)?.clone();
-            let attr = if src_node.kind == NodeKind::Directory {
-                ATTR_DIRECTORY
-            } else {
-                ATTR_ARCHIVE
-            };
+            let attr = src_node.attr;
             let ignore: &[u64] = if old_parent == new_parent {
                 &[src_stat.ino]
             } else {
@@ -1695,11 +1711,7 @@ impl<D: BlockDevice> Fat32Fs<D> {
                 self.validate_dir_cluster(self.node(new_parent)?.first_cluster)?;
             }
         }
-        let attr = if src_node.kind == NodeKind::Directory {
-            ATTR_DIRECTORY
-        } else {
-            ATTR_ARCHIVE
-        };
+        let attr = src_node.attr;
         let mut ignore = Vec::new();
         if old_parent == new_parent {
             ignore.push(src_stat.ino);
@@ -2628,5 +2640,108 @@ mod tests {
         let _ = fs.read_dir(root).unwrap();
         // 1 次 FAT 扇区 + 1 次目录扇区（而非逐槽位读取 10+ 次）。
         assert!(fs.sectors_read() - reads_before <= 2);
+    }
+
+    #[test]
+    fn fat32_dir_slot_oob_set_times_rollback_and_rename_preserves_attr() {
+        struct RootWriteFailDisk {
+            inner: SparseBlockDevice,
+            fail_write_block: Option<u64>,
+        }
+
+        impl BlockDevice for RootWriteFailDisk {
+            fn block_count(&self) -> u64 {
+                self.inner.block_count()
+            }
+            fn read_block(&mut self, block: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
+                self.inner.read_block(block, buffer)
+            }
+            fn write_block(&mut self, block: u64, buffer: &[u8]) -> Result<(), BlockError> {
+                if self.fail_write_block == Some(block) {
+                    return Err(BlockError::Io);
+                }
+                self.inner.write_block(block, buffer)
+            }
+            fn flush(&mut self) -> Result<(), BlockError> {
+                self.inner.flush()
+            }
+        }
+
+        // 1. set_times 在 sync_node_dirent 失败时应回滚内存 atime/mtime；rename 保留 ATTR_READ_ONLY。
+        let disk = Fat32Fs::format(RootWriteFailDisk {
+            inner: SparseBlockDevice::new(67_072, 8192),
+            fail_write_block: None,
+        })
+        .unwrap();
+        let mut fs =
+            Fat32Fs::mount_with_clock(disk, FsClock::new(|| (1_700_000_000, 0)), false).unwrap();
+        let root = fs.root_inode();
+        let f = fs.create_file(root, "ro.txt", 0o644).unwrap();
+        let root_sec = fs
+            .geo
+            .cluster_first_sector(fs.node(root).unwrap().first_cluster);
+        fs.device.fail_write_block = Some(root_sec);
+        assert_eq!(
+            fs.set_times(
+                f.ino,
+                [FileTime::Set(2_000_000_000), FileTime::Set(2_000_000_100)]
+            ),
+            Err(FsError::Io)
+        );
+        fs.device.fail_write_block = None;
+        let after_fail = fs.stat(f.ino).unwrap();
+        assert_eq!(after_fail.atime, f.atime);
+        assert_eq!(after_fail.mtime, f.mtime);
+
+        // 给 ro.txt 的磁盘 SFN 打上 ATTR_READ_ONLY 后重挂载并执行同 inode 改大小写 + 跨名 rename。
+        let slot = fs.node(f.ino).unwrap().sfn_slot.unwrap();
+        let root_clus = fs.node(root).unwrap().first_cluster;
+        let dir_chain = fs.collect_chain(root_clus).unwrap();
+        let mut raw_entry = fs.read_dir_slot(&dir_chain, slot).unwrap();
+        raw_entry[11] |= ATTR_READ_ONLY;
+        fs.write_dir_slot(&dir_chain, slot, &raw_entry).unwrap();
+        fs.unmount().unwrap();
+
+        let mut fs = Fat32Fs::mount(fs.device).unwrap();
+        let root = fs.root_inode();
+        let ro_stat = fs.lookup(root, "ro.txt").unwrap().unwrap();
+        assert_eq!(ro_stat.mode, 0o100444);
+        fs.rename(root, "ro.txt", root, "RO.TXT").unwrap();
+        fs.rename(root, "RO.TXT", root, "RO_MOVED.TXT").unwrap();
+        fs.unmount().unwrap();
+
+        let mut fs_ro = Fat32Fs::mount_readonly(fs.device).unwrap();
+        let moved = fs_ro
+            .lookup(fs_ro.root_inode(), "RO_MOVED.TXT")
+            .unwrap()
+            .unwrap();
+        assert_eq!(moved.mode, 0o100444);
+
+        // 2. 父目录簇链被截断后，已缓存槽位位于第 2 簇的节点调 set_times / unlink 返回 Corrupted 而非越界 panic。
+        let disk2 = Fat32Fs::format(SparseBlockDevice::new(67_072, 8192)).unwrap();
+        let mut fs2 = Fat32Fs::mount(disk2).unwrap();
+        let r2 = fs2.root_inode();
+        let entries_per_clus = fs2.geo.bytes_per_clus / DIR_ENTRY_SIZE;
+        let mut last_ino = 0u64;
+        for i in 0..=entries_per_clus {
+            let name = alloc::format!("F{i}.TXT");
+            last_ino = fs2.create_file(r2, &name, 0o644).unwrap().ino;
+        }
+        let r2_clus = fs2.node(r2).unwrap().first_cluster;
+        let r2_chain = fs2.collect_chain(r2_clus).unwrap();
+        assert!(r2_chain.len() >= 2);
+        fs2.write_fat_entry(r2_chain[0], FAT_EOC_VALUE).unwrap();
+        assert_eq!(
+            fs2.set_times(last_ino, [FileTime::Now, FileTime::Now]),
+            Err(FsError::Corrupted)
+        );
+        assert_eq!(
+            fs2.clear_dir_span(r2, (entries_per_clus, entries_per_clus)),
+            Err(FsError::Corrupted)
+        );
+        assert_eq!(
+            fs2.write_dir_slot(&[r2_chain[0]], entries_per_clus, &[0u8; DIR_ENTRY_SIZE]),
+            Err(FsError::Corrupted)
+        );
     }
 }

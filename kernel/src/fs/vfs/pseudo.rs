@@ -265,6 +265,7 @@ impl Filesystem for DevFs {
         match ino {
             DEV_NULL_INO | DEV_ZERO_INO | DEV_CONSOLE_INO => Err(FsError::InvalidInput),
             DEV_ROOT_INO => Err(FsError::IsADirectory),
+            _ if self.block_slot(ino).is_some() => Err(FsError::InvalidInput),
             _ => Err(FsError::NotFound),
         }
     }

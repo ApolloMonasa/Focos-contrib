@@ -252,7 +252,13 @@ impl OpenFileDescription {
     pub fn sync(&self) -> Result<(), FsError> {
         if self.kind == NodeKind::BlockDevice {
             if let Some(dev) = self.fs.block_device(self.ino) {
-                return dev.flush().map_err(FsError::from);
+                if dev.read_only() {
+                    return Ok(());
+                }
+                return match dev.flush() {
+                    Ok(()) | Err(crate::block::BlockError::Unsupported) => Ok(()),
+                    Err(err) => Err(FsError::from(err)),
+                };
             }
             return Err(FsError::InvalidInput);
         }
