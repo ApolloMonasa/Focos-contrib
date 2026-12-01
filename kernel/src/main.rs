@@ -266,7 +266,11 @@ fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
 fn run_ext4_smoke(mut blk: VirtIOBlock, total_kib: usize) {
     let is_test_disk = {
         let mut ro = Ext4Fs::mount_readonly(&mut blk).expect("ext4 ro probe failed");
-        let has_marker = ro.resolve_path("/.focos_ext4_test", true).is_ok();
+        let has_marker = match ro.resolve_path("/.focos_ext4_test", true) {
+            Ok(_) => true,
+            Err(FsError::NotFound) => false,
+            Err(err) => panic!("ext4 ro marker probe failed: {err:?}"),
+        };
         ro.unmount().expect("ext4 ro unmount failed");
         has_marker
     };

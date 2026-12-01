@@ -6,41 +6,49 @@
 //! - 最后一个指向已 unlink inode 的 `OpenFileDescription` 释放时自动触发孤儿 inode 回收。
 
 use alloc::collections::BTreeMap;
+use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use spin::Mutex;
 
 use crate::fs::error::FsError;
 use crate::fs::vfs::{
-    DirEntry, Filesystem, FsKey, Metadata, NodeKind, OpenFlags, SeekFrom, VfsInner,
+    DirEntry, Filesystem, FsKey, Metadata, MountId, NodeKind, OpenFlags, SeekFrom, VfsInner,
 };
 
 /// 打开文件描述（对应 Linux `struct file`），由 `FdTable` 通过 `Arc` 共享。
 pub struct OpenFileDescription {
     fs: Arc<dyn Filesystem>,
+    mount_id: MountId,
     fs_key: FsKey,
     ino: u64,
     kind: NodeKind,
     flags: OpenFlags,
+    abs_path: String,
     offset: Mutex<u64>,
     vfs: Weak<VfsInner>,
 }
 
 impl OpenFileDescription {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         fs: Arc<dyn Filesystem>,
+        mount_id: MountId,
         fs_key: FsKey,
         ino: u64,
         kind: NodeKind,
         flags: OpenFlags,
+        abs_path: String,
         vfs: Weak<VfsInner>,
     ) -> Self {
         Self {
             fs,
+            mount_id,
             fs_key,
             ino,
             kind,
             flags,
+            abs_path,
             offset: Mutex::new(0),
             vfs,
         }
@@ -129,7 +137,11 @@ impl OpenFileDescription {
         if self.kind != NodeKind::Directory {
             return Err(FsError::NotADirectory);
         }
-        self.fs.read_dir(self.ino)
+        let mut entries = self.fs.read_dir(self.ino)?;
+        if let Some(vfs) = self.vfs.upgrade() {
+            vfs.augment_dir_with_mounts(&self.abs_path, &mut entries);
+        }
+        Ok(entries)
     }
 
     pub fn truncate(&self, size: u64) -> Result<(), FsError> {
@@ -150,7 +162,7 @@ impl OpenFileDescription {
 impl Drop for OpenFileDescription {
     fn drop(&mut self) {
         if let Some(vfs) = self.vfs.upgrade() {
-            vfs.release_open_inode(self.fs_key, self.ino, &self.fs);
+            vfs.release_open_inode(self.mount_id, self.fs_key, self.ino, &self.fs);
         }
     }
 }

@@ -121,12 +121,53 @@ fn vfs_symlink_dotdot_trailing_slash_and_mount_boundaries() {
     );
     assert!(vfs.stat("/", "/created", true).is_ok());
 
-    // 活跃挂载点拒绝 rmdir/rename (EBUSY)，跨挂载点 rename 返回 EXDEV。
+    // 符号链接目标末尾 `/` 同样保留目录要求（不截断原文件），`CREAT|DIRECTORY` 返回 EINVAL 且不建文件。
+    vfs.symlink("/", "/real/data/", "/link_slash").unwrap();
+    assert_eq!(
+        vfs.open("/", "/link_slash", OpenFlags::WRONLY | OpenFlags::TRUNC, 0)
+            .err(),
+        Some(FsError::NotADirectory)
+    );
+    assert_eq!(vfs.stat("/", "/real/data", true).unwrap().size, 2);
+    assert_eq!(
+        vfs.open(
+            "/",
+            "/new_dir_file",
+            OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::DIRECTORY,
+            0o644
+        )
+        .err(),
+        Some(FsError::InvalidInput)
+    );
+    assert_eq!(vfs.stat("/", "/new_dir_file", true), Err(FsError::NotFound));
+
+    // 虚拟挂载点在目录枚举中可见、禁止重复 mkdir，活跃挂载点及祖先目录禁止 rmdir/rename (EBUSY)。
+    assert!(
+        vfs.read_dir("/", "/")
+            .unwrap()
+            .iter()
+            .any(|e| e.name == "dev")
+    );
+    assert_eq!(vfs.mkdir("/", "/dev", 0o755), Err(FsError::AlreadyExists));
     assert_eq!(vfs.rmdir("/", "/dev"), Err(FsError::Busy));
+    assert_eq!(vfs.unlink("/", "/dev"), Err(FsError::Busy));
     assert_eq!(
         vfs.rename("/", "/real/data", "/dev/x"),
         Err(FsError::CrossDevice)
     );
+
+    // 含活动子挂载的目录禁止 rename，普通文件不能作为挂载点。
+    vfs.mount(
+        "/real/sub/child",
+        Arc::new(DevFs::new(Arc::new(NullConsole))),
+    )
+    .unwrap();
+    assert_eq!(vfs.rename("/", "/real", "/moved"), Err(FsError::Busy));
+    assert_eq!(
+        vfs.mount("/real/data", Arc::new(DevFs::new(Arc::new(NullConsole)))),
+        Err(FsError::NotADirectory)
+    );
+    vfs.umount("/real/sub/child").unwrap();
 
     vfs.umount("/dev").unwrap();
     vfs.sync_all().unwrap();

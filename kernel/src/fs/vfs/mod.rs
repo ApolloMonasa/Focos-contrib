@@ -22,7 +22,7 @@ pub use pseudo::{ConsoleIo, DevFs, NullConsole, ProcFs, ProcStateProvider};
 const MAX_SYMLINK_DEPTH: usize = 40;
 
 pub(crate) type FsKey = usize;
-type MountId = u64;
+pub(crate) type MountId = u64;
 
 fn fs_instance_key(fs: &Arc<dyn Filesystem>) -> FsKey {
     Arc::as_ptr(fs) as *const () as usize
@@ -153,19 +153,41 @@ pub(crate) struct VfsInner {
     namespace_lock: Mutex<()>,
     mounts: Mutex<Vec<MountEntry>>,
     next_mount_id: Mutex<MountId>,
+    /// 按挂载点统计打开句柄数，确保 `umount` 拒绝仍有活跃句柄的挂载点。
+    mount_open_counts: Mutex<BTreeMap<MountId, usize>>,
     /// 按 `(文件系统实例键, inode)` 共享打开引用与待回收状态，同一后端多处挂载共享生命周期。
     open_inodes: Mutex<BTreeMap<(FsKey, u64), OpenInodeState>>,
 }
 
 impl VfsInner {
-    fn acquire_open_inode(&self, fs_key: FsKey, ino: u64) {
+    fn acquire_open_inode(&self, mount_id: MountId, fs_key: FsKey, ino: u64) {
+        {
+            let mut mcounts = self.mount_open_counts.lock();
+            let c = mcounts.entry(mount_id).or_insert(0);
+            *c = c.saturating_add(1);
+        }
         let mut map = self.open_inodes.lock();
         let state = map.entry((fs_key, ino)).or_default();
         state.open_count = state.open_count.saturating_add(1);
     }
 
-    pub(crate) fn release_open_inode(&self, fs_key: FsKey, ino: u64, fs: &Arc<dyn Filesystem>) {
+    pub(crate) fn release_open_inode(
+        &self,
+        mount_id: MountId,
+        fs_key: FsKey,
+        ino: u64,
+        fs: &Arc<dyn Filesystem>,
+    ) {
         let _ns = self.namespace_lock.lock();
+        {
+            let mut mcounts = self.mount_open_counts.lock();
+            if let Some(c) = mcounts.get_mut(&mount_id) {
+                *c = c.saturating_sub(1);
+                if *c == 0 {
+                    mcounts.remove(&mount_id);
+                }
+            }
+        }
         let should_reap = {
             let mut map = self.open_inodes.lock();
             if let Some(state) = map.get_mut(&(fs_key, ino)) {
@@ -271,6 +293,37 @@ impl VfsInner {
             Ok(())
         }
     }
+    /// 将 `dir_abs` 下的直接子挂载点补入目录枚举结果（如未在根盘建目录的 `/dev`、`/proc`）。
+    pub(crate) fn augment_dir_with_mounts(&self, dir_abs: &str, entries: &mut Vec<DirEntry>) {
+        let mounts = self.mounts.lock();
+        for m in mounts.iter() {
+            if m.mount_point == "/" {
+                continue;
+            }
+            let child_name = if dir_abs == "/" {
+                let rest = m.mount_point.trim_start_matches('/');
+                if !rest.is_empty() && !rest.contains('/') {
+                    Some(rest)
+                } else {
+                    None
+                }
+            } else {
+                m.mount_point
+                    .strip_prefix(dir_abs)
+                    .and_then(|rest| rest.strip_prefix('/'))
+                    .filter(|rest| !rest.is_empty() && !rest.contains('/'))
+            };
+            if let Some(name) = child_name
+                && !entries.iter().any(|e| e.name == name)
+            {
+                entries.push(DirEntry {
+                    ino: m.fs.root_inode(),
+                    kind: NodeKind::Directory,
+                    name: name.to_string(),
+                });
+            }
+        }
+    }
 }
 
 struct ResolvedNode {
@@ -309,20 +362,34 @@ impl Vfs {
                 namespace_lock: Mutex::new(()),
                 mounts: Mutex::new(alloc::vec![root]),
                 next_mount_id: Mutex::new(2),
+                mount_open_counts: Mutex::new(BTreeMap::new()),
                 open_inodes: Mutex::new(BTreeMap::new()),
             }),
         }
     }
 
-    /// 挂载子文件系统到绝对路径（如 `/dev`、`/proc`）。
+    /// 挂载子文件系统到绝对路径（先解析父目录并校验已有目标为目录，避免覆盖普通文件或绕过符号链接）。
     pub fn mount(&self, mount_point: &str, fs: Arc<dyn Filesystem>) -> Result<(), FsError> {
         let _ns = self.inner.namespace_lock.lock();
-        let norm = normalize_mount_point(mount_point)?;
-        if norm == "/" {
+        if !mount_point.starts_with('/') {
+            return Err(FsError::InvalidInput);
+        }
+        let trimmed = mount_point.trim_end_matches('/');
+        if trimmed.is_empty() {
             return Err(FsError::Busy);
         }
+        let (parent, name) = self.resolve_parent_and_name("/", mount_point)?;
+        let canonical_mp = child_abs_path(&parent.abs_path, &name);
+        if canonical_mp == "/" {
+            return Err(FsError::Busy);
+        }
+        if let Some(existing) = parent.fs.lookup(parent.meta.ino, &name)?
+            && existing.kind != NodeKind::Directory
+        {
+            return Err(FsError::NotADirectory);
+        }
         let mut mounts = self.inner.mounts.lock();
-        if mounts.iter().any(|m| m.mount_point == norm) {
+        if mounts.iter().any(|m| m.mount_point == canonical_mp) {
             return Err(FsError::Busy);
         }
         let mut next_id = self.inner.next_mount_id.lock();
@@ -331,30 +398,55 @@ impl Vfs {
         let fs_key = fs_instance_key(&fs);
         mounts.push(MountEntry {
             id,
-            mount_point: norm,
+            mount_point: canonical_mp,
             fs_key,
             fs,
         });
         Ok(())
     }
 
-    /// 卸载非根挂载点：先重试待回收节点并执行后端同步/卸载，失败时保留挂载并返回错误。
+    /// 卸载非根挂载点：检查子挂载与本挂载点活跃句柄，重试待回收节点并执行后端同步/卸载，失败时保留挂载。
     pub fn umount(&self, mount_point: &str) -> Result<(), FsError> {
         let _ns = self.inner.namespace_lock.lock();
-        let norm = normalize_mount_point(mount_point)?;
+        if !mount_point.starts_with('/') {
+            return Err(FsError::InvalidInput);
+        }
+        let trimmed = mount_point.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return Err(FsError::Busy);
+        }
+        let (parent, name) = self.resolve_parent_and_name("/", mount_point)?;
+        let norm = child_abs_path(&parent.abs_path, &name);
         if norm == "/" {
             return Err(FsError::Busy);
         }
-        let (fs_key, fs, is_last_mount) = {
+        let (mount_id, fs_key, fs, is_last_mount) = {
             let mounts = self.inner.mounts.lock();
             let pos = mounts
                 .iter()
                 .position(|m| m.mount_point == norm)
                 .ok_or(FsError::NotFound)?;
+            // 若存在活动子挂载，拒绝卸载父挂载点。
+            if mounts.iter().any(|m| {
+                m.mount_point
+                    .strip_prefix(&norm)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            }) {
+                return Err(FsError::Busy);
+            }
+            let id = mounts[pos].id;
             let key = mounts[pos].fs_key;
             let count = mounts.iter().filter(|m| m.fs_key == key).count();
-            (key, mounts[pos].fs.clone(), count == 1)
+            (id, key, mounts[pos].fs.clone(), count == 1)
         };
+
+        // 按挂载点检查是否有未关闭句柄。
+        {
+            let mcounts = self.inner.mount_open_counts.lock();
+            if mcounts.get(&mount_id).copied().unwrap_or(0) > 0 {
+                return Err(FsError::Busy);
+            }
+        }
 
         if is_last_mount {
             {
@@ -373,7 +465,7 @@ impl Vfs {
         }
 
         let mut mounts = self.inner.mounts.lock();
-        if let Some(pos) = mounts.iter().position(|m| m.mount_point == norm) {
+        if let Some(pos) = mounts.iter().position(|m| m.id == mount_id) {
             mounts.remove(pos);
         }
         Ok(())
@@ -424,6 +516,9 @@ impl Vfs {
                 if !flags.contains(OpenFlags::CREAT) {
                     return Err(FsError::NotFound);
                 }
+                if flags.contains(OpenFlags::DIRECTORY) {
+                    return Err(FsError::InvalidInput);
+                }
                 if trailing_slash {
                     return Err(FsError::IsADirectory);
                 }
@@ -463,13 +558,15 @@ impl Vfs {
         }
 
         self.inner
-            .acquire_open_inode(resolved.fs_key, resolved.meta.ino);
+            .acquire_open_inode(resolved.mount_id, resolved.fs_key, resolved.meta.ino);
         Ok(Arc::new(OpenFileDescription::new(
             resolved.fs,
+            resolved.mount_id,
             resolved.fs_key,
             resolved.meta.ino,
             resolved.meta.kind,
             flags,
+            resolved.abs_path,
             Arc::downgrade(&self.inner),
         )))
     }
@@ -485,18 +582,29 @@ impl Vfs {
         if node.meta.kind != NodeKind::Directory {
             return Err(FsError::NotADirectory);
         }
-        node.fs.read_dir(node.meta.ino)
+        let mut entries = node.fs.read_dir(node.meta.ino)?;
+        self.inner
+            .augment_dir_with_mounts(&node.abs_path, &mut entries);
+        Ok(entries)
     }
 
     pub fn mkdir(&self, cwd: &str, path: &str, mode: u16) -> Result<Metadata, FsError> {
         let _ns = self.inner.namespace_lock.lock();
         let (parent, name) = self.resolve_parent_and_name(cwd, path)?;
+        let target_abs = child_abs_path(&parent.abs_path, &name);
+        if self.is_active_mount_point(&target_abs) {
+            return Err(FsError::AlreadyExists);
+        }
         parent.fs.create_dir(parent.meta.ino, &name, mode)
     }
 
     pub fn symlink(&self, cwd: &str, target: &str, linkpath: &str) -> Result<Metadata, FsError> {
         let _ns = self.inner.namespace_lock.lock();
         let (parent, name) = self.resolve_parent_and_name(cwd, linkpath)?;
+        let target_abs = child_abs_path(&parent.abs_path, &name);
+        if self.is_active_mount_point(&target_abs) {
+            return Err(FsError::AlreadyExists);
+        }
         parent.fs.create_symlink(parent.meta.ino, &name, target)
     }
 
@@ -516,6 +624,10 @@ impl Vfs {
         }
         let target = self.resolve_existing(cwd, oldpath, false)?;
         let (new_parent, new_name) = self.resolve_parent_and_name(cwd, newpath)?;
+        let new_abs = child_abs_path(&new_parent.abs_path, &new_name);
+        if self.is_active_mount_point(&new_abs) {
+            return Err(FsError::AlreadyExists);
+        }
         if target.mount_id != new_parent.mount_id {
             return Err(FsError::CrossDevice);
         }
@@ -539,6 +651,10 @@ impl Vfs {
             };
         }
         let (parent, name) = self.resolve_parent_and_name(cwd, path)?;
+        let target_abs = child_abs_path(&parent.abs_path, &name);
+        if self.is_active_mount_point(&target_abs) {
+            return Err(FsError::Busy);
+        }
         let (ino, requires_reap) = parent.fs.unlink(parent.meta.ino, &name)?;
         self.inner
             .handle_unlinked_inode(parent.fs_key, ino, requires_reap, &parent.fs)
@@ -548,7 +664,7 @@ impl Vfs {
         let _ns = self.inner.namespace_lock.lock();
         let (parent, name) = self.resolve_parent_and_name(cwd, path)?;
         let target_abs = child_abs_path(&parent.abs_path, &name);
-        if self.is_active_mount_point(&target_abs) {
+        if self.has_mount_at_or_under(&target_abs) {
             return Err(FsError::Busy);
         }
         let (ino, requires_reap) = parent.fs.rmdir(parent.meta.ino, &name)?;
@@ -562,7 +678,7 @@ impl Vfs {
         let (new_parent, new_name) = self.resolve_parent_and_name(cwd, newpath)?;
         let old_abs = child_abs_path(&old_parent.abs_path, &old_name);
         let new_abs = child_abs_path(&new_parent.abs_path, &new_name);
-        if self.is_active_mount_point(&old_abs) || self.is_active_mount_point(&new_abs) {
+        if self.has_mount_at_or_under(&old_abs) || self.has_mount_at_or_under(&new_abs) {
             return Err(FsError::Busy);
         }
         if old_parent.mount_id != new_parent.mount_id {
@@ -638,6 +754,19 @@ impl Vfs {
         mounts.iter().any(|m| m.mount_point == abs_path)
     }
 
+    fn has_mount_at_or_under(&self, abs_path: &str) -> bool {
+        if abs_path == "/" {
+            return true;
+        }
+        let mounts = self.inner.mounts.lock();
+        mounts.iter().any(|m| {
+            m.mount_point == abs_path
+                || m.mount_point
+                    .strip_prefix(abs_path)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }
+
     fn find_exact_mount(&self, abs_path: &str) -> Option<(MountId, FsKey, Arc<dyn Filesystem>)> {
         let mounts = self.inner.mounts.lock();
         mounts
@@ -711,8 +840,8 @@ impl Vfs {
         if path.is_empty() {
             return Err(FsError::NotFound);
         }
-        let trailing_slash = path.len() > 1 && path.ends_with('/');
-        let effective_follow_last = follow_last || trailing_slash;
+        let mut trailing_slash = path.len() > 1 && path.ends_with('/');
+        let mut effective_follow_last = follow_last || trailing_slash;
 
         let mut queue: VecDeque<String> = VecDeque::new();
         if !path.starts_with('/') {
@@ -787,6 +916,10 @@ impl Vfs {
                         let target = cur.fs.read_symlink(next_meta.ino)?;
                         if target.is_empty() {
                             return Err(FsError::NotFound);
+                        }
+                        if is_last && target.ends_with('/') {
+                            trailing_slash = true;
+                            effective_follow_last = true;
                         }
                         if target.starts_with('/') {
                             real_parts.clear();
@@ -863,32 +996,6 @@ fn join_parts(parts: &[String]) -> String {
             out.push_str(p);
         }
         out
-    }
-}
-
-fn normalize_mount_point(path: &str) -> Result<String, FsError> {
-    if path.is_empty() || !path.starts_with('/') {
-        return Err(FsError::InvalidInput);
-    }
-    let mut parts: Vec<&str> = Vec::new();
-    for c in path.split('/').filter(|c| !c.is_empty()) {
-        match c {
-            "." => {}
-            ".." => {
-                parts.pop();
-            }
-            other => parts.push(other),
-        }
-    }
-    if parts.is_empty() {
-        Ok("/".to_string())
-    } else {
-        let mut out = String::new();
-        for p in parts {
-            out.push('/');
-            out.push_str(p);
-        }
-        Ok(out)
     }
 }
 

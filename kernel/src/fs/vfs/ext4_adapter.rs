@@ -2,12 +2,16 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
 
 use crate::block::BlockDevice;
 use crate::fs::error::FsError;
 use crate::fs::ext4::{Ext4Fs, Ext4NodeKind, Ext4Stat};
 use crate::fs::vfs::{DirEntry, Filesystem, Metadata, NodeKind};
+
+/// 为每个独立挂载的 Ext4 实例分配唯一设备号（避开 DevFs=2 / ProcFs=3）。
+static NEXT_EXT4_DEV_ID: AtomicU64 = AtomicU64::new(10);
 
 /// 线程安全封装的可读写/只读 Ext4 VFS 后端。
 pub struct Ext4Filesystem<D: BlockDevice + Send + 'static> {
@@ -18,7 +22,7 @@ pub struct Ext4Filesystem<D: BlockDevice + Send + 'static> {
 impl<D: BlockDevice + Send + 'static> Ext4Filesystem<D> {
     pub fn new(fs: Ext4Fs<D>) -> Self {
         Self {
-            dev_id: 1,
+            dev_id: NEXT_EXT4_DEV_ID.fetch_add(1, Ordering::Relaxed),
             inner: Mutex::new(fs),
         }
     }

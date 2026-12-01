@@ -347,10 +347,11 @@ impl<D: BlockDevice> Ext4Fs<D> {
             }
             for entry in batch {
                 cursor = entry.next_cursor;
+                let name = String::from_utf8(entry.name).map_err(|_| FsError::Unsupported)?;
                 out.push(Ext4DirEntry {
                     ino: entry.inode.raw(),
                     kind: entry.file_type.into(),
-                    name: String::from_utf8_lossy(&entry.name).into_owned(),
+                    name,
                 });
             }
             if cursor == DirectoryCursor::End {
@@ -572,12 +573,17 @@ impl<D: BlockDevice> Ext4Fs<D> {
 
     /// 读取整个常规文件（按路径，跟随符号链接）。
     pub fn read_file_all(&mut self, path: &str) -> Result<Vec<u8>, FsError> {
+        if path.len() > 1 && path.ends_with('/') {
+            return Err(FsError::NotADirectory);
+        }
         let st = self.resolve_path(path, true)?;
         if st.kind == Ext4NodeKind::Directory {
             return Err(FsError::IsADirectory);
         }
         let len = usize::try_from(st.size).map_err(|_| FsError::NoMemory)?;
-        let mut data = vec![0u8; len];
+        let mut data = Vec::new();
+        data.try_reserve_exact(len).map_err(|_| FsError::NoMemory)?;
+        data.resize(len, 0);
         let mut offset = 0usize;
         while offset < len {
             let n = self.read_at(st.ino, offset as u64, &mut data[offset..])?;
@@ -592,6 +598,9 @@ impl<D: BlockDevice> Ext4Fs<D> {
 
     /// 创建或截断覆盖写入整个常规文件。
     pub fn write_file_all(&mut self, path: &str, data: &[u8]) -> Result<Ext4Stat, FsError> {
+        if path.ends_with('/') {
+            return Err(FsError::NotADirectory);
+        }
         let (parent, name) = self.resolve_parent_and_name(path)?;
         let st = match self.lookup(parent, &name)? {
             Some(existing) => {
