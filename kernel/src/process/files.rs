@@ -42,9 +42,18 @@ impl BootVolume {
             return Ok(Cow::Borrowed(path));
         };
         let alias = match path {
-            "/bin/sh" | "/bin/busybox" | "/bin/true" => format!("{dir}/busybox"),
+            "/bin/sh" | "/bin/bash" | "/bin/busybox" | "/bin/true" | "/bin/false" | "/bin/cp"
+            | "/bin/ls" | "/bin/cat" | "/bin/echo" | "/bin/rm" | "/bin/mkdir" | "/bin/mv"
+            | "/bin/touch" | "/bin/sleep" | "/bin/grep" | "/bin/sed" | "/bin/awk"
+            | "/bin/basename" | "/bin/dirname" | "/bin/test" | "/bin/env" | "/bin/uname"
+            | "/bin/pwd" | "/bin/wc" | "/bin/sort" | "/bin/head" | "/bin/tail" | "/bin/cut"
+            | "/bin/tr" | "/bin/chmod" | "/bin/ln" | "/bin/stat" | "/bin/date" | "/bin/kill"
+            | "/bin/dd" | "/bin/od" | "/bin/tee" | "/bin/printf" | "/bin/which"
+            | "/bin/timeout" => format!("{dir}/busybox"),
             "/lib/ld-linux-riscv64-lp64d.so.1" => "/glibc/lib/ld-linux-riscv64-lp64d.so.1".into(),
-            "/lib/ld-musl-riscv64-sf.so.1" => "/musl/lib/libc.so".into(),
+            "/lib/ld-musl-riscv64.so.1" | "/lib/ld-musl-riscv64-sf.so.1" => {
+                "/musl/lib/libc.so".into()
+            }
             s if s.starts_with("/lib/") => format!("{dir}{s}"),
             _ => return Ok(Cow::Borrowed(path)),
         };
@@ -73,9 +82,9 @@ impl BootVolume {
             .stat("/", &self.resolve(path)?, true)
             .map_err(FsError::to_errno)
     }
-    pub(super) fn read_only(&self, path: &str) -> Result<bool> {
+    pub(super) fn read_only_with_follow(&self, path: &str, follow: bool) -> Result<bool> {
         self.vfs
-            .read_only(&self.resolve(path)?)
+            .read_only_with_follow(&self.resolve(path)?, follow)
             .map_err(FsError::to_errno)
     }
     pub(super) fn symlink_info(&self, path: &str) -> Result<Metadata> {

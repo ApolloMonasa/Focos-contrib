@@ -14,10 +14,15 @@ pub mod nr {
     pub const MOUNT: usize = 40;
     pub const STATFS: usize = 43;
     pub const FSTATFS: usize = 44;
+    pub const TRUNCATE: usize = 45;
     pub const FTRUNCATE: usize = 46;
     pub const FACCESSAT: usize = 48;
     pub const CHDIR: usize = 49;
     pub const FCHDIR: usize = 50;
+    pub const FCHMOD: usize = 52;
+    pub const FCHMODAT: usize = 53;
+    pub const FCHOWNAT: usize = 54;
+    pub const FCHOWN: usize = 55;
     pub const OPENAT: usize = 56;
     pub const CLOSE: usize = 57;
     pub const PIPE2: usize = 59;
@@ -41,6 +46,7 @@ pub mod nr {
     pub const UTIMENSAT: usize = 88;
     pub const EXIT: usize = 93;
     pub const EXIT_GROUP: usize = 94;
+    pub const WAITID: usize = 95;
     pub const SET_TID_ADDRESS: usize = 96;
     pub const FUTEX: usize = 98;
     pub const SET_ROBUST_LIST: usize = 99;
@@ -69,12 +75,25 @@ pub mod nr {
     pub const SCHED_YIELD: usize = 124;
     pub const SCHED_GET_PRIORITY_MAX: usize = 125;
     pub const SCHED_GET_PRIORITY_MIN: usize = 126;
+    pub const SCHED_RR_GET_INTERVAL: usize = 127;
     pub const RT_SIGACTION: usize = 134;
     pub const RT_SIGPROCMASK: usize = 135;
+    pub const RT_SIGQUEUEINFO: usize = 138;
+    pub const SETREGID: usize = 143;
+    pub const SETGID: usize = 144;
+    pub const SETREUID: usize = 145;
+    pub const SETUID: usize = 146;
+    pub const SETRESUID: usize = 147;
+    pub const GETRESUID: usize = 148;
+    pub const SETRESGID: usize = 149;
+    pub const GETRESGID: usize = 150;
     pub const TIMES: usize = 153;
     pub const SETPGID: usize = 154;
     pub const GETPGID: usize = 155;
+    pub const GETSID: usize = 156;
     pub const SETSID: usize = 157;
+    pub const GETGROUPS: usize = 158;
+    pub const SETGROUPS: usize = 159;
     pub const UNAME: usize = 160;
     pub const GETRLIMIT: usize = 163;
     pub const SETRLIMIT: usize = 164;
@@ -96,6 +115,7 @@ pub mod nr {
     pub const SOCKETPAIR: usize = 199;
     pub const BRK: usize = 214;
     pub const MUNMAP: usize = 215;
+    pub const MREMAP: usize = 216;
     pub const CLONE: usize = 220;
     pub const EXECVE: usize = 221;
     pub const MMAP: usize = 222;
@@ -105,11 +125,16 @@ pub mod nr {
     pub const MUNLOCK: usize = 229;
     pub const MLOCKALL: usize = 230;
     pub const MUNLOCKALL: usize = 231;
+    pub const MADVISE: usize = 233;
     pub const WAIT4: usize = 260;
+    pub const SCHED_SETATTR: usize = 274;
+    pub const SCHED_GETATTR: usize = 275;
     pub const RENAMEAT2: usize = 276;
     pub const GETRANDOM: usize = 278;
     pub const STATX: usize = 291;
+    pub const CLOSE_RANGE: usize = 436;
     pub const FACCESSAT2: usize = 439;
+    pub const FCHMODAT2: usize = 452;
 }
 
 pub const CSIGNAL: usize = 0xff;

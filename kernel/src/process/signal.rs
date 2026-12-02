@@ -61,7 +61,7 @@ impl Info {
             buf[16..24].copy_from_slice(&self.value.to_le_bytes());
         } else {
             buf[16..20].copy_from_slice(&(self.sender as i32).to_le_bytes());
-            buf[24..28].copy_from_slice(&(self.value as i32).to_le_bytes());
+            buf[24..32].copy_from_slice(&self.value.to_le_bytes());
         }
         buf
     }
@@ -111,11 +111,16 @@ impl Signals {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct IntervalTimer {
+    deadline: Option<u64>,
+    interval: u64,
+}
+
 #[derive(Default)]
 pub(super) struct GroupSignals {
     pending: Signals,
-    deadline: Option<u64>,
-    interval: u64,
+    timers: [IntervalTimer; 3],
     pub stopped: bool,
     pub wait_status: Option<i32>,
     pub parent_notice: Option<i32>,
@@ -260,23 +265,37 @@ impl Task {
             .or_else(|| self.group_signals.borrow_mut().pending.pop(sig))
     }
     pub(super) fn timer_deadline(&self) -> Option<u64> {
-        self.group_signals.borrow().deadline
+        self.group_signals
+            .borrow()
+            .timers
+            .iter()
+            .filter_map(|t| t.deadline)
+            .min()
     }
     pub(super) fn update_timer(&mut self) {
+        const TIMER_SIGS: [usize; 3] = [14, 26, 27]; // SIGALRM, SIGVTALRM, SIGPROF
         let now = hal::read_time();
-        let mut g = self.group_signals.borrow_mut();
-        let Some(end) = g.deadline else { return };
-        if now < end {
-            return;
+        let mut fired = [false; 3];
+        {
+            let mut g = self.group_signals.borrow_mut();
+            for (slot, hit) in g.timers.iter_mut().zip(fired.iter_mut()) {
+                let Some(end) = slot.deadline else { continue };
+                if now < end {
+                    continue;
+                }
+                slot.deadline = if slot.interval == 0 {
+                    None
+                } else {
+                    now.checked_add(slot.interval - (now - end) % slot.interval)
+                };
+                *hit = true;
+            }
         }
-        g.deadline = if g.interval == 0 {
-            None
-        } else {
-            now.checked_add(g.interval - (now - end) % g.interval)
-        };
-        drop(g);
-        self.queue_group_signal(Info::kernel(14))
-            .expect("standard SIGALRM");
+        for (hit, sig) in fired.into_iter().zip(TIMER_SIGS) {
+            if hit {
+                let _ = self.queue_group_signal(Info::kernel(sig));
+            }
+        }
     }
     pub(super) fn itimer(
         &mut self,
@@ -286,13 +305,12 @@ impl Task {
         old: usize,
         hz: u64,
     ) -> Result<Action> {
-        if which as i32 != 0 {
-            return Err(if matches!(which as i32, 1 | 2) {
-                EOPNOTSUPP
-            } else {
-                EINVAL
-            });
-        }
+        let idx = match which as i32 {
+            0 => 0,
+            1 => 1,
+            2 => 2,
+            _ => return Err(EINVAL),
+        };
         let mem = self.memory.borrow();
         let values = if nr == nr::SETITIMER {
             let mut b = [0u8; 32];
@@ -309,21 +327,26 @@ impl Task {
         };
         let now = hal::read_time();
         let mut g = self.group_signals.borrow_mut();
+        let slot = &mut g.timers[idx];
         let out = if nr == nr::GETITIMER { new } else { old };
         if nr == nr::GETITIMER || out != 0 {
             let buf = [
-                pair(g.interval, 1_000_000, hz),
-                pair(g.deadline.unwrap_or(now).saturating_sub(now), 1_000_000, hz),
+                pair(slot.interval, 1_000_000, hz),
+                pair(
+                    slot.deadline.unwrap_or(now).saturating_sub(now),
+                    1_000_000,
+                    hz,
+                ),
             ];
             mem.write(out, buf.as_flattened())?;
         }
         if let Some((interval, value)) = values {
-            g.deadline = if value == 0 {
+            slot.deadline = if value == 0 {
                 None
             } else {
                 Some(now.checked_add(value).ok_or(EOVERFLOW)?)
             };
-            g.interval = interval;
+            slot.interval = interval;
         }
         Ok(Action::Return(0))
     }
@@ -518,6 +541,36 @@ impl Scheduler {
         b: usize,
         c: usize,
     ) -> Result<Action> {
+        self.send_signal_with_info(task, nr, a, b, c, None)
+    }
+
+    pub(super) fn send_queued_signal(
+        &mut self,
+        task: &mut Task,
+        pid: i32,
+        sig: i32,
+        code: i32,
+        value: usize,
+    ) -> Result<Action> {
+        self.send_signal_with_info(
+            task,
+            nr::KILL,
+            pid as usize,
+            sig as usize,
+            0,
+            Some((code, value)),
+        )
+    }
+
+    fn send_signal_with_info(
+        &mut self,
+        task: &mut Task,
+        nr: usize,
+        a: usize,
+        b: usize,
+        c: usize,
+        queued: Option<(i32, usize)>,
+    ) -> Result<Action> {
         let sig = (if nr == nr::TGKILL { c } else { b }) as i32;
         if !(0..=64).contains(&sig) {
             return Err(EINVAL);
@@ -540,11 +593,12 @@ impl Scheduler {
                 }
             }
         };
+        let (code, value) = queued.unwrap_or((if nr == nr::KILL { 0 } else { -6 }, 0));
         let info = Info {
             sig: sig as usize,
-            code: if nr == nr::KILL { 0 } else { -6 },
+            code,
             sender,
-            value: 0,
+            value,
         };
         let mut found = false;
         let mut sent = BTreeSet::new();

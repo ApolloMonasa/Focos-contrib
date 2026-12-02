@@ -111,6 +111,7 @@ struct Task {
     fs_context: Rc<RefCell<FsContext>>,
     dead_threads: Rc<RefCell<DeadThreads>>,
     stack_limit: Rc<Cell<[usize; 2]>>,
+    rlimits: Rc<RefCell<[[usize; 2]; 16]>>,
     clear_tid: usize,
     robust_list: usize,
     signal_mask: u64,
@@ -144,20 +145,31 @@ impl Task {
         if path.is_empty() {
             return Err(ENOENT);
         }
-        if path.starts_with('/') {
-            return Ok(path.to_string());
+        if path.split('/').any(|part| part.len() > 255) {
+            return Err(ENAMETOOLONG);
         }
-        let dir = if dirfd as i32 == -100 {
-            self.fs_context.borrow().cwd.clone()
+        let full = if path.starts_with('/') {
+            path.to_string()
         } else {
-            self.fds
-                .get(dirfd as u32 as usize)?
-                .node()
-                .map_err(|_| ENOTDIR)?
-                .clone()
+            let dir = if dirfd as i32 == -100 {
+                self.fs_context.borrow().cwd.clone()
+            } else {
+                self.fds
+                    .get(dirfd as u32 as usize)?
+                    .node()
+                    .map_err(|_| ENOTDIR)?
+                    .clone()
+            };
+            let base = dir.directory_path().map_err(FsError::to_errno)?;
+            format!("{}/{}", base.trim_end_matches('/'), path)
         };
-        let base = dir.directory_path().map_err(FsError::to_errno)?;
-        Ok(format!("{}/{}", base.trim_end_matches('/'), path))
+        if full == "/proc/self" {
+            return Ok(format!("/proc/{}", self.tgid));
+        }
+        if let Some(rest) = full.strip_prefix("/proc/self/") {
+            return Ok(format!("/proc/{}/{rest}", self.tgid));
+        }
+        Ok(full)
     }
 
     fn finish(&mut self, value: isize) {
@@ -251,6 +263,7 @@ struct Scheduler {
 struct ChildWait {
     selector: isize,
     options: u32,
+    exited: bool,
 }
 
 impl ChildWait {
@@ -393,9 +406,11 @@ impl Scheduler {
                             .chain(running)
                             .filter(|t| matches(t.parent, t.tgid, t.group, t.exit_signal))
                             .peekable();
-                        self.zombies
-                            .iter()
-                            .any(|z| matches(z.parent, z.pid, z.group, z.exit_signal))
+                        (wanted.exited
+                            && self
+                                .zombies
+                                .iter()
+                                .any(|z| matches(z.parent, z.pid, z.group, z.exit_signal)))
                             || children.peek().is_none()
                             || children.any(|t| wanted.job_status(t).is_some())
                     }
@@ -510,6 +525,9 @@ impl Scheduler {
             task.files.shm.on_fork(&memory.borrow());
         }
         self.next_pid = next;
+        if !thread {
+            runtime::register_tgid(pid);
+        }
         self.ready.push_back(Task {
             pid,
             tgid: if thread { task.tgid } else { pid },
@@ -535,6 +553,11 @@ impl Scheduler {
                 Rc::new(RefCell::new(task.fs_context.borrow().clone()))
             },
             stack_limit: child_stack_limit,
+            rlimits: if thread {
+                task.rlimits.clone()
+            } else {
+                Rc::new(RefCell::new(*task.rlimits.borrow()))
+            },
             dead_threads: if thread {
                 task.dead_threads.clone()
             } else {
@@ -583,6 +606,7 @@ impl Scheduler {
         let wanted = ChildWait {
             selector: wanted as i32 as isize,
             options: flags,
+            exited: true,
         };
         let matches = |pid, group, signal| wanted.matches(pid, group, signal, task.group);
         if let Some(i) = self
@@ -602,6 +626,7 @@ impl Scheduler {
                 m.write(address, &z.status.to_le_bytes())?;
             }
             let child = self.zombies.swap_remove(i);
+            runtime::unregister_tgid(child.pid);
             task.children_usage.accumulate(child.total_usage);
             return Ok(Action::Return(child.pid));
         }
@@ -631,6 +656,119 @@ impl Scheduler {
             }
         }
         if flags & abi::WNOHANG != 0 {
+            Ok(Action::Return(0))
+        } else {
+            Ok(Action::Block(Wait::Child(wanted)))
+        }
+    }
+
+    fn waitid(&mut self, task: &mut Task, args: [usize; 6]) -> Result<Action> {
+        const P_ALL: usize = 0;
+        const P_PID: usize = 1;
+        const P_PGID: usize = 2;
+        const WEXITED: u32 = 4;
+        const WNOWAIT: u32 = 0x0100_0000;
+        let [idtype, id, infop, options, usage, _] = args;
+        let options = options as u32;
+        let valid_opts = abi::WNOHANG | abi::WUNTRACED | WEXITED | abi::WCONTINUED | WNOWAIT;
+        if options & !valid_opts != 0 || options & (abi::WUNTRACED | WEXITED | abi::WCONTINUED) == 0
+        {
+            return Err(EINVAL);
+        }
+        let selector = match idtype {
+            P_ALL => -1isize,
+            P_PID => {
+                if id == 0 || id > i32::MAX as usize {
+                    return Err(EINVAL);
+                }
+                id as isize
+            }
+            P_PGID => {
+                if id > i32::MAX as usize {
+                    return Err(EINVAL);
+                }
+                if id == 0 { 0 } else { -(id as isize) }
+            }
+            _ => return Err(EINVAL),
+        };
+        let wanted = ChildWait {
+            selector,
+            options: (options & (abi::WNOHANG | abi::WUNTRACED | abi::WCONTINUED)) | abi::WALL,
+            exited: options & WEXITED != 0,
+        };
+        let matches = |pid, group, signal| wanted.matches(pid, group, signal, task.group);
+        let encode_siginfo = |pid: usize, status: i32| -> [u8; 128] {
+            let (code, val) = if status == 0xffff {
+                (6i32, 18i32) // CLD_CONTINUED, SIGCONT
+            } else if status & 0xff == 0x7f {
+                (5, status >> 8) // CLD_STOPPED
+            } else if status & 0x7f == 0 {
+                (1, status >> 8) // CLD_EXITED
+            } else {
+                (2, status & 0x7f) // CLD_KILLED
+            };
+            let mut buf = [0u8; 128];
+            buf[0..4].copy_from_slice(&(SIGCHLD as i32).to_le_bytes());
+            buf[8..12].copy_from_slice(&code.to_le_bytes());
+            buf[16..20].copy_from_slice(&(pid as i32).to_le_bytes());
+            buf[24..28].copy_from_slice(&val.to_le_bytes());
+            buf
+        };
+        if options & WEXITED != 0
+            && let Some(i) = self
+                .zombies
+                .iter()
+                .position(|z| z.parent == task.tgid && matches(z.pid, z.group, z.exit_signal))
+        {
+            let z = &self.zombies[i];
+            let m = task.memory.borrow();
+            if infop != 0 {
+                m.check(infop, 128, true)?;
+            }
+            if usage != 0 {
+                z.total_usage.write(&m, usage, self.timer.frequency)?;
+            }
+            if infop != 0 {
+                m.write(infop, &encode_siginfo(z.pid, z.status))?;
+            }
+            if options & WNOWAIT == 0 {
+                let child = self.zombies.swap_remove(i);
+                runtime::unregister_tgid(child.pid);
+                task.children_usage.accumulate(child.total_usage);
+            }
+            return Ok(Action::Return(0));
+        }
+        let mut children = self
+            .live()
+            .filter(|t| t.parent == task.tgid && matches(t.tgid, t.group, t.exit_signal))
+            .peekable();
+        if children.peek().is_none() {
+            return Err(ECHILD);
+        }
+        for child in children {
+            if let Some(status) = wanted.job_status(child) {
+                let m = task.memory.borrow();
+                if infop != 0 {
+                    m.check(infop, 128, true)?;
+                }
+                if usage != 0 {
+                    let mut total = self.group_usage(child, false);
+                    total.accumulate(self.group_usage(child, true));
+                    total.write(&m, usage, self.timer.frequency)?;
+                }
+                if infop != 0 {
+                    m.write(infop, &encode_siginfo(child.tgid, status))?;
+                }
+                if options & WNOWAIT == 0 {
+                    child.group_signals.borrow_mut().wait_status = None;
+                }
+                return Ok(Action::Return(0));
+            }
+        }
+        if options & abi::WNOHANG != 0 {
+            if infop != 0 {
+                task.memory.borrow().write(infop, &[0u8; 128])?;
+            }
             Ok(Action::Return(0))
         } else {
             Ok(Action::Block(Wait::Child(wanted)))
@@ -694,6 +832,7 @@ impl Scheduler {
             task.dead_threads.borrow().leader_status.unwrap_or(status)
         };
         if task.tgid == 1 {
+            runtime::unregister_tgid(1);
             return Some(status);
         }
         for child in self
@@ -711,7 +850,10 @@ impl Scheduler {
             if z.parent == task.tgid {
                 z.parent = 1;
                 z.exit_signal = SIGCHLD;
-                return !init_auto_reaps;
+                if init_auto_reaps {
+                    runtime::unregister_tgid(z.pid);
+                    return false;
+                }
             }
             true
         });
@@ -727,6 +869,7 @@ impl Scheduler {
                 .live()
                 .any(|t| t.tgid == task.parent && t.auto_reap_children())
         {
+            runtime::unregister_tgid(task.tgid);
             return None;
         }
         let dead = task.dead_threads.borrow();
@@ -1037,6 +1180,8 @@ pub unsafe fn run(
     memory.set_stack_limit(init_stack_limit.clone());
     let fds = Fds::stdio(&files)?;
     let cwd = files.open(cwd, OpenFlags::DIRECTORY, 0)?;
+    runtime::clear_tgids();
+    runtime::register_tgid(1);
     let mut sched = Scheduler {
         timer: Timer::start(frequency),
         ready: VecDeque::new(),
@@ -1060,6 +1205,12 @@ pub unsafe fn run(
         fs_context: Rc::new(RefCell::new(FsContext { cwd, umask: 0o022 })),
         dead_threads: Rc::default(),
         stack_limit: init_stack_limit,
+        rlimits: {
+            let mut limits = [[usize::MAX; 2]; 16];
+            limits[3] = [memory::STACK_CAPACITY; 2];
+            limits[7] = [fd::FD_LIMIT; 2];
+            Rc::new(RefCell::new(limits))
+        },
         robust_list: 0,
         clear_tid: 0,
         signal_mask: 0,
@@ -1097,6 +1248,7 @@ pub unsafe fn run(
         sched.preemptions
     ));
     drop(sched);
+    runtime::clear_tgids();
     let reap_result = files.mappings.reap();
     files.shm.clear_all();
     if let Err(errno) = reap_result {

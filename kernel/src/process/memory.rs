@@ -942,9 +942,7 @@ impl Memory {
         }
     }
 
-    fn release(&mut self, range: Range<usize>) {
-        self.relocation_pages
-            .retain(|vpn| !range.contains(&vpn.start_addr().0));
+    fn trim_shm_attachments(&mut self, range: Range<usize>) {
         let mut idx = 0;
         while idx < self.shm_attachments.len() {
             let att = &mut self.shm_attachments[idx];
@@ -969,6 +967,12 @@ impl Memory {
                 idx += 1;
             }
         }
+    }
+
+    fn release(&mut self, range: Range<usize>) {
+        self.relocation_pages
+            .retain(|vpn| !range.contains(&vpn.start_addr().0));
+        self.trim_shm_attachments(range.clone());
         let pages = self.pages.get_mut();
         let lo = pages.partition_point(|p| p.vpn.0 < range.start / PAGE_SIZE);
         let hi = pages.partition_point(|p| p.vpn.0 < range.end.div_ceil(PAGE_SIZE));
@@ -1244,6 +1248,241 @@ impl Memory {
         self.release(addr..end);
         self.prune_range(addr..end);
         Ok(())
+    }
+
+    pub fn madvise_dontneed(&mut self, addr: usize, len: usize) -> Result<()> {
+        self.check_mapped(addr, len)?;
+        if len == 0 {
+            return Ok(());
+        }
+        let end = addr + len;
+        let first = addr / PAGE_SIZE;
+        let last = end.div_ceil(PAGE_SIZE);
+        for n in first..last {
+            let vpn = VirtPageNum(n);
+            let i = self.index(vpn).map_err(|_| ENOMEM)?;
+            let is_private = matches!(self.pages.get_mut()[i].frame, PageFrame::Private(_));
+            if is_private {
+                let fresh = PageFrame::zeroed()?;
+                let page = &mut self.pages.get_mut()[i];
+                page.frame = fresh;
+                if !page.flags.is_empty() {
+                    assert!(self.table.get_mut().map(
+                        vpn,
+                        page.frame.ppn(),
+                        page.frame.pte_flags(page.flags) | Flags::U
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn mremap(
+        &mut self,
+        old_addr: usize,
+        old_size: usize,
+        new_size: usize,
+        flags: usize,
+        new_addr: usize,
+    ) -> Result<usize> {
+        const MREMAP_MAYMOVE: usize = 1;
+        const MREMAP_FIXED: usize = 2;
+        if !old_addr.is_multiple_of(PAGE_SIZE)
+            || old_size == 0
+            || new_size == 0
+            || flags & !(MREMAP_MAYMOVE | MREMAP_FIXED) != 0
+            || (flags & MREMAP_FIXED != 0 && flags & MREMAP_MAYMOVE == 0)
+        {
+            return Err(EINVAL);
+        }
+        let old_len = old_size.checked_next_multiple_of(PAGE_SIZE).ok_or(ENOMEM)?;
+        let new_len = new_size.checked_next_multiple_of(PAGE_SIZE).ok_or(ENOMEM)?;
+        let old_end = old_addr
+            .checked_add(old_len)
+            .filter(|v| *v <= USER_END)
+            .ok_or(EFAULT)?;
+        let old_first = old_addr / PAGE_SIZE;
+        let old_last = old_end / PAGE_SIZE;
+        let old_count = old_last - old_first;
+        let new_count = new_len / PAGE_SIZE;
+        // 校验旧区间完整映射并读取末尾页权限作为扩展页权限。
+        let mut tail_flags = Flags::R | Flags::W;
+        for n in old_first..old_last {
+            let i = self.index(VirtPageNum(n)).map_err(|_| EFAULT)?;
+            tail_flags = self.pages.borrow()[i].flags;
+        }
+        let fixed = flags & MREMAP_FIXED != 0;
+        if !fixed && new_len <= old_len {
+            if new_len < old_len {
+                self.sync_range(old_addr + new_len, old_len - new_len, true)?;
+                self.release(old_addr + new_len..old_end);
+                self.prune_range(old_addr + new_len..old_end);
+            }
+            return Ok(old_addr);
+        }
+        if !fixed && new_len > old_len {
+            let grow_end = old_addr.checked_add(new_len);
+            let can_grow_in_place = grow_end.is_some_and(|ge| {
+                ge <= MMAP_END
+                    && !self
+                        .pages
+                        .borrow()
+                        .iter()
+                        .any(|p| (old_end..ge).contains(&p.vpn.start_addr().0))
+            });
+            if can_grow_in_place {
+                self.allocate(old_end..old_addr + new_len, tail_flags)?;
+                return Ok(old_addr);
+            }
+            if flags & MREMAP_MAYMOVE == 0 {
+                return Err(ENOMEM);
+            }
+        }
+        let dst_start = if fixed {
+            if !new_addr.is_multiple_of(PAGE_SIZE)
+                || new_addr < USER_MIN
+                || new_addr
+                    .checked_add(new_len)
+                    .is_none_or(|e| e > SIGNAL_RETURN)
+            {
+                return Err(EINVAL);
+            }
+            let dst_end = new_addr + new_len;
+            if old_addr < dst_end && new_addr < old_end {
+                return Err(EINVAL);
+            }
+            new_addr
+        } else {
+            let (range, _) = self.mapping_range(
+                0,
+                new_len,
+                1,
+                super::abi::MAP_PRIVATE | super::abi::MAP_ANONYMOUS,
+            )?;
+            range.start
+        };
+        let keep = old_count.min(new_count);
+        let extra = new_count.saturating_sub(old_count);
+        if extra > mm::available_frames() {
+            return Err(ENOMEM);
+        }
+        let mut extra_frames = Vec::new();
+        extra_frames.try_reserve_exact(extra).map_err(|_| ENOMEM)?;
+        for _ in 0..extra {
+            extra_frames.push(PageFrame::zeroed()?);
+        }
+        let mut moved = Vec::new();
+        moved.try_reserve_exact(new_count).map_err(|_| ENOMEM)?;
+        self.pages
+            .get_mut()
+            .try_reserve(new_count)
+            .map_err(|_| ENOMEM)?;
+        // 参照 mmap 顺序：先完成旧尾部与固定目标区间的共享页写回，再分配目标叶表。
+        let keep_end = old_addr + keep * PAGE_SIZE;
+        if keep_end < old_end {
+            self.sync_range(keep_end, old_end - keep_end, true)?;
+        }
+        if fixed {
+            self.sync_range(dst_start, new_len, true)?;
+        }
+        for i in 0..new_count {
+            let vpn = VirtAddr(dst_start + i * PAGE_SIZE).floor();
+            if !self.table.get_mut().prepare_user_leaf(vpn) {
+                self.prune_range(dst_start..dst_start + (i + 1) * PAGE_SIZE);
+                return Err(ENOMEM);
+            }
+        }
+        if fixed {
+            self.release(dst_start..dst_start + new_len);
+        }
+        // 仅裁剪被截断的旧尾部，将保留区间内的 SHM 附着记录与待重定位页平移至 dst_start。
+        if keep_end < old_end {
+            self.relocation_pages
+                .retain(|vpn| !(keep_end..old_end).contains(&vpn.start_addr().0));
+            self.trim_shm_attachments(keep_end..old_end);
+        }
+        for vpn in &mut self.relocation_pages {
+            let va = vpn.start_addr().0;
+            if (old_addr..keep_end).contains(&va) {
+                *vpn = VirtAddr(dst_start + (va - old_addr)).floor();
+            }
+        }
+        for att in &mut self.shm_attachments {
+            if (old_addr..keep_end).contains(&att.base) {
+                att.base = dst_start + (att.base - old_addr);
+            }
+            let mut next = Vec::new();
+            for r in att.ranges.drain(..) {
+                if r.end <= old_addr || r.start >= keep_end {
+                    next.push(r);
+                } else {
+                    if r.start < old_addr {
+                        next.push(r.start..old_addr);
+                    }
+                    let lo = r.start.max(old_addr);
+                    let hi = r.end.min(keep_end);
+                    next.push(dst_start + (lo - old_addr)..dst_start + (hi - old_addr));
+                    if r.end > keep_end {
+                        next.push(keep_end..r.end);
+                    }
+                }
+            }
+            att.ranges = next;
+        }
+        // 从旧区间无拷贝迁出页对象并解除旧 PTE 映射。
+        let lo = self
+            .pages
+            .get_mut()
+            .partition_point(|p| p.vpn.0 < old_first);
+        let hi = self.pages.get_mut().partition_point(|p| p.vpn.0 < old_last);
+        let drained: Vec<Page> = self.pages.get_mut().drain(lo..hi).collect();
+        let mut any_exec = false;
+        for (i, mut p) in drained.into_iter().enumerate() {
+            if self
+                .table
+                .get_mut()
+                .translate_va(p.vpn.start_addr())
+                .is_some()
+            {
+                assert!(self.table.get_mut().unmap(p.vpn));
+            }
+            if i < keep {
+                let new_vpn = VirtAddr(dst_start + i * PAGE_SIZE).floor();
+                p.vpn = new_vpn;
+                any_exec |= p.flags.contains(Flags::X);
+                moved.push(p);
+            }
+        }
+        for (j, frame) in extra_frames.into_iter().enumerate() {
+            let new_vpn = VirtAddr(dst_start + (keep + j) * PAGE_SIZE).floor();
+            any_exec |= tail_flags.contains(Flags::X);
+            moved.push(Page {
+                vpn: new_vpn,
+                frame,
+                flags: tail_flags,
+                text_reloc: false,
+            });
+        }
+        for p in &moved {
+            if !p.flags.is_empty() && p.frame.present() {
+                assert!(self.table.get_mut().map(
+                    p.vpn,
+                    p.frame.ppn(),
+                    p.frame.pte_flags(p.flags) | Flags::U
+                ));
+            }
+        }
+        let at = self
+            .pages
+            .get_mut()
+            .partition_point(|p| p.vpn.start_addr().0 < dst_start);
+        self.pages.get_mut().splice(at..at, moved);
+        self.prune_range(old_addr..old_end);
+        if any_exec {
+            crate::hal::sync_instruction_cache();
+        }
+        Ok(dst_start)
     }
 
     pub fn protect(&mut self, addr: usize, len: usize, prot: usize) -> Result<()> {
