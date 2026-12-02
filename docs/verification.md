@@ -1,6 +1,6 @@
 # 怎样证明功能可用
 
-**原 11 组与比赛 LTP 尚未全套通过。** 当前在 QEMU 上已完成 2025 原版镜像 `basic`（musl/glibc 均 32/32）、`BusyBox`、`Lua`、`pthread`（musl/glibc 26/26）、`lmbench` 进程/信号子项与 `UnixBench`（原盘 24/27）验证，并已清点 2025 现场工具镜像（[工具基线](reference/tools-baseline.md)，复跑与判分方法见[上手指南](getting-started.md)）；其余测试组、比赛 LTP、开发工具闭环、真板文件闭环与性能实验仍待验收。
+**原 11 组与比赛 LTP 尚未全套通过。** 当前在 QEMU 上已完成 2025 原版镜像 `basic`（musl/glibc 均 32/32）、`BusyBox`（musl 53/55、glibc 52/55）、`Lua`（9/9）、`pthread`（musl/glibc 26/26）、`libcbench`（musl/glibc 27/27）、`cyclictest`（含 400 进程 `hackbench` 全通）、`iozone`（单/4 进程全通）、`libctest`（musl static 106/107、dynamic 109/110，仅缺 `#24` 网络 `socket`）、`lmbench` 进程/信号子项与 `UnixBench`（原盘 24/27）验证，并已清点 2025 现场工具镜像（[工具基线](reference/tools-baseline.md)，复跑与判分方法见[上手指南](getting-started.md)）；网络测试组（`iperf`/`netperf`）、比赛 LTP、开发工具闭环、真板文件闭环与性能实验仍待验收。
 
 ## 本次选哪套
 
