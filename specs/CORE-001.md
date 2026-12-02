@@ -11,6 +11,7 @@
 - 用户态可通过 `mount` 与 `umount2` 在已有目录上挂载/卸载 `/dev` 块设备（支持 `vfat` 自研 FAT32 与 `ext4`，支持 `MS_RDONLY`（兼容忽略 `MS_SILENT` 与 `MS_MGC_VAL`）与 `UMOUNT_NOFOLLOW`）；同一块设备不可重复挂载，仍有活跃描述符或共享映射时卸载返回 `-EBUSY`。
 - 创建目录或链接时，目标名字可以位于符号链接指向的父目录中。已有末级链接时，`mkdirat("link/")` 返回 `-EEXIST`，保留链接及其目标。比赛盘上的 `readlinkat` 使用进程自己的库目录，按缓冲区大小返回原始链接内容。
 - 定时器 `ITIMER_REAL` 到期向进程投递 `SIGALRM`。`kill` 可向进程或进程组发信号。`rt_sigreturn` 从用户信号帧恢复寄存器、浮点状态及信号掩码。处理函数可使用备用栈，阻塞的休眠在信号处理后返回 `-EINTR` 和剩余时长。`ppoll` 和 `pselect6` 被中断时回写可写的剩余时长。父进程可以用 `wait4` 各观察一次停止、继续和退出，`SA_NOCLDSTOP` 可关闭前两种状态的信号通知。
+- 同一进程内的线程各有线程号、TLS、信号掩码和用户栈。按 `clone` 标志共享地址空间、文件描述符、工作目录和信号处理方式。线程退出时清零子线程号并唤醒等待者，整个进程结束后父进程才可回收退出记录。`futex` 支持比较后等待、唤醒、位掩码和重排队，超时返回 `-ETIMEDOUT`。线程可登记、查询健壮锁链表；持锁线程退出时，等待者可观察到持有者死亡。优先级继承操作返回 `-ENOSYS`。
 - 普通文件的共享映射（`MAP_SHARED`）按 inode 和文件偏移共享页。对同一页的改动可由其他映射、子进程和文件描述符看见。关闭描述符后映射仍有效，`msync`、`fsync` 和 `munmap` 写回有效字节。访问文件末尾以外的整页产生 `SIGBUS`，只读描述符不能创建可写共享映射。
 - ELF 按程序头从文件直接读入目标页，文件可以大于内核堆，也可以省略节表。代码与可写数据共享的页先允许重定位，首次取指时仅将该页切成只读可执行，之后写该页会触发异常。动态解释器放入空闲且对齐的区间。比赛盘上的进程跨 `/musl`、`/glibc` 执行程序时，库目录随目标切换。
 - 普通文件的私有映射可通过只读描述符创建。写入对文件及其他进程不可见。`MAP_FIXED` 在新页和页表就绪后替换旧映射，`MAP_FIXED_NOREPLACE` 遇到重叠返回 `-EEXIST`。带 `DT_TEXTREL` 的 ELF 可临时把私有代码页切为可写，恢复执行时页表始终保持写、执行互斥。
@@ -18,13 +19,18 @@
 - 管道的一次写入（含 `writev`）总长不超过 4096 字节时保持原子性，空间不足时阻塞，非阻塞模式返回 `-EAGAIN`。更大的阻塞写在读端腾出空间后继续，直到写完或出错。非阻塞大写入可返回已写入的字节数。
 - `ppoll` 和 `pselect6` 可等待管道数据、可写空间或超时。最后一个写端关闭会唤醒读者，已有数据仍可读取，读空后返回 0。最后一个读端关闭会唤醒写者。
 - 标准输入、`/dev/tty` 和 `/dev/console` 共用串口输入。空闲时阻塞读等待下一个字节，非阻塞读返回 `-EAGAIN`。`ppoll` 和 `pselect6` 查询就绪状态时保留字节供后续读取。
-- 子进程退出时释放地址空间和描述符。`wait4` 按 PID 或进程组回收。`clone` 的退出信号为 0 时用 `__WCLONE` 或 `__WALL` 等待。对于请求 `SIGCHLD` 的子进程，父进程显式忽略该信号或设置 `SA_NOCLDWAIT` 时自动回收。
+- 子进程退出时释放地址空间和描述符。`wait4` 按 PID 或进程组回收。`setpgid` 按进程组长 PID 作用于整个线程组，传入非组长线程号返回 `-EINVAL`。`clone` 的退出信号为 0 时用 `__WCLONE` 或 `__WALL` 等待；任一线程调用 `execve` 成功后将进程退出信号重置为 `SIGCHLD`。对于请求 `SIGCHLD` 的子进程，父进程显式忽略该信号或设置 `SA_NOCLDWAIT` 时自动回收。
 - 硬件异步中断与用户故障分别处理。单核没有就绪任务时，定时器或串口仍能唤醒等待者。所有任务都在等待彼此且没有外部唤醒源时，内核报告死锁并结束本次运行。
+
+两套 libc 的线程用例通过比赛盘中的 `runtest.exe` 运行。它固定返回 1，验收按原版程序输出的 `START`、`Pass!` 和 `END` 核对，并检查中间有无错误。[冻结版测试驱动](https://github.com/oscomp/testsuits-for-oskernel/blob/8b58dd16d26d30f7c74d48d5832d870d3051b703/libc-test/src/common/runtest.c)
+
+UnixBench 的三个 shell 子项可加 `--unixbench-sort-source <sort.src>` 单独复测。QEMU 临时快照内补入[同版测试输入](https://github.com/oscomp/testsuits-for-oskernel/blob/8b58dd16d26d30f7c74d48d5832d870d3051b703/scripts/unixbench/sort.src)，恢复两个脚本的执行位，核对脚本字节一致后运行原脚本。该入口分别报告缺项和零计数，完整通过要求 27 个正数结果。`--groups shell-workers` 配合同一输入另外运行 8 和 16 路原始任务，每个任务结束才记一次，只验证完成个数。
 
 ## 怎样验收
 
 | 入口 | 可观察结果 |
 | --- | --- |
+| `python3 -B scripts/runtime_smoke.py --image <比赛盘> --suite musl --groups unixbench lmbench pthread`，另用 `glibc` 重跑 | UnixBench 分项报告正数指标，`--require-all` 要求原版全部 27 项。lmbench 进程、信号用例打印微秒值。静态、动态线程程序均实际执行。 |
 | `make process-smoke` | 中断初始开、关均恢复。硬件时钟切换两个用户进程，线程指针和浮点值保持。父进程读到子进程写入的字节及退出状态，结束时页帧计数归还到启动值。宿主从串口分次送入字节，验证重新打开的控制台能从读和轮询等待中唤醒。可写临时盘还需通过一致性检查，并从已卸载的磁盘读回 `Foc!` 和指定的文件时间；同时在 `/dev/vda2` 验证 `vfat` 挂载/只读重挂载、长文件名读写、共享映射与 `EBUSY`/`ENOTBLK` 边界。 |
 | 固定比赛盘的 `process_smoke.py --image` | 两套 BusyBox 的 `while read` 都从管道逐行输出 `one`、`two`。加 `--groups basic busybox lua` 可运行三组子用例，配合 `--judge-dir` 核对成绩。basic 显式用 shell 读取内层脚本。Lua 另行创建、写入并重开文件核对字节。 |
 | 官方入口 `scripts/official_test.py` | 保留原版外层脚本和完整串口。结合 #4 内存、#7 VFS、#22 Ext4、#23 运行时联调后，复查实际执行的子用例。 |
