@@ -918,6 +918,179 @@ fn check_vfat_mount() {
     assert_eq!(umount_call(c"/vfat_mnt", 0), 0);
 }
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
+static CAUGHT: AtomicU32 = AtomicU32::new(0);
+static SIGNAL_ADDRESS: AtomicU32 = AtomicU32::new(0);
+extern "C" fn record_signal(sig: usize, info: *const i32, context: usize) {
+    let local = 0u32;
+    if !info.is_null() && unsafe { info.read() } == sig as i32 && context != 0 {
+        SIGNAL_ADDRESS.store((&raw const local) as usize as u32, Ordering::SeqCst);
+        CAUGHT.fetch_or(1 << sig, Ordering::SeqCst);
+    }
+}
+fn check_runtime_signals() {
+    let area = syscall(222, [0, 16384, 3, 0x22, usize::MAX, 0]) as usize;
+    let alternate = [area, 0, 16384];
+    assert_eq!(call(132, alternate.as_ptr() as usize, 0, 0), 0);
+    let act = [record_signal as *const () as usize, 4 | 0x0800_0000, 0];
+    for sig in [10, 14] {
+        assert_eq!(syscall(134, [sig, act.as_ptr() as usize, 0, 8, 0, 0]), 0);
+    }
+    let pid = call(172, 0, 0, 0) as usize;
+    let mask = 1u64 << 9;
+    assert_eq!(syscall(135, [0, (&raw const mask) as usize, 0, 8, 0, 0]), 0);
+    assert_eq!(call(129, pid, 10, 0), 0);
+    let mut pending = 0u64;
+    assert_eq!(call(136, (&raw mut pending) as usize, 8, 0), 0);
+    assert_eq!(pending & mask, mask);
+    assert_eq!(CAUGHT.load(Ordering::SeqCst), 0);
+    assert_eq!(syscall(135, [1, (&raw const mask) as usize, 0, 8, 0, 0]), 0);
+    assert_eq!(CAUGHT.load(Ordering::SeqCst), 1 << 10);
+    assert!((area..area + 16384).contains(&(SIGNAL_ADDRESS.load(Ordering::SeqCst) as usize)));
+    let timer = [0u64, 0, 0, 40_000];
+    assert_eq!(call(103, 0, timer.as_ptr() as usize, 0), 0);
+    let delay = [1u64, 0];
+    let mut left = [0u64; 2];
+    assert_eq!(
+        call(101, delay.as_ptr() as usize, left.as_mut_ptr() as usize, 0),
+        -4
+    );
+    assert!(left[0] == 0 && left[1] > 0 && left[1] < 1_000_000_000);
+    assert_eq!(CAUGHT.load(Ordering::SeqCst), (1 << 10) | (1 << 14));
+    let mut current = [1u64; 4];
+    assert_eq!(call(102, 0, current.as_mut_ptr() as usize, 0), 0);
+    assert_eq!(current, [0; 4]);
+
+    let ignored = [1usize, 0, 0];
+    assert_eq!(syscall(134, [10, ignored.as_ptr() as usize, 0, 8, 0, 0]), 0);
+    assert_eq!(syscall(135, [0, (&raw const mask) as usize, 0, 8, 0, 0]), 0);
+    assert_eq!(call(129, pid, 10, 0), 0);
+    assert_eq!(syscall(135, [1, (&raw const mask) as usize, 0, 8, 0, 0]), 0);
+    CAUGHT.store(0, Ordering::SeqCst);
+    assert_eq!(syscall(134, [10, act.as_ptr() as usize, 0, 8, 0, 0]), 0);
+    assert_eq!(CAUGHT.load(Ordering::SeqCst), 0);
+
+    for number in [73, 72] {
+        let mut timeout = [1u64, 0];
+        let ptr = timeout.as_mut_ptr() as usize;
+        let args = if number == 73 {
+            [0, 0, ptr, 0, 0, 0]
+        } else {
+            [0, 0, 0, 0, ptr, 0]
+        };
+        assert_eq!(call(103, 0, timer.as_ptr() as usize, 0), 0);
+        assert_eq!(syscall(number, args), -4);
+        assert!(timeout[0] == 0 && timeout[1] > 0 && timeout[1] < 1_000_000_000);
+    }
+}
+
+fn check_job_control() {
+    let mask = 1u64 << 16;
+    let set = (&raw const mask) as usize;
+    assert_eq!(syscall(135, [0, set, 0, 8, 0, 0]), 0);
+    let mut pipe = [0i32; 2];
+    assert_eq!(call(59, pipe.as_mut_ptr() as usize, 0, 0), 0);
+    let child = fork();
+    if child == 0 {
+        let pid = call(172, 0, 0, 0) as usize;
+        assert_eq!(call(129, pid, 19, 0), 0);
+        assert_eq!(read(pipe[0] as usize, &mut [0]), 1);
+        exit(23);
+    }
+    let mut status = 0i32;
+    let pointer = (&raw mut status) as usize;
+    let timeout = [1u64, 0];
+    let mut info = [0i32; 32];
+    let args = [
+        set,
+        info.as_mut_ptr() as usize,
+        timeout.as_ptr() as usize,
+        8,
+        0,
+        0,
+    ];
+    assert_eq!(call(260, child as usize, pointer, 2), child);
+    assert_eq!(status, 19 << 8 | 0x7f);
+    assert_eq!(syscall(137, args), 17);
+    assert_eq!((info[2], info[4], info[6]), (5, child as i32, 19));
+    assert_eq!(call(260, child as usize, pointer, 3), 0);
+    assert_eq!(call(129, child as usize, 18, 0), 0);
+    assert_eq!(call(260, child as usize, pointer, 8), child);
+    assert_eq!(status, 0xffff);
+    assert_eq!(syscall(137, args), 17);
+    assert_eq!((info[2], info[4], info[6]), (6, child as i32, 18));
+    assert_eq!(call(260, child as usize, pointer, 9), 0);
+    assert_eq!(write(pipe[1] as usize, &[1]), 1);
+    assert_eq!(wait(child), 23 << 8);
+    assert_eq!(syscall(137, args), 17);
+
+    // 阻塞在 rt_sigsuspend 时收到默认 SIGSTOP/SIGCONT 不应提前返回 -EINTR 或丢失原掩码。
+    let mut ready_pipe = [0i32; 2];
+    assert_eq!(call(59, ready_pipe.as_mut_ptr() as usize, 0, 0), 0);
+    let susp = fork();
+    if susp == 0 {
+        CAUGHT.store(0, Ordering::SeqCst);
+        let act = [record_signal as *const () as usize, 4, 0];
+        assert_eq!(syscall(134, [10, act.as_ptr() as usize, 0, 8, 0, 0]), 0);
+        let orig = 1u64 << 9;
+        let temp = 1u64 << 11;
+        assert_eq!(syscall(135, [2, (&raw const orig) as usize, 0, 8, 0, 0]), 0);
+        assert_eq!(write(ready_pipe[1] as usize, &[1]), 1);
+        assert_eq!(call(133, (&raw const temp) as usize, 8, 0), -4);
+        assert_eq!(CAUGHT.load(Ordering::SeqCst), 1 << 10);
+        let mut after = 0u64;
+        assert_eq!(syscall(135, [2, 0, (&raw mut after) as usize, 8, 0, 0]), 0);
+        assert_eq!(after, orig);
+        exit(29);
+    }
+    assert_eq!(read(ready_pipe[0] as usize, &mut [0]), 1);
+    for _ in 0..4 {
+        call(124, 0, 0, 0);
+    }
+    assert_eq!(call(129, susp as usize, 19, 0), 0);
+    assert_eq!(call(260, susp as usize, pointer, 2), susp);
+    assert_eq!(status, 19 << 8 | 0x7f);
+    assert_eq!(syscall(137, args), 17);
+    assert_eq!((info[2], info[4], info[6]), (5, susp as i32, 19));
+    assert_eq!(call(129, susp as usize, 18, 0), 0);
+    assert_eq!(call(260, susp as usize, pointer, 8), susp);
+    assert_eq!(status, 0xffff);
+    assert_eq!(syscall(137, args), 17);
+    assert_eq!((info[2], info[4], info[6]), (6, susp as i32, 18));
+    for _ in 0..4 {
+        call(124, 0, 0, 0);
+    }
+    assert_eq!(call(260, susp as usize, pointer, 1), 0);
+    assert_eq!(call(129, susp as usize, 10, 0), 0);
+    assert_eq!(wait(susp), 29 << 8);
+    assert_eq!(syscall(137, args), 17);
+
+    // tkill(SIGSTOP) 后再 kill(SIGCONT) 应一并清理线程队列中的待决停止信号，不重复停止。
+    let mut sync_pipe = [0i32; 2];
+    assert_eq!(call(59, sync_pipe.as_mut_ptr() as usize, 0, 0), 0);
+    let tk_child = fork();
+    if tk_child == 0 {
+        assert_eq!(read(sync_pipe[0] as usize, &mut [0]), 1);
+        exit(31);
+    }
+    assert_eq!(call(130, tk_child as usize, 19, 0), 0);
+    assert_eq!(call(129, tk_child as usize, 18, 0), 0);
+    assert_eq!(write(sync_pipe[1] as usize, &[1]), 1);
+    assert_eq!(wait(tk_child), 31 << 8);
+    assert_eq!(syscall(137, args), 17);
+    for fd in [
+        pipe[0],
+        pipe[1],
+        ready_pipe[0],
+        ready_pipe[1],
+        sync_pipe[0],
+        sync_pipe[1],
+    ] {
+        assert_eq!(call(57, fd as usize, 0, 0), 0);
+    }
+}
+
 fn check_review_abi() {
     for fd in [0, u32::MAX as usize, usize::MAX] {
         let page = syscall(222, [0, 4096, 3, 0x22, fd, 0]);
@@ -1152,6 +1325,8 @@ extern "C" fn start(stack: *const usize) -> ! {
     }
     assert_eq!(call(9999, 0, 0, 0), -38);
     let checks = [
+        probe(b"user: signal frame and timer", check_runtime_signals),
+        probe(b"user: child stop and continue", check_job_control),
         probe(b"user: mmap pid and mkdir ABI", check_review_abi),
         probe(b"user: clone exit signal", check_clone_wait),
         probe(b"user: stripped ELF", || {

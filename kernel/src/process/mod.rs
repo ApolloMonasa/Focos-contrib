@@ -8,6 +8,7 @@ mod files;
 mod memory;
 mod poll;
 pub mod runtime;
+mod signal;
 mod syscall;
 
 use crate::{
@@ -76,10 +77,10 @@ impl Usage {
 
 const SIGPIPE: i32 = 13;
 const SIGCHLD: usize = 17;
-const PIPE_SIGNAL_BIT: u64 = 1 << (SIGPIPE - 1);
 
 struct Task {
     pid: usize,
+    tgid: usize,
     parent: usize,
     group: usize,
     did_exec: bool,
@@ -92,8 +93,12 @@ struct Task {
     umask: usize,
     clear_tid: usize,
     signal_mask: u64,
-    signal_actions: BTreeMap<usize, UserSignalAction>,
-    pipe_signal_pending: bool,
+    signal_actions: Rc<RefCell<BTreeMap<usize, UserSignalAction>>>,
+    group_signals: Rc<RefCell<signal::GroupSignals>>,
+    pending: signal::Signals,
+    claimed: Option<signal::Info>,
+    restore_mask: Option<u64>,
+    altstack: [usize; 3],
     usage: Usage,
     children_usage: Usage,
 }
@@ -101,6 +106,7 @@ struct Task {
 impl Task {
     fn signal_action(&self, signal: usize) -> UserSignalAction {
         self.signal_actions
+            .borrow()
             .get(&signal)
             .copied()
             .unwrap_or_default()
@@ -141,13 +147,16 @@ enum Wait {
     Pending(Pending),
     Child(ChildWait),
     Vfork(usize),
-    Until(u64),
+    Until(u64, usize),
+    Suspend,
+    Stopped,
+    SignalSet(u64, usize, Option<u64>),
 }
 
 impl Wait {
     fn external_wakeup(&self, fds: &Fds) -> bool {
         match self {
-            Self::Until(_) => true,
+            Self::Until(..) | Self::SignalSet(_, _, Some(_)) => true,
             Self::Read(fd) => fds.get(*fd).is_ok_and(|f| f.is_console_input()),
             Self::Pending(Pending::Poll(poll)) => poll.external_wakeup(fds),
             _ => false,
@@ -185,6 +194,7 @@ impl Pending {
 enum Action {
     Return(usize),
     Yield,
+    Restored,
     Exec,
     Block(Wait),
     Exit(i32),
@@ -217,6 +227,17 @@ struct ChildWait {
 }
 
 impl ChildWait {
+    fn job_status(self, child: &Task) -> Option<i32> {
+        child.group_signals.borrow().wait_status.filter(|s| {
+            let flag = if *s == 0xffff {
+                abi::WCONTINUED
+            } else {
+                abi::WUNTRACED
+            };
+            self.options & flag != 0
+        })
+    }
+
     fn matches(self, pid: usize, pgid: usize, exit_signal: usize, parent_group: usize) -> bool {
         if self.options & abi::WALL == 0
             && (self.options & abi::WCLONE != 0) != (exit_signal != SIGCHLD)
@@ -237,44 +258,114 @@ impl Scheduler {
         self.ready.iter().chain(self.blocked.iter().map(|(t, _)| t))
     }
 
+    fn flush_parent_notices(&mut self, running: Option<&Task>) -> bool {
+        let notices: Vec<_> = self
+            .live()
+            .chain(running)
+            .filter_map(|t| {
+                t.group_signals
+                    .borrow_mut()
+                    .parent_notice
+                    .take()
+                    .map(|status| (t.parent, t.tgid, status))
+            })
+            .collect();
+        for &(parent_pid, child_pid, status) in &notices {
+            if let Some(parent) = self.live().chain(running).find(|t| t.tgid == parent_pid)
+                && parent.signal_action(SIGCHLD).flags & abi::SA_NOCLDSTOP == 0
+            {
+                parent
+                    .queue_group_signal(signal::Info::child(child_pid, status))
+                    .expect("standard SIGCHLD");
+            }
+        }
+        !notices.is_empty()
+    }
+
     fn wake(&mut self, running: Option<&Task>) -> bool {
         let mut i = 0;
-        let mut wrote = false;
+        let mut wrote = self.flush_parent_notices(running);
         while i < self.blocked.len() {
             let (task, wait) = &mut self.blocked[i];
-            let ready = match wait {
-                Wait::Read(fd) => task.fds.get(*fd).is_ok_and(|f| f.read_ready()),
-                Wait::Until(until) => hal::read_time() >= *until,
-                Wait::Pending(op) => {
-                    let before = op.written();
-                    let result = op.advance(task, self.timer.frequency);
-                    wrote |= op.written() != before;
-                    match result {
-                        Ok(None) => false,
-                        Ok(Some(n)) => {
-                            task.finish(n as isize);
+            task.update_timer();
+            let wanted_signal =
+                matches!(wait, Wait::SignalSet(set, ..) if task.pending_mask() & *set != 0);
+            if !wanted_signal
+                && !matches!(wait, Wait::Vfork(_) | Wait::Stopped)
+                && task.consume_default_stop()
+            {
+                wrote = true;
+            }
+            let stopped = task.group_signals.borrow().stopped;
+            let interrupt = !stopped
+                && !wanted_signal
+                && !matches!(wait, Wait::Vfork(_) | Wait::Stopped)
+                && task.next_signal().is_some();
+            let ready = if stopped {
+                false
+            } else if interrupt {
+                task.claim_interrupt();
+                task.interrupt_wait(wait, self.timer.frequency);
+                true
+            } else {
+                match wait {
+                    Wait::Read(fd) => task.fds.get(*fd).is_ok_and(|f| f.read_ready()),
+                    Wait::Until(until, _) => {
+                        if hal::read_time() >= *until {
+                            task.finish(0);
                             true
-                        }
-                        Err(e) => {
-                            task.finish(-e);
-                            true
+                        } else {
+                            false
                         }
                     }
-                }
-                Wait::Child(wanted) => {
-                    let (parent_pid, parent_group, wanted) = (task.pid, task.group, *wanted);
-                    let matches = |parent, pid, group, signal| {
-                        parent == parent_pid && wanted.matches(pid, group, signal, parent_group)
-                    };
-                    self.zombies
-                        .iter()
-                        .any(|z| matches(z.parent, z.pid, z.group, z.exit_signal))
-                        || !self
+                    Wait::Suspend => false,
+                    Wait::Stopped => !task.group_signals.borrow().stopped,
+                    Wait::SignalSet(set, info, end) => {
+                        if let Some(signal) = task.take_matching(*set) {
+                            let result = task.write_siginfo(*info, signal);
+                            task.finish(result.map_or_else(|e| -e, |n| n as isize));
+                            true
+                        } else if end.is_some_and(|d| hal::read_time() >= d) {
+                            task.finish(-EAGAIN);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    Wait::Pending(op) => {
+                        let before = op.written();
+                        let result = op.advance(task, self.timer.frequency);
+                        wrote |= op.written() != before;
+                        match result {
+                            Ok(None) => false,
+                            Ok(Some(n)) => {
+                                task.finish(n as isize);
+                                true
+                            }
+                            Err(e) => {
+                                task.finish(-e);
+                                true
+                            }
+                        }
+                    }
+                    Wait::Child(wanted) => {
+                        let (parent_pid, parent_group, wanted) = (task.tgid, task.group, *wanted);
+                        let matches = |parent, pid, group, signal| {
+                            parent == parent_pid && wanted.matches(pid, group, signal, parent_group)
+                        };
+                        let mut children = self
                             .live()
                             .chain(running)
-                            .any(|t| matches(t.parent, t.pid, t.group, t.exit_signal))
+                            .filter(|t| matches(t.parent, t.tgid, t.group, t.exit_signal))
+                            .peekable();
+                        self.zombies
+                            .iter()
+                            .any(|z| matches(z.parent, z.pid, z.group, z.exit_signal))
+                            || children.peek().is_none()
+                            || children.any(|t| wanted.job_status(t).is_some())
+                    }
+                    Wait::Vfork(_) => false,
                 }
-                Wait::Vfork(_) => false,
             };
             if ready {
                 let (task, _) = self.blocked.swap_remove(i);
@@ -283,6 +374,7 @@ impl Scheduler {
                 i += 1;
             }
         }
+        wrote |= self.flush_parent_notices(running);
         wrote
     }
 
@@ -351,7 +443,8 @@ impl Scheduler {
         self.next_pid = next;
         self.ready.push_back(Task {
             pid,
-            parent: task.pid,
+            tgid: pid,
+            parent: task.tgid,
             group: task.group,
             did_exec: false,
             exit_signal,
@@ -367,8 +460,12 @@ impl Scheduler {
                 0
             },
             signal_mask: task.signal_mask,
-            signal_actions: task.signal_actions.clone(),
-            pipe_signal_pending: false,
+            signal_actions: Rc::new(RefCell::new(task.signal_actions.borrow().clone())),
+            group_signals: Rc::default(),
+            pending: signal::Signals::default(),
+            claimed: None,
+            restore_mask: None,
+            altstack: task.altstack,
             usage: Usage::default(),
             children_usage: Usage::default(),
         });
@@ -411,11 +508,28 @@ impl Scheduler {
             task.children_usage.accumulate(child.total_usage);
             return Ok(Action::Return(child.pid));
         }
-        if !self
+        let mut children = self
             .live()
-            .any(|t| t.parent == task.pid && matches(t.pid, t.group, t.exit_signal))
-        {
+            .filter(|t| t.parent == task.tgid && matches(t.tgid, t.group, t.exit_signal))
+            .peekable();
+        if children.peek().is_none() {
             return Err(ECHILD);
+        }
+        for child in children {
+            if let Some(status) = wanted.job_status(child) {
+                let m = task.memory.borrow();
+                if address != 0 {
+                    m.check(address, 4, true)?;
+                }
+                if usage != 0 {
+                    child.usage.write(&m, usage, self.timer.frequency)?;
+                }
+                if address != 0 {
+                    m.write(address, &status.to_le_bytes())?;
+                }
+                child.group_signals.borrow_mut().wait_status = None;
+                return Ok(Action::Return(child.tgid));
+            }
         }
         if flags & abi::WNOHANG != 0 {
             Ok(Action::Return(0))
@@ -455,6 +569,13 @@ impl Scheduler {
             true
         });
         if task.exit_signal == SIGCHLD
+            && let Some(parent) = self.live().find(|t| t.tgid == task.parent)
+        {
+            parent
+                .queue_group_signal(signal::Info::child(task.pid, status))
+                .expect("standard SIGCHLD");
+        }
+        if task.exit_signal == SIGCHLD
             && self
                 .live()
                 .any(|t| t.pid == task.parent && t.auto_reap_children())
@@ -483,11 +604,10 @@ impl Scheduler {
                 if wrote {
                     continue;
                 }
-                if !self
-                    .blocked
-                    .iter()
-                    .any(|(task, w)| w.external_wakeup(&task.fds))
-                {
+                if !self.blocked.iter().any(|(task, w)| {
+                    !task.group_signals.borrow().stopped
+                        && (w.external_wakeup(&task.fds) || task.timer_deadline().is_some())
+                }) {
                     hal::console_write_fmt(format_args!(
                         "FocOS deadlock: {} blocked tasks, no wake source\n",
                         self.blocked.len()
@@ -497,11 +617,18 @@ impl Scheduler {
                 let alarm = self
                     .blocked
                     .iter()
-                    .filter_map(|(_, w)| match w {
-                        Wait::Until(d) => Some(*d),
-                        Wait::Pending(Pending::Poll(p)) => p.deadline(),
-                        _ => None,
+                    .filter(|(task, _)| !task.group_signals.borrow().stopped)
+                    .flat_map(|(task, w)| {
+                        [
+                            task.timer_deadline(),
+                            match w {
+                                Wait::Until(d, _) | Wait::SignalSet(_, _, Some(d)) => Some(*d),
+                                Wait::Pending(Pending::Poll(p)) => p.deadline(),
+                                _ => None,
+                            },
+                        ]
                     })
+                    .flatten()
                     .min();
                 // 控制台使用非阻塞 SBI 读取，在下一个时钟 tick 重新检查输入。
                 let next = self.timer.next_tick();
@@ -509,15 +636,21 @@ impl Scheduler {
                 continue;
             };
             loop {
-                if task.pipe_signal_pending && task.signal_mask & PIPE_SIGNAL_BIT == 0 {
-                    task.pipe_signal_pending = false;
-                    if task.signal_action(SIGPIPE as usize).handler != 1 {
-                        if task.pid == 1 {
-                            return Ok(SIGPIPE);
-                        }
-                        self.exit_task(task, SIGPIPE);
-                        break;
+                task.update_timer();
+                if let Some(status) = task.deliver_signal() {
+                    if task.pid == 1 {
+                        return Ok(status);
                     }
+                    self.exit_task(task, status);
+                    break;
+                }
+                self.flush_parent_notices(Some(&task));
+                if task.group_signals.borrow().stopped {
+                    self.blocked.push((task, Wait::Stopped));
+                    break;
+                }
+                if let Some(mask) = task.restore_mask.take() {
+                    task.signal_mask = mask;
                 }
                 let token = {
                     let mut m = task.memory.borrow_mut();
@@ -561,6 +694,13 @@ impl Scheduler {
                             && task.memory.borrow_mut().finish_relocation(address)
                         {
                             task.usage.minor_faults += 1;
+                            continue;
+                        }
+                        if task.signal_action(signal as usize).handler > 1
+                            && task.signal_mask & signal::bit(signal as usize) == 0
+                        {
+                            task.queue_thread_signal(signal::Info::fault(signal as usize, address))
+                                .expect("standard fault signal");
                             continue;
                         }
                         hal::console_write_fmt(format_args!(
@@ -608,6 +748,7 @@ impl Scheduler {
                         match result {
                             Err(e) => task.finish(-e),
                             Ok(Action::Return(value)) => task.finish(value as isize),
+                            Ok(Action::Restored) => {}
                             Ok(Action::Exec) => {
                                 self.release_vfork(task.pid);
                             }
@@ -619,10 +760,8 @@ impl Scheduler {
                             }
                             Ok(Action::Block(wait)) => {
                                 task.usage.voluntary += 1;
-                                match wait {
-                                    Wait::Vfork(pid) => task.finish(pid as isize),
-                                    Wait::Until(_) => task.finish(0),
-                                    _ => {}
+                                if let Wait::Vfork(pid) = wait {
+                                    task.finish(pid as isize);
                                 }
                                 self.blocked.push((task, wait));
                                 break;
@@ -739,6 +878,7 @@ pub unsafe fn run(
     };
     sched.ready.push_back(Task {
         pid: 1,
+        tgid: 1,
         parent: 0,
         group: 1,
         did_exec: true,
@@ -751,8 +891,12 @@ pub unsafe fn run(
         umask: 0o022,
         clear_tid: 0,
         signal_mask: 0,
-        signal_actions: BTreeMap::new(),
-        pipe_signal_pending: false,
+        signal_actions: Rc::default(),
+        group_signals: Rc::default(),
+        pending: signal::Signals::default(),
+        claimed: None,
+        restore_mask: None,
+        altstack: [0, 2, 0],
         usage: Usage::default(),
         children_usage: Usage::default(),
     });
