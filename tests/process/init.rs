@@ -532,6 +532,41 @@ fn check_fs_metadata(dir: usize) {
 }
 
 /// 在可写临时盘通过真正的 Linux 用户 ABI 检查文件和共享映射。
+fn check_private_mappings() {
+    let fd = call(56, (-100isize) as usize, c"/letters".as_ptr() as usize, 0) as usize;
+    let addr = syscall(222, [0, 4096, 3, 2, fd, 0]) as usize;
+    let view = syscall(222, [0, 4096, 1, 1, fd, 0]) as usize;
+    let p = addr as *mut u8;
+    let q = view as *const u8;
+    unsafe {
+        let first = q.read_volatile();
+        assert_eq!(p.read_volatile(), first);
+        p.write_volatile(0x72);
+        assert_eq!(q.read_volatile(), first);
+        assert_eq!(syscall(222, [addr, 4096, 3, 0x100022, 0, 0]), -17);
+        assert_eq!(syscall(222, [addr, 4096, 3, 0x12, fd, 1]), -22);
+        assert_eq!(p.read_volatile(), 0x72);
+        let child = fork();
+        if child == 0 {
+            // read 需要内核向用户页写回，随后还会直接从用户态写同一页。
+            assert_eq!(call(63, fd, addr, 1), 1);
+            assert_eq!(p.read_volatile(), first);
+            p.write_volatile(0x36);
+            exit(0);
+        }
+        assert_eq!(wait(child), 0);
+        assert_eq!(p.read_volatile(), 0x72);
+        assert_eq!(q.read_volatile(), first);
+        assert_eq!(
+            syscall(222, [addr, 4096, 3, 0x32, usize::MAX, 0]),
+            addr as isize
+        );
+        assert_eq!(p.read_volatile(), 0);
+    }
+    assert_eq!(call(215, addr, 4096, 0), 0);
+    assert_eq!(call(215, view, 4096, 0), 0);
+}
+
 fn check_mapped_file() {
     const CWD: usize = (-100isize) as usize;
     let open = |dir: usize, path: &core::ffi::CStr, flags: usize| {
@@ -776,6 +811,21 @@ fn check_mapped_file() {
     assert_eq!(read(fd, &mut kept), 4);
     assert_eq!(&kept, b"kept");
     assert_eq!(call(57, fd, 0, 0), 0);
+    // 已写时复制的 MAP_PRIVATE 私有副本与文件脱钩，文件扩展或页内截断都不应清零其字节。
+    let pfd = open(dir, c"privcopy", 0x42) as usize;
+    assert_eq!(write(pfd, b"init"), 4);
+    let pmap = syscall(222, [0, 4096, 3, 2, pfd, 0]) as usize;
+    let pbyte = unsafe { (pmap as *mut u8).add(16) };
+    unsafe {
+        pbyte.write_volatile(0x5a);
+    }
+    assert_eq!(write(pfd, &[b'X'; 32]), 32);
+    assert_eq!(unsafe { pbyte.read_volatile() }, 0x5a);
+    assert_eq!(call(46, pfd, 8, 0), 0);
+    assert_eq!(unsafe { pbyte.read_volatile() }, 0x5a);
+    assert_eq!(call(215, pmap, 4096, 0), 0);
+    assert_eq!(call(57, pfd, 0, 0), 0);
+    assert_eq!(call(35, dir, c"privcopy".as_ptr() as usize, 0), 0);
     assert_eq!(call(57, dir, 0, 0), 0);
     check_vfat_mount();
     write(1, b"user: VFS and shared file mappings PASS\n");
@@ -1342,6 +1392,10 @@ extern "C" fn start(stack: *const usize) -> ! {
         probe(b"user: cross-suite exec", || {
             exec_check(c"/musl/app", c"suite", 40)
         }),
+        probe(
+            b"user: file private fixed and fork COW",
+            check_private_mappings,
+        ),
         probe(b"user: large write", || large_pipe_write(false)),
         probe(b"user: large writev", || large_pipe_write(true)),
         probe(b"user: pipe edges", check_pipe_edges),
