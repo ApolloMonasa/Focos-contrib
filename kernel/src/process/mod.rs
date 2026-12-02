@@ -9,6 +9,7 @@ mod futex;
 mod memory;
 mod poll;
 pub mod runtime;
+mod shm;
 mod signal;
 mod syscall;
 
@@ -119,6 +120,8 @@ struct Task {
     claimed: Option<signal::Info>,
     restore_mask: Option<u64>,
     altstack: [usize; 3],
+    sched_policy: i32,
+    sched_priority: i32,
     usage: Usage,
     children_usage: Usage,
 }
@@ -494,6 +497,18 @@ impl Scheduler {
                 .borrow()
                 .write(parent_tid, &(pid as i32).to_le_bytes())?;
         }
+        let child_stack_limit = if thread {
+            task.stack_limit.clone()
+        } else {
+            let limit = Rc::new(Cell::new(task.stack_limit.get()));
+            if !vm {
+                memory.borrow_mut().set_stack_limit(limit.clone());
+            }
+            limit
+        };
+        if !vm {
+            task.files.shm.on_fork(&memory.borrow());
+        }
         self.next_pid = next;
         self.ready.push_back(Task {
             pid,
@@ -519,11 +534,7 @@ impl Scheduler {
             } else {
                 Rc::new(RefCell::new(task.fs_context.borrow().clone()))
             },
-            stack_limit: if thread {
-                task.stack_limit.clone()
-            } else {
-                Rc::new(Cell::new(task.stack_limit.get()))
-            },
+            stack_limit: child_stack_limit,
             dead_threads: if thread {
                 task.dead_threads.clone()
             } else {
@@ -550,6 +561,8 @@ impl Scheduler {
             claimed: None,
             restore_mask: None,
             altstack: if vm && !vf { [0, 2, 0] } else { task.altstack },
+            sched_policy: task.sched_policy,
+            sched_priority: task.sched_priority,
             usage: Usage::default(),
             children_usage: Usage::default(),
         });
@@ -666,6 +679,9 @@ impl Scheduler {
         self.end_thread(&task);
         if task.pid == task.tgid {
             task.dead_threads.borrow_mut().leader_status = Some(status);
+        }
+        if Rc::strong_count(&task.memory) == 1 {
+            task.files.shm.detach_all(&mut task.memory.borrow_mut());
         }
         drop(task.memory);
         let _ = task.files.mappings.reap();
@@ -829,6 +845,15 @@ impl Scheduler {
 
                         if instruction_page_fault
                             && task.memory.borrow_mut().finish_relocation(address)
+                        {
+                            task.usage.minor_faults += 1;
+                            continue;
+                        }
+                        if !instruction_page_fault
+                            && task
+                                .memory
+                                .borrow_mut()
+                                .grow_stack(address, task.stack_limit.get()[0])
                         {
                             task.usage.minor_faults += 1;
                             continue;
@@ -998,7 +1023,7 @@ pub unsafe fn run(
         b"HOME=/".to_vec(),
     ];
     let Program {
-        memory,
+        mut memory,
         context,
         files,
     } = load_program(
@@ -1008,6 +1033,8 @@ pub unsafe fn run(
         &env,
         memory::STACK_CAPACITY,
     )?;
+    let init_stack_limit = Rc::new(Cell::new([memory::STACK_CAPACITY; 2]));
+    memory.set_stack_limit(init_stack_limit.clone());
     let fds = Fds::stdio(&files)?;
     let cwd = files.open(cwd, OpenFlags::DIRECTORY, 0)?;
     let mut sched = Scheduler {
@@ -1032,7 +1059,7 @@ pub unsafe fn run(
         fds,
         fs_context: Rc::new(RefCell::new(FsContext { cwd, umask: 0o022 })),
         dead_threads: Rc::default(),
-        stack_limit: Rc::new(Cell::new([memory::STACK_CAPACITY; 2])),
+        stack_limit: init_stack_limit,
         robust_list: 0,
         clear_tid: 0,
         signal_mask: 0,
@@ -1042,6 +1069,8 @@ pub unsafe fn run(
         claimed: None,
         restore_mask: None,
         altstack: [0, 2, 0],
+        sched_policy: 0,
+        sched_priority: 0,
         usage: Usage::default(),
         children_usage: Usage::default(),
     });
@@ -1053,6 +1082,7 @@ pub unsafe fn run(
     ));
     drop(sched);
     files.mappings.reap()?;
+    files.shm.clear_all();
     assert_eq!(
         before,
         mm::available_frames(),
