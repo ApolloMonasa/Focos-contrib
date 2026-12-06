@@ -3,7 +3,7 @@
 
 extern crate alloc;
 
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use alloc::{
     format,
@@ -17,8 +17,8 @@ use focos_kernel::block::{
 };
 use focos_kernel::drivers::virtio_blk::VirtIOBlock;
 use focos_kernel::fs::{
-    DevFs, Ext4Filesystem, Ext4Fs, Fat32Fs, FsClock, FsError, NullConsole, OpenFlags, ProcFs,
-    ProcStateProvider, TmpFs, Vfs,
+    DevFs, Ext4Filesystem, Ext4Fs, Fat32Fs, FsClock, FsError, MountNamespace, NullConsole,
+    OpenFlags, ProcFs, ProcStateProvider, TmpFs, Vfs,
 };
 use focos_kernel::process::{self, BootVolume};
 use focos_kernel::{hal, mm, platform};
@@ -96,13 +96,15 @@ impl focos_kernel::fs::ConsoleIo for KernelConsole {
 }
 
 struct KernelProcProvider {
-    vfs: Vfs,
+    mount_ns: Weak<MountNamespace>,
     total_kib: u64,
 }
 
 impl ProcStateProvider for KernelProcProvider {
     fn mounts_text(&self) -> String {
-        self.vfs.mounts_text()
+        self.mount_ns
+            .upgrade()
+            .map_or_else(String::new, |ns| Vfs::from_namespace(ns).mounts_text())
     }
 
     fn memory_kib(&self) -> (u64, u64) {
@@ -273,7 +275,7 @@ extern "C" fn kernel_main(_hart_id: usize, dtb_start: usize) -> ! {
                         vfs.mount(
                             "/proc",
                             Arc::new(ProcFs::new(Arc::new(KernelProcProvider {
-                                vfs: vfs.clone(),
+                                mount_ns: Arc::downgrade(vfs.namespace()),
                                 total_kib: ((boot.ram.end - boot.ram.start) / 1024) as u64,
                             }))),
                         )
@@ -548,7 +550,7 @@ fn run_ext4_smoke(mut blk: VirtIOBlock, total_kib: usize) {
     vfs.mount(
         "/proc",
         Arc::new(ProcFs::new(Arc::new(KernelProcProvider {
-            vfs: vfs.clone(),
+            mount_ns: Arc::downgrade(vfs.namespace()),
             total_kib: total_kib as u64,
         }))),
     )

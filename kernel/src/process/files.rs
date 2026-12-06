@@ -137,6 +137,11 @@ impl FileLocks {
 #[derive(Clone)]
 pub struct BootVolume {
     pub(super) vfs: Vfs,
+    pub(super) files: Rc<ProcessFiles>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct ProcessFiles {
     pub(super) mappings: Rc<FileMappings>,
     pub(super) shm: Rc<ShmTable>,
     pub(super) locks: Rc<FileLocks>,
@@ -147,26 +152,18 @@ impl BootVolume {
     pub fn new(vfs: Vfs) -> Self {
         Self {
             vfs,
-            mappings: Rc::default(),
-            shm: Rc::default(),
-            locks: Rc::default(),
-            suite: None,
+            files: Rc::default(),
         }
     }
 
-    pub(super) fn for_program(self: Rc<Self>, canonical: &str) -> Rc<Self> {
+    pub(super) fn for_program(&mut self, canonical: &str) {
         let suite = ["/musl", "/glibc"].into_iter().find(|dir| {
             canonical
                 .strip_prefix(dir)
                 .is_some_and(|s| s.starts_with('/'))
         });
-        if suite.is_some() && self.suite != suite {
-            Rc::new(Self {
-                suite,
-                ..(*self).clone()
-            })
-        } else {
-            self
+        if suite.is_some() && self.files.suite != suite {
+            Rc::make_mut(&mut self.files).suite = suite;
         }
     }
 
@@ -183,7 +180,7 @@ impl BootVolume {
                 Err(e) => Err(e.to_errno()),
             };
         }
-        let Some(dir) = self.suite else {
+        let Some(dir) = self.files.suite else {
             return Ok(Cow::Borrowed(path));
         };
         let alias = match path {
@@ -254,7 +251,7 @@ impl BootVolume {
             .map_err(FsError::to_errno)?;
         if flags.contains(OpenFlags::TRUNC) && flags.intersects(OpenFlags::WRONLY | OpenFlags::RDWR)
         {
-            self.mappings.truncated(&node, 0);
+            self.files.mappings.truncated(&node, 0);
         }
         Ok(node)
     }
@@ -267,7 +264,7 @@ impl BootVolume {
         Ok(Executable {
             node,
             size: info.size,
-            mappings: self.mappings.clone(),
+            mappings: self.files.mappings.clone(),
         })
     }
 }

@@ -6,119 +6,187 @@
 //! - 最后一个指向已 unlink inode 的 `OpenFileDescription` 释放时自动触发孤儿 inode 回收。
 
 use alloc::collections::BTreeMap;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use spin::Mutex;
 
-use crate::fs::error::FsError;
-use crate::fs::vfs::{
-    DirEntry, Filesystem, FsKey, Metadata, MountId, NodeKind, OpenFlags, SeekFrom, VfsInner,
+use super::{
+    DirEntry, Metadata, Mount, MountAttachment, MountId, MountNamespace, NodeKind, OpenFlags,
+    SeekFrom, SharedVfsCore, parent_inode,
 };
+use crate::fs::error::FsError;
+
+impl MountNamespace {
+    pub fn rebind_cwd(
+        &self,
+        old_ns: &Self,
+        cwd: &Arc<OpenFileDescription>,
+    ) -> Arc<OpenFileDescription> {
+        let _op = self.core.op_lock.lock();
+        if let Some((source_id, ids)) = &self.cloned_from
+            && *source_id == old_ns.id
+            && Arc::ptr_eq(&self.core, &old_ns.core)
+            && Arc::ptr_eq(&self.core, &cwd.core)
+            && let Some(id) = ids.get(&cwd.mount.id)
+            && let Ok(mount) = self.mount_by_id(*id)
+        {
+            let mut rebound = cwd.rebind_mount(mount);
+            Arc::get_mut(&mut rebound)
+                .expect("new description")
+                .namespace = self.weak_self.clone();
+            return rebound;
+        }
+        cwd.clone()
+    }
+}
 
 /// 打开文件描述（对应 Linux `struct file`），由 `FdTable` 通过 `Arc` 共享。
 pub struct OpenFileDescription {
-    fs: Arc<dyn Filesystem>,
-    mount_id: MountId,
-    fs_key: FsKey,
+    pub(super) mount: Arc<Mount>,
     ino: u64,
     kind: NodeKind,
     flags: OpenFlags,
-    abs_path: String,
     offset: Mutex<u64>,
-    vfs: Weak<VfsInner>,
+    path_hint: String,
+    namespace: Weak<MountNamespace>,
+    // 历史 fd 让核心活到 mount 完成注销和 inode 回收。
+    pub(super) core: Arc<SharedVfsCore>,
 }
 
 impl OpenFileDescription {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        fs: Arc<dyn Filesystem>,
-        mount_id: MountId,
-        fs_key: FsKey,
+        mount: Arc<Mount>,
         ino: u64,
         kind: NodeKind,
         flags: OpenFlags,
-        abs_path: String,
-        vfs: Weak<VfsInner>,
+        path_hint: String,
+        ns: &Arc<MountNamespace>,
     ) -> Self {
         Self {
-            fs,
-            mount_id,
-            fs_key,
+            mount,
             ino,
             kind,
             flags,
-            abs_path,
             offset: Mutex::new(0),
-            vfs,
+            path_hint,
+            namespace: Arc::downgrade(ns),
+            core: ns.core().clone(),
         }
     }
 
-    /// 仅在内核中标识同一个后端 inode，多个挂载别名共享映射页。
+    /// 标识同一个后端 inode，多个挂载别名共享映射页和文件锁。
     pub fn identity(&self) -> (usize, u64) {
-        (self.fs_key, self.ino)
+        (self.mount.fs_key, self.ino)
     }
 
-    /// 打开目录被改名后，dirfd 和 cwd 仍指向原 inode；绝不能误用原路径上的替代目录。
-    pub fn directory_path(&self) -> Result<String, FsError> {
+    pub fn mount_identity(&self) -> (MountId, u64) {
+        (self.mount.id, self.ino)
+    }
+
+    pub(crate) fn rebind_mount(&self, new_mount: Arc<Mount>) -> Arc<Self> {
+        // self 保证原 inode 的打开引用在登记新句柄期间仍然存在。
+        debug_assert_eq!(self.mount.fs_key, new_mount.fs_key);
+        self.core.acquire_open_inode(new_mount.fs_key, self.ino);
+        Arc::new(Self {
+            mount: new_mount,
+            ino: self.ino,
+            kind: self.kind,
+            flags: self.flags,
+            offset: Mutex::new(self.offset()),
+            path_hint: self.path_hint.clone(),
+            namespace: Weak::new(),
+            core: self.core.clone(),
+        })
+    }
+
+    /// 打开的目录被重命名后，从 inode 沿挂载拓扑重建路径。
+    pub fn directory_path(&self, ns: &MountNamespace) -> Result<String, FsError> {
         if self.kind != NodeKind::Directory {
             return Err(FsError::NotADirectory);
         }
-        let vfs = super::Vfs {
-            inner: self.vfs.upgrade().ok_or(FsError::NotFound)?,
-        };
-        let _ns = vfs.inner.namespace_lock.lock();
-        let current_path = |path: &str| -> Result<Option<String>, FsError> {
-            match vfs.resolve_existing("/", path, true) {
-                Ok(node) => Ok(
-                    (node.mount_id == self.mount_id && node.meta.ino == self.ino)
-                        .then_some(node.abs_path),
-                ),
-                Err(FsError::NotFound | FsError::NotADirectory | FsError::TooManySymlinks) => {
-                    Ok(None)
-                }
-                Err(e) => Err(e),
-            }
-        };
-        if let Some(path) = current_path(&self.abs_path)? {
-            return Ok(path);
-        }
-        let mut path = vfs
-            .inner
-            .mounts
-            .lock()
-            .iter()
-            .find(|m| m.id == self.mount_id)
-            .ok_or(FsError::NotFound)?
-            .mount_point
-            .clone();
-        let root = self.fs.root_inode();
+        let _op = self.core.op_lock.lock();
+        let mut mount = self.mount.clone();
         let mut ino = self.ino;
         let mut components = Vec::new();
-        let mut length = path.len();
-        while ino != root {
-            let parent = self.fs.lookup(ino, "..")?.ok_or(FsError::NotFound)?.ino;
-            if parent == ino {
-                return Err(FsError::NotFound);
-            }
-            let name = self
-                .fs
-                .read_dir(parent)?
-                .into_iter()
-                .find(|e| e.ino == ino && e.name != "." && e.name != "..")
-                .ok_or(FsError::NotFound)?
-                .name;
+        let mut length = 0;
+        let mut push = |name: String| {
             length += 1 + name.len();
             if length > 4096 {
                 return Err(FsError::NameTooLong);
             }
             components.push(name);
-            ino = parent;
+            Ok(())
+        };
+        let in_namespace = self.belongs_to(ns);
+        let mut hints = self.path_hint.rsplit('/').filter(|name| !name.is_empty());
+        loop {
+            while ino != mount.root_ino {
+                let parent = parent_inode(&mount, ino)?;
+                let name = mount
+                    .fs
+                    .read_dir(parent)?
+                    .into_iter()
+                    .find(|e| e.ino == ino && e.name != "." && e.name != "..")
+                    .map(|entry| entry.name);
+                let hint = hints.next();
+                let name = match name {
+                    Some(name) => name,
+                    None => {
+                        // /proc 可按 PID 查找目录，但根目录枚举不列出 PID。
+                        let hint = hint.ok_or(FsError::NotFound)?;
+                        let found = mount.fs.lookup(parent, hint)?.ok_or(FsError::NotFound)?;
+                        if found.ino != ino {
+                            return Err(FsError::NotFound);
+                        }
+                        hint.to_string()
+                    }
+                };
+                push(name)?;
+                ino = parent;
+            }
+            if !in_namespace {
+                break;
+            }
+            match &mount.attachment {
+                MountAttachment::Root => break,
+                MountAttachment::HostNode {
+                    parent_mount_id,
+                    host_ino,
+                } => {
+                    ino = *host_ino;
+                    mount = ns.mount_by_id(*parent_mount_id)?;
+                }
+                MountAttachment::VirtualChild {
+                    parent_mount_id,
+                    name,
+                } => {
+                    push(name.clone())?;
+                    hints.next();
+                    let parent = ns.mount_by_id(*parent_mount_id)?;
+                    ino = mount.virtual_parent_ino.unwrap_or(parent.root_ino);
+                    mount = parent;
+                }
+            }
         }
+        if components.is_empty() {
+            return Ok("/".into());
+        }
+        let mut path = String::with_capacity(length);
         for name in components.into_iter().rev() {
-            path = super::child_abs_path(&path, &name);
+            path.push('/');
+            path.push_str(&name);
         }
-        current_path(&path)?.ok_or(FsError::NotFound)
+        Ok(path)
+    }
+
+    fn belongs_to(&self, ns: &MountNamespace) -> bool {
+        Arc::ptr_eq(&self.core, ns.core())
+            && ns
+                .mounts
+                .read()
+                .iter()
+                .any(|mount| mount.id == self.mount.id)
     }
 
     /// 定位读写供文件映射使用，保持文件描述符共享偏移不变。
@@ -126,14 +194,15 @@ impl OpenFileDescription {
         if !self.readable() {
             return Err(FsError::BadFd);
         }
-        self.fs.read_at(self.ino, offset, buf)
+        self.mount.fs.read_at(self.ino, offset, buf)
     }
 
     pub fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
         if !self.writable() {
             return Err(FsError::BadFd);
         }
-        self.fs.write_at(self.ino, offset, data)
+        self.mount.check_writable()?;
+        self.mount.fs.write_at(self.ino, offset, data)
     }
 
     pub fn ino(&self) -> u64 {
@@ -153,7 +222,7 @@ impl OpenFileDescription {
     }
 
     pub(crate) fn console_io(&self) -> Option<&dyn super::ConsoleIo> {
-        self.fs.console_io(self.ino)
+        self.mount.fs.console_io(self.ino)
     }
 
     pub(crate) fn readable(&self) -> bool {
@@ -172,7 +241,7 @@ impl OpenFileDescription {
             return Err(FsError::IsADirectory);
         }
         let mut off = self.offset.lock();
-        let n = self.fs.read_at(self.ino, *off, buf)?;
+        let n = self.mount.fs.read_at(self.ino, *off, buf)?;
         *off = off.saturating_add(n as u64);
         Ok(n)
     }
@@ -188,13 +257,14 @@ impl OpenFileDescription {
         if self.kind == NodeKind::Directory {
             return Err(FsError::IsADirectory);
         }
+        self.mount.check_writable()?;
         let mut off = self.offset.lock();
         if append && self.kind == NodeKind::RegularFile {
-            let (new_end, n) = self.fs.append_at(self.ino, data)?;
+            let (new_end, n) = self.mount.fs.append_at(self.ino, data)?;
             *off = new_end;
             return Ok(n);
         }
-        let n = self.fs.write_at(self.ino, *off, data)?;
+        let n = self.mount.fs.write_at(self.ino, *off, data)?;
         *off = off.saturating_add(n as u64);
         Ok(n)
     }
@@ -208,7 +278,7 @@ impl OpenFileDescription {
             SeekFrom::Start(v) => i128::from(v),
             SeekFrom::Current(delta) => i128::from(*off) + i128::from(delta),
             SeekFrom::End(delta) => {
-                let st = self.fs.stat(self.ino)?;
+                let st = self.mount.fs.stat(self.ino)?;
                 i128::from(st.size) + i128::from(delta)
             }
         };
@@ -220,40 +290,58 @@ impl OpenFileDescription {
     }
 
     pub fn stats(&self) -> Result<super::FsStats, FsError> {
-        self.fs.stats()
+        self.mount.stats()
     }
 
     pub fn is_read_only(&self) -> bool {
-        self.fs.is_read_only()
+        self.mount.effective_read_only()
     }
 
     pub fn set_times(&self, times: [super::FileTime; 2]) -> Result<(), FsError> {
-        self.fs.set_times(self.ino, times)
+        self.mount.check_writable()?;
+        self.mount.fs.set_times(self.ino, times)
     }
 
     pub fn set_mode(&self, mode: u16) -> Result<(), FsError> {
-        self.fs.set_mode(self.ino, mode & 0o7777)
+        self.mount.check_writable()?;
+        self.mount.fs.set_mode(self.ino, mode & 0o7777)
     }
 
     pub fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), FsError> {
-        self.fs.set_owner(self.ino, uid, gid)
+        self.mount.check_writable()?;
+        self.mount.fs.set_owner(self.ino, uid, gid)
     }
 
     pub fn init_owner(&self, uid: u32, gid: u32) -> Result<(), FsError> {
-        self.fs.init_owner(self.ino, uid, gid)
+        self.mount.check_writable()?;
+        self.mount.fs.init_owner(self.ino, uid, gid)
     }
 
     pub fn stat(&self) -> Result<Metadata, FsError> {
-        self.fs.stat(self.ino)
+        self.mount.fs.stat(self.ino)
     }
 
     pub fn read_dir(&self) -> Result<Vec<DirEntry>, FsError> {
+        self.read_dir_with_namespace(self.namespace.upgrade().as_deref())
+    }
+
+    pub fn read_dir_in(&self, ns: &MountNamespace) -> Result<Vec<DirEntry>, FsError> {
+        self.read_dir_with_namespace(Some(ns))
+    }
+
+    fn read_dir_with_namespace(
+        &self,
+        ns: Option<&MountNamespace>,
+    ) -> Result<Vec<DirEntry>, FsError> {
         if self.kind != NodeKind::Directory {
             return Err(FsError::NotADirectory);
         }
-        let mut entries = self.fs.read_dir(self.ino)?;
-        if let Some(vfs) = self.vfs.upgrade() {
-            vfs.augment_dir_with_mounts(self.mount_id, &self.directory_path()?, &mut entries);
+        let _op = self.core.op_lock.lock();
+        let mut entries = self.mount.fs.read_dir(self.ino)?;
+        if let Some(ns) = ns
+            && self.belongs_to(ns)
+        {
+            ns.augment_dir_with_mounts(&self.mount, self.ino, &mut entries);
         }
         Ok(entries)
     }
@@ -262,12 +350,13 @@ impl OpenFileDescription {
         if self.kind != NodeKind::RegularFile || !self.writable() {
             return Err(FsError::InvalidInput);
         }
-        self.fs.truncate(self.ino, size)
+        self.mount.check_writable()?;
+        self.mount.fs.truncate(self.ino, size)
     }
 
     pub fn sync(&self) -> Result<(), FsError> {
         if self.kind == NodeKind::BlockDevice {
-            if let Some(dev) = self.fs.block_device(self.ino) {
+            if let Some(dev) = self.mount.fs.block_device(self.ino) {
                 if dev.read_only() {
                     return Ok(());
                 }
@@ -281,15 +370,14 @@ impl OpenFileDescription {
         if !matches!(self.kind, NodeKind::RegularFile | NodeKind::Directory) {
             return Err(FsError::InvalidInput);
         }
-        self.fs.sync()
+        self.mount.fs.sync()
     }
 }
 
 impl Drop for OpenFileDescription {
     fn drop(&mut self) {
-        if let Some(vfs) = self.vfs.upgrade() {
-            vfs.release_open_inode(self.mount_id, self.fs_key, self.ino, &self.fs);
-        }
+        self.core
+            .release_open_inode(self.mount.fs_key, self.ino, &self.mount.fs);
     }
 }
 

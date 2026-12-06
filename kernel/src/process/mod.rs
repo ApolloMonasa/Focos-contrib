@@ -14,7 +14,7 @@ mod signal;
 mod syscall;
 
 use crate::{
-    fs::{FsError, OpenFileDescription, OpenFlags},
+    fs::{FsError, MountNamespace, OpenFileDescription, OpenFlags, Vfs},
     hal::{self, Timer, UserContext, UserEvent, UserSignalAction},
     mm,
     sched::{RunQueue, SCHED_DEADLINE, SCHED_FIFO, SCHED_NORMAL, SchedEntity, SchedRank},
@@ -32,6 +32,7 @@ use core::cell::{Cell, RefCell};
 use error::*;
 use fd::Fds;
 pub use files::BootVolume;
+use files::ProcessFiles;
 use memory::Memory;
 
 pub fn check_user_memory() {
@@ -117,7 +118,8 @@ struct Task {
     creds: Creds,
     did_exec: bool,
     exit_signal: usize,
-    files: Rc<BootVolume>,
+    files: Rc<ProcessFiles>,
+    mount_ns: Arc<MountNamespace>,
     context: UserContext,
     memory: Rc<RefCell<Memory>>,
     fds: Fds,
@@ -163,6 +165,17 @@ impl SchedEntity for Task {
 }
 
 impl Task {
+    fn vfs(&self) -> Vfs {
+        Vfs::from_namespace(self.mount_ns.clone())
+    }
+
+    fn volume(&self) -> BootVolume {
+        BootVolume {
+            vfs: self.vfs(),
+            files: self.files.clone(),
+        }
+    }
+
     fn uses_timeslice(&self) -> bool {
         !matches!(self.sched_policy, SCHED_FIFO | SCHED_DEADLINE)
     }
@@ -194,12 +207,13 @@ impl Task {
                 self.fs_context
                     .borrow()
                     .cwd
-                    .directory_path()
+                    .directory_path(&self.mount_ns)
                     .map_err(FsError::to_errno)?
             } else {
                 let file = self.fds.get(dirfd as u32 as usize)?;
                 if let Ok(node) = file.node() {
-                    node.directory_path().map_err(FsError::to_errno)?
+                    node.directory_path(&self.mount_ns)
+                        .map_err(FsError::to_errno)?
                 } else if file.metadata()?.kind == crate::fs::NodeKind::Directory {
                     file.path().ok_or(ENOTDIR)?.to_string()
                 } else {
@@ -657,6 +671,7 @@ impl Scheduler {
                 exit_signal
             },
             files: task.files.clone(),
+            mount_ns: task.mount_ns.clone(),
             context,
             memory,
             fds: if flags & FILES != 0 {
@@ -1165,9 +1180,9 @@ impl Scheduler {
                         break;
                     }
                     UserEvent::Syscall { number, args } => {
-                        let (r0, w0) = task.files.vfs.io_sectors();
+                        let (r0, w0) = task.vfs().io_sectors();
                         let result = self.syscall(&mut task, number, args);
-                        let (r1, w1) = task.files.vfs.io_sectors();
+                        let (r1, w1) = task.vfs().io_sectors();
                         task.usage.input_blocks = task
                             .usage
                             .input_blocks
@@ -1246,12 +1261,12 @@ impl Scheduler {
 struct Program {
     memory: Memory,
     context: UserContext,
-    files: Rc<BootVolume>,
+    files: Rc<ProcessFiles>,
     exe_path: String,
 }
 
 fn load_program(
-    mut fs: Rc<BootVolume>,
+    mut fs: BootVolume,
     path: &str,
     mut argv: Vec<Vec<u8>>,
     env: &[Vec<u8>],
@@ -1260,19 +1275,18 @@ fn load_program(
     let mut name = path.to_string();
     for _ in 0..4 {
         let canonical = fs.canonical(&name)?;
-        fs = fs.for_program(&canonical);
+        fs.for_program(&canonical);
         let file = fs.executable(&canonical)?;
         let mut prefix = [0u8; 256];
         let len = file.size.min(prefix.len() as u64) as usize;
         let bytes = &mut prefix[..len];
         file.read_exact_at(0, bytes)?;
         if !bytes.starts_with(b"#!") {
-            let (memory, context) =
-                Memory::load(fs.as_ref(), &name, &file, &argv, env, stack_limit)?;
+            let (memory, context) = Memory::load(&fs, &name, &file, &argv, env, stack_limit)?;
             return Ok(Program {
                 memory,
                 context,
-                files: fs,
+                files: fs.files,
                 exe_path: canonical,
             });
         }
@@ -1321,13 +1335,14 @@ pub unsafe fn run(
         format!("PWD={cwd}").into_bytes(),
         b"HOME=/".to_vec(),
     ];
+    let mount_ns = fs.vfs.namespace().clone();
     let Program {
         mut memory,
         context,
         files,
         exe_path,
     } = load_program(
-        fs,
+        fs.as_ref().clone(),
         program,
         argv.into_iter().map(String::into_bytes).collect(),
         &env,
@@ -1335,8 +1350,13 @@ pub unsafe fn run(
     )?;
     let init_stack_limit = Rc::new(Cell::new([memory::STACK_CAPACITY; 2]));
     memory.set_stack_limit(init_stack_limit.clone());
-    let fds = Fds::stdio(&files)?;
-    let cwd = files.open(cwd, OpenFlags::DIRECTORY, 0)?;
+    let volume = BootVolume {
+        vfs: Vfs::from_namespace(mount_ns.clone()),
+        files: files.clone(),
+    };
+    let fds = Fds::stdio(&volume)?;
+    let cwd = volume.open(cwd, OpenFlags::DIRECTORY, 0)?;
+    drop(volume);
     runtime::clear_tgids();
     runtime::register_tgid(1);
     let mut sched = Scheduler {
@@ -1357,6 +1377,7 @@ pub unsafe fn run(
         did_exec: true,
         exit_signal: SIGCHLD,
         files: files.clone(),
+        mount_ns,
         context,
         memory: Rc::new(RefCell::new(memory)),
         fds,
