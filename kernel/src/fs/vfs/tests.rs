@@ -368,3 +368,360 @@ fn devfs_block_device_sync_and_truncate_semantics() {
     vfs.sync_all().unwrap();
     root_fs.unmount().unwrap();
 }
+
+fn tmpfs(dev: u64) -> Arc<super::TmpFs> {
+    Arc::new(super::TmpFs::with_clock(dev, super::FsClock::default()))
+}
+
+#[test]
+fn mount_namespace_shared_by_clone_and_isolated_by_clone_namespace() {
+    let parent = Vfs::new(tmpfs(1));
+    let shared = parent.clone();
+    parent.mkdir("/", "/mnt", 0o755).unwrap();
+    let child = parent.clone_namespace();
+    assert!(Arc::ptr_eq(parent.namespace(), shared.namespace()));
+    assert_ne!(child.namespace().id(), parent.namespace().id());
+    assert!(Arc::ptr_eq(
+        child.namespace().core(),
+        parent.namespace().core()
+    ));
+
+    let file = parent
+        .open("/", "/shared", OpenFlags::CREAT | OpenFlags::RDWR, 0o644)
+        .unwrap();
+    let child_file = child.open("/", "/shared", OpenFlags::RDWR, 0).unwrap();
+    assert_ne!(file.mount_identity().0, child_file.mount_identity().0);
+    assert_eq!(file.identity(), child_file.identity());
+    file.write(b"parent").unwrap();
+    let mut data = [0; 6];
+    assert_eq!(child_file.read(&mut data).unwrap(), 6);
+    assert_eq!(&data, b"parent");
+    child_file.write_at(0, b"child!").unwrap();
+    file.read_at(0, &mut data).unwrap();
+    assert_eq!(&data, b"child!");
+
+    shared.mount("/mnt", tmpfs(2)).unwrap();
+    assert_eq!(parent.stat("/", "/mnt", true).unwrap().dev, 2);
+    assert_eq!(child.stat("/", "/mnt", true).unwrap().dev, 1);
+    child.mount("/mnt", tmpfs(3)).unwrap();
+    assert_eq!(child.stat("/", "/mnt", true).unwrap().dev, 3);
+    parent.umount("/mnt").unwrap();
+    assert_eq!(shared.stat("/", "/mnt", true).unwrap().dev, 1);
+    assert_eq!(child.stat("/", "/mnt", true).unwrap().dev, 3);
+    child.umount("/mnt").unwrap();
+}
+
+#[test]
+fn historical_fd_survives_mount_namespace_drop_without_leak() {
+    use super::{Filesystem, fs_instance_key};
+    let parent = Vfs::new(tmpfs(1));
+    let child = parent.clone_namespace();
+    let namespace = Arc::downgrade(child.namespace());
+    let core = Arc::downgrade(child.namespace().core());
+    let fs: Arc<dyn Filesystem> = tmpfs(2);
+    let fs_ref = Arc::downgrade(&fs);
+    let fs_key = fs_instance_key(&fs);
+    child.mount("/tmp", fs.clone()).unwrap();
+    let file = child
+        .open("/", "/tmp/data", OpenFlags::CREAT | OpenFlags::RDWR, 0o644)
+        .unwrap();
+    let ino = file.ino();
+    file.write(b"kept").unwrap();
+    child.unlink("/", "/tmp/data").unwrap();
+    assert_eq!(child.umount("/tmp"), Err(FsError::Busy));
+
+    drop(child);
+    drop(parent);
+    assert!(namespace.upgrade().is_none());
+    assert_eq!(
+        core.upgrade().unwrap().active_fs_mounts.lock().get(&fs_key),
+        Some(&1)
+    );
+    assert_eq!(file.seek(SeekFrom::Start(0)).unwrap(), 0);
+    let mut data = [0; 4];
+    assert_eq!(file.read(&mut data).unwrap(), 4);
+    assert_eq!(&data, b"kept");
+    assert_eq!(file.write(b"!").unwrap(), 1);
+    assert_eq!(file.stat().unwrap().size, 5);
+
+    let core = core.upgrade().unwrap();
+    drop(file);
+    assert!(core.active_fs_mounts.lock().is_empty());
+    assert!(core.open_inodes.lock().is_empty());
+    assert_eq!(fs.stat(ino), Err(FsError::NotFound));
+    drop(fs);
+    assert!(fs_ref.upgrade().is_none());
+}
+
+#[test]
+fn mount_identity_tracks_inode_across_stacked_mounts_and_dotdot() {
+    let vfs = Vfs::new(tmpfs(1));
+    for path in ["/tree", "/tree/mnt", "/tree/other"] {
+        vfs.mkdir("/", path, 0o755).unwrap();
+    }
+    vfs.mount("/tree/mnt", tmpfs(2)).unwrap();
+    vfs.mkdir("/", "/tree/mnt/nest", 0o755).unwrap();
+    vfs.mkdir("/", "/tree/mnt/nest/child", 0o755).unwrap();
+    vfs.mount("/tree/mnt/nest/child", tmpfs(3)).unwrap();
+    vfs.mount("/tree/mnt", tmpfs(4)).unwrap();
+    let cloned = vfs.clone_namespace();
+    assert_eq!(vfs.stat("/", "/tree/mnt", true).unwrap().dev, 4);
+    assert_eq!(cloned.stat("/", "/tree/mnt", true).unwrap().dev, 4);
+    cloned.umount("/tree/mnt").unwrap();
+    assert_eq!(
+        cloned.stat("/", "/tree/mnt/nest/child", true).unwrap().dev,
+        3
+    );
+    assert_eq!(vfs.stat("/", "/tree/mnt", true).unwrap().dev, 4);
+    assert_eq!(
+        vfs.stat("/", "/tree/mnt/..", true).unwrap().ino,
+        vfs.stat("/", "/tree", true).unwrap().ino
+    );
+    vfs.umount("/tree/mnt").unwrap();
+    assert_eq!(vfs.stat("/", "/tree/mnt", true).unwrap().dev, 2);
+    assert_eq!(
+        vfs.stat("/", "/tree/mnt/nest/child/..", true),
+        vfs.stat("/", "/tree/mnt/nest", true)
+    );
+    let cwd = vfs
+        .open("/", "/tree/mnt/nest/child", OpenFlags::DIRECTORY, 0)
+        .unwrap();
+    assert_eq!(
+        cwd.directory_path(vfs.namespace()).unwrap(),
+        "/tree/mnt/nest/child"
+    );
+    assert_eq!(vfs.umount("/tree/mnt"), Err(FsError::Busy));
+
+    vfs.rename("/tree", "other", "renamed").unwrap();
+    vfs.symlink("/", "/tree/mnt", "/alias").unwrap();
+    assert_eq!(vfs.rename("/alias", "nest", "new"), Err(FsError::Busy));
+    assert_eq!(vfs.rmdir("/alias", "nest"), Err(FsError::Busy));
+    assert_eq!(vfs.rename("/", "/tree", "/moved"), Err(FsError::Busy));
+    assert_eq!(vfs.unlink("/alias/nest", "child"), Err(FsError::Busy));
+    drop(cwd);
+    vfs.umount("/tree/mnt/nest/child").unwrap();
+    vfs.umount("/tree/mnt").unwrap();
+    vfs.rename("/", "/tree", "/moved").unwrap();
+}
+
+#[test]
+fn rebind_cwd_moves_busy_ref_to_cloned_namespace() {
+    use super::{Filesystem, fs_instance_key};
+    let parent = Vfs::new(tmpfs(1));
+    let disk = Ext4Fs::format(VecDisk(vec![0u8; 32 * 1024 * 1024])).unwrap();
+    let fs = Arc::new(Ext4Filesystem::new(Ext4Fs::mount(disk).unwrap()));
+    let backend: Arc<dyn Filesystem> = fs.clone();
+    let fs_key = fs_instance_key(&backend);
+    parent.mkdir("/", "/mnt", 0o755).unwrap();
+    parent.mount("/mnt", backend).unwrap();
+    let cwd = parent.open("/", "/mnt", OpenFlags::DIRECTORY, 0).unwrap();
+    let child = parent.clone_namespace();
+    assert_eq!(cwd.directory_path(child.namespace()).unwrap(), "/");
+    let child_cwd = child.namespace().rebind_cwd(parent.namespace(), &cwd);
+    assert_eq!(child_cwd.directory_path(child.namespace()).unwrap(), "/mnt");
+    assert_ne!(cwd.mount_identity().0, child_cwd.mount_identity().0);
+    let core = parent.namespace().core();
+    assert_eq!(core.active_fs_mounts.lock().get(&fs_key), Some(&2));
+
+    assert_eq!(parent.umount("/mnt"), Err(FsError::Busy));
+    drop(cwd);
+    parent.umount("/mnt").unwrap();
+    assert_eq!(core.active_fs_mounts.lock().get(&fs_key), Some(&1));
+    assert_eq!(child.umount("/mnt"), Err(FsError::Busy));
+    child.mkdir("/mnt", "still_mounted", 0o755).unwrap();
+
+    drop(child_cwd);
+    child.umount("/mnt").unwrap();
+    assert!(!core.active_fs_mounts.lock().contains_key(&fs_key));
+    assert!(fs.unmount().is_err(), "后端已完成最终卸载");
+}
+
+#[test]
+fn mount_read_only_flag_applies_to_one_mount_of_shared_backend() {
+    use super::FileTime;
+    let vfs = Vfs::new(tmpfs(1));
+    let fs = tmpfs(2);
+    vfs.mkdir("/", "/ro", 0o755).unwrap();
+    vfs.mount("/rw", fs.clone()).unwrap();
+    vfs.mount_existing_with_read_only("/", "/ro", None, true, || Ok(fs))
+        .unwrap();
+    let file = vfs
+        .open("/", "/rw/data", OpenFlags::CREAT | OpenFlags::RDWR, 0o644)
+        .unwrap();
+    file.write(b"data").unwrap();
+    let ro = vfs.open("/", "/ro/data", OpenFlags::RDONLY, 0).unwrap();
+    assert!(ro.is_read_only());
+    assert!(ro.stats().unwrap().read_only);
+    assert!(!file.is_read_only());
+    assert_eq!(
+        vfs.open("/", "/ro/data", OpenFlags::WRONLY | OpenFlags::TRUNC, 0)
+            .err(),
+        Some(FsError::ReadOnly)
+    );
+    assert_eq!(vfs.mkdir("/", "/ro/dir", 0o755), Err(FsError::ReadOnly));
+    assert_eq!(vfs.unlink("/", "/ro/data"), Err(FsError::ReadOnly));
+    assert_eq!(
+        vfs.rename("/", "/ro/data", "/ro/moved"),
+        Err(FsError::ReadOnly)
+    );
+    assert_eq!(ro.set_mode(0o600), Err(FsError::ReadOnly));
+    assert_eq!(ro.set_owner(Some(1), None), Err(FsError::ReadOnly));
+    assert_eq!(ro.set_times([FileTime::Now; 2]), Err(FsError::ReadOnly));
+    assert_eq!(ro.stat().unwrap().size, 4);
+}
+
+#[test]
+fn bind_directory_and_single_file_share_inodes() {
+    let vfs = Vfs::new(tmpfs(1));
+    for path in ["/source", "/target", "/target/dir"] {
+        vfs.mkdir("/", path, 0o755).unwrap();
+    }
+    let source = vfs
+        .open(
+            "/",
+            "/source/file",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o755,
+        )
+        .unwrap();
+    source.write(b"data").unwrap();
+    let target = vfs
+        .open(
+            "/",
+            "/target/file",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o600,
+        )
+        .unwrap();
+    let original = target.stat().unwrap();
+    drop(target);
+
+    for (src, dst) in [("/source", "/target/file"), ("/source/file", "/target/dir")] {
+        assert_eq!(
+            vfs.bind_mount("/", src, dst, false),
+            Err(FsError::NotADirectory)
+        );
+    }
+    assert_eq!(
+        vfs.bind_mount("/", "/source", "/", false),
+        Err(FsError::InvalidInput)
+    );
+    vfs.bind_mount("/", "/source", "/target/dir", false)
+        .unwrap();
+    vfs.bind_mount("/", "/source/file", "/target/file", false)
+        .unwrap();
+    assert_eq!(vfs.canonical("/", "/target/dir/..").unwrap(), "/target");
+    for path in ["/target/dir/file", "/target/file"] {
+        assert_eq!(vfs.stat("/", path, false).unwrap(), source.stat().unwrap());
+        let alias = vfs.open("/", path, OpenFlags::RDWR, 0).unwrap();
+        assert_eq!(alias.identity(), source.identity());
+        assert_ne!(alias.mount_identity(), source.mount_identity());
+        assert_eq!(alias.write_at(0, b"D"), Ok(1));
+    }
+    let mut data = [0; 4];
+    assert_eq!(source.read_at(0, &mut data), Ok(4));
+    assert_eq!(&data, b"Data");
+    for path in ["/target/file/", "/target/file/child"] {
+        assert_eq!(vfs.stat("/", path, false), Err(FsError::NotADirectory));
+    }
+    vfs.unlink("/", "/source/file").unwrap();
+    drop(source);
+    let alias = vfs.open("/", "/target/file", OpenFlags::RDONLY, 0).unwrap();
+    assert_eq!(alias.read(&mut data), Ok(4));
+    assert_eq!(&data, b"Data");
+    drop(alias);
+    vfs.umount_existing("/", "/target/file", true).unwrap();
+    assert_eq!(vfs.stat("/", "/target/file", false).unwrap(), original);
+}
+
+#[test]
+fn recursive_bind_copies_only_subtree_mounts_and_preserves_local_flags() {
+    let vfs = Vfs::new(tmpfs(1));
+    for path in ["/src", "/src/child", "/copy", "/plain", "/outside"] {
+        vfs.mkdir("/", path, 0o755).unwrap();
+    }
+    let source = vfs
+        .open("/", "/src/file", OpenFlags::CREAT | OpenFlags::RDWR, 0o755)
+        .unwrap();
+    vfs.open("/", "/src/file-mount", OpenFlags::CREAT, 0o644)
+        .unwrap();
+    vfs.bind_mount("/", "/src/file", "/src/file-mount", false)
+        .unwrap();
+    vfs.mount_existing_with("/", "/src/child", Some(9), || Ok(tmpfs(2)))
+        .unwrap();
+    vfs.mount_existing_with("/", "/src/child", None, || Ok(tmpfs(3)))
+        .unwrap();
+    vfs.mount("/src/child/nested", tmpfs(4)).unwrap();
+    vfs.mount("/outside", tmpfs(5)).unwrap();
+
+    vfs.bind_mount("/", "/src", "/plain", false).unwrap();
+    assert_eq!(vfs.stat("/", "/plain/child", true).unwrap().dev, 1);
+    vfs.bind_mount("/", "/src", "/copy", true).unwrap();
+    assert_eq!(vfs.stat("/", "/copy/child/nested", true).unwrap().dev, 4);
+    assert_eq!(
+        vfs.stat("/", "/copy/file-mount", false).unwrap(),
+        source.stat().unwrap()
+    );
+    assert_eq!(vfs.stat("/", "/copy/outside", true), Err(FsError::NotFound));
+    assert!(vfs.mounts_text().contains(" /copy/child/nested "));
+    vfs.umount_existing("/", "/copy/child/nested", false)
+        .unwrap();
+    vfs.umount_existing("/", "/copy/child", false).unwrap();
+    assert_eq!(vfs.stat("/", "/copy/child", true).unwrap().dev, 2);
+    assert_eq!(vfs.stat("/", "/src/child", true).unwrap().dev, 3);
+
+    let writable = vfs.open("/", "/copy/file", OpenFlags::WRONLY, 0).unwrap();
+    assert_eq!(
+        vfs.remount_mount_flags("/", "/copy", true),
+        Err(FsError::Busy)
+    );
+    drop(writable);
+    let child = vfs.clone_namespace();
+    vfs.remount_mount_flags("/", "/copy", true).unwrap();
+    assert_eq!(
+        vfs.remount_mount_flags("/", "/copy/file", true),
+        Err(FsError::InvalidInput)
+    );
+    assert_eq!(
+        vfs.mkdir("/", "/copy/denied", 0o755),
+        Err(FsError::ReadOnly)
+    );
+    assert!(vfs.mkdir("/", "/src/allowed", 0o755).is_ok());
+    assert!(child.mkdir("/", "/copy/allowed-in-child", 0o755).is_ok());
+    vfs.remount_mount_flags("/", "/copy/file-mount", true)
+        .unwrap();
+    assert_eq!(
+        vfs.open("/", "/copy/file-mount", OpenFlags::WRONLY, 0)
+            .err(),
+        Some(FsError::ReadOnly)
+    );
+    vfs.remount_mount_flags("/", "/copy", false).unwrap();
+    assert!(vfs.mkdir("/", "/copy/allowed-again", 0o755).is_ok());
+}
+
+#[test]
+fn last_ext4_bind_reaps_unlinked_root_and_releases_device() {
+    let vfs = Vfs::new(tmpfs(1));
+    for path in ["/disk", "/other"] {
+        vfs.mkdir("/", path, 0o755).unwrap();
+    }
+    let disk = Ext4Fs::format(VecDisk(vec![0u8; 32 * 1024 * 1024])).unwrap();
+    let fs = Arc::new(Ext4Filesystem::new(Ext4Fs::mount(disk).unwrap()));
+    vfs.mount_existing_with("/", "/disk", Some(7), || Ok(fs.clone()))
+        .unwrap();
+    for path in ["/disk/file", "/bind"] {
+        vfs.open("/", path, OpenFlags::CREAT, 0o644).unwrap();
+    }
+    vfs.bind_mount("/", "/disk/file", "/bind", false).unwrap();
+    vfs.unlink("/", "/disk/file").unwrap();
+    vfs.umount_existing("/", "/disk", false).unwrap();
+    assert_eq!(
+        vfs.mount_existing_with("/", "/other", Some(7), || Ok(tmpfs(3))),
+        Err(FsError::Busy.to_errno()),
+    );
+    vfs.umount_existing("/", "/bind", false).unwrap();
+    assert!(vfs.ns.core.open_inodes.lock().is_empty());
+    assert!(fs.unmount().is_err(), "Ext4 已完成最终卸载");
+    vfs.mount_existing_with("/", "/other", Some(7), || Ok(tmpfs(3)))
+        .unwrap();
+}

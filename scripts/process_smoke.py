@@ -1,6 +1,7 @@
 """QEMU 用户进程验收，可选用固定比赛盘运行 basic、BusyBox 和 Lua。"""
 import argparse
 import asyncio
+from contextlib import nullcontext
 from functools import partial
 import json
 import os
@@ -56,25 +57,34 @@ async def console_session(cmd, exchange):
 
 def run_qemu(disk, bootargs, memory, log_name, verify, result_text, *, dtb=None, deadlock=False,
              drive_mode="readonly=on", exchange=(), timeout=120, expected_exits=1):
-    cmd = [
-        "qemu-system-riscv64", "-machine", "virt", "-bios", "default",
-        "-m", memory, "-smp", "1", "-nographic", "-no-reboot", "-append", bootargs,
-        "-drive", f"file={str(disk).replace(',', ',,')},format=raw,if=none,id=root,{drive_mode}",
-        "-device", "virtio-blk-device,drive=root", "-kernel", str(ELF),
-    ]
-    if dtb is not None:
-        cmd.extend(["-dtb", str(dtb)])
-    version = subprocess.check_output([cmd[0], "--version"], text=True).splitlines()[0]
     log = EVIDENCE_DIR / log_name
-    try:
-        if exchange:
-            result = asyncio.run(console_session(cmd, exchange))
-        else:
-            result = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, timeout=timeout, text=True, errors="replace")
-    except subprocess.TimeoutExpired as error:
-        write_log(log, version, cmd, (error.stdout or b"").decode(errors="replace"), "TIMEOUT")
-        raise SystemExit(f"FAIL: QEMU timed out; see {log}") from error
+    # QEMU 的隐式快照可能固定写入 /var/tmp。显式写快照使用宿主的临时目录。
+    scratch = tempfile.TemporaryDirectory(prefix="focos-qemu-") if drive_mode == "snapshot=on" else nullcontext()
+    with scratch as directory:
+        disk_format = "raw"
+        if directory is not None:
+            overlay = Path(directory) / "snapshot.qcow2"
+            subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw",
+                            "-b", str(disk.resolve()), str(overlay)], check=True)
+            disk, disk_format, drive_mode = overlay, "qcow2", "readonly=off"
+        cmd = [
+            "qemu-system-riscv64", "-machine", "virt", "-bios", "default",
+            "-m", memory, "-smp", "1", "-nographic", "-no-reboot", "-append", bootargs,
+            "-drive", f"file={str(disk).replace(',', ',,')},format={disk_format},if=none,id=root,{drive_mode}",
+            "-device", "virtio-blk-device,drive=root", "-kernel", str(ELF),
+        ]
+        if dtb is not None:
+            cmd.extend(["-dtb", str(dtb)])
+        version = subprocess.check_output([cmd[0], "--version"], text=True).splitlines()[0]
+        try:
+            if exchange:
+                result = asyncio.run(console_session(cmd, exchange))
+            else:
+                result = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT, timeout=timeout, text=True, errors="replace")
+        except subprocess.TimeoutExpired as error:
+            write_log(log, version, cmd, (error.stdout or b"").decode(errors="replace"), "TIMEOUT")
+            raise SystemExit(f"FAIL: QEMU timed out; see {log}") from error
     try:
         lines = result.stdout.splitlines()
         if deadlock:
@@ -205,6 +215,16 @@ def local_fixture():
         root.mkdir()
         build_user("init.rs", root / "init", "-Crelocation-model=static", "-Clink-arg=-Ttext=0x20000")
         elf_fixtures(root)
+        (root / "lib").mkdir()
+        etc = root / "etc"
+        etc.mkdir()
+        for name, content in (
+            ("passwd", "root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534:nobody:/nonexistent:/bin/false\n"),
+            ("group", "root:x:0:\nnogroup:x:65534:\n"),
+        ):
+            path = etc / name
+            path.write_text(content, encoding="ascii")
+            path.chmod(0o644)
         for suite, marker in (("musl", b"M"), ("glibc", b"G")):
             lib = root / suite / "lib"
             lib.mkdir(parents=True)
@@ -229,18 +249,18 @@ def local_fixture():
             stream.truncate(16 * 1024 * 1024)
         subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-d", str(root), str(disk)],
                        env={**os.environ, "LC_ALL": "C"}, check=True)
-        run_qemu(disk, "focos.check-irq focos.check-mm", "128M", "process-qemu-rv.log",
+        run_qemu(disk, "root=/dev/vda focos.check-irq focos.check-mm", "128M", "process-qemu-rv.log",
                  verify_processes, "PASS: CORE-001 user processes")
-        run_qemu(disk, "init=/init -- console", "128M", "process-console.log",
+        run_qemu(disk, "root=/dev/vda init=/init -- console", "128M", "process-console.log",
                  partial(verify_marker, marker="user: shared console input PASS"),
                  "PASS: reopened console read, ppoll and pselect6",
                  exchange=((b"user: tty ppoll waiting", b"P"), (b"user: tty pselect waiting", b"S"),
                            (b"user: tty read waiting", b"\r")))
-        run_qemu(disk, "init=/init -- deadlock", "128M", "process-deadlock.log", verify_deadlock,
+        run_qemu(disk, "root=/dev/vda init=/init -- deadlock", "128M", "process-deadlock.log", verify_deadlock,
                  "PASS: scheduler reported deadlock and shut down", deadlock=True)
         cleanup_disk = work / "cleanup.img"
         shutil.copyfile(disk, cleanup_disk)
-        run_qemu(cleanup_disk, "init=/init focos.repeat-init=2 -- cleanup", "128M",
+        run_qemu(cleanup_disk, "root=/dev/vda init=/init focos.repeat-init=2 -- cleanup", "128M",
                  "process-cleanup.log", verify_cleanup, "PASS: inter-group cleanup",
                  drive_mode="readonly=off", expected_exits=2)
         subprocess.run(["e2fsck", "-fn", str(cleanup_disk)], check=True, stdout=subprocess.DEVNULL)
@@ -254,11 +274,11 @@ def local_fixture():
         end = names_at + names_len
         names = tree[names_at:end].replace(b"rng-seed\0", b"no--seed\0")
         dtb.write_bytes(tree[:names_at] + names + tree[end:])
-        run_qemu(disk, "init=/init -- seedless", "128M", "process-seedless.log", verify_seedless,
+        run_qemu(disk, "root=/dev/vda init=/init -- seedless", "128M", "process-seedless.log", verify_seedless,
                  "PASS: startup without a DTB RNG seed", dtb=dtb)
 
         # 仅此临时创建的盘原地写入，退出并卸载后从宿主机独立核对。
-        run_qemu(disk, "init=/init -- vfs", "128M", "process-vfs.log",
+        run_qemu(disk, "root=/dev/vda init=/init -- vfs", "128M", "process-vfs.log",
                  partial(verify_marker, marker="user: VFS and shared file mappings PASS"),
                  "PASS: user VFS and shared file mappings", drive_mode="readonly=off")
         subprocess.run(["e2fsck", "-fn", str(disk)], check=True, stdout=subprocess.DEVNULL)
@@ -299,12 +319,18 @@ def verify_script_ran(lines):
 
 
 def verify_group(lines, group, suite):
+    verify_marker(lines, f"FocOS group done {suite}/{group} status=0")
     begin = f"#### OS COMP TEST GROUP START {group}-{suite} ####"
     end = f"#### OS COMP TEST GROUP END {group}-{suite} ####"
     if lines.count(begin) != 1 or lines.count(end) != 1:
         raise ValueError(f"incomplete {group}-{suite} group")
-    cases = lines[lines.index(begin) + 1:lines.index(end)]
-    if not any(line.startswith(f"testcase {group} ") for line in cases):
+    begin_index, end_index = lines.index(begin), lines.index(end)
+    if begin_index >= end_index:
+        raise ValueError(f"out-of-order markers for {group}-{suite}")
+    cases = lines[begin_index + 1:end_index]
+    if group == "basic":
+        verify_script_ran(cases)
+    elif not any(line.startswith(f"testcase {group} ") for line in cases):
         raise ValueError(f"no cases ran in {group}-{suite}")
 
 
@@ -334,15 +360,12 @@ def run_image(image, judge_dir=None, groups=("basic",)):
                 "test x$value = xbeta; echo shell-pipeline=$value; "
                 r"""printf 'one\ntwo\n' | while read line; do echo \"$line\"; done""")
     for suite in ("musl", "glibc"):
-        args = f"init=/{suite}/busybox cwd=/{suite}/basic -- sh"
+        args = f"focos.exec-suite={suite} focos.exec-cwd=/{suite}/basic -- /bin/sh"
         run_qemu(image, f'{args} -c "{pipeline}"', "1G", f"shell-{suite}.log",
                  verify_pipeline, f"PASS: BusyBox {suite} shell pipeline, image SHA256 {IMAGE_SHA}", drive_mode="snapshot=on")
         for group in groups:
-            if group == "basic":
-                entry, check = f"{args} ./run-all.sh", verify_script_ran
-            else:
-                entry = f"init=/{suite}/busybox cwd=/{suite} -- sh ./{group}_testcode.sh"
-                check = partial(verify_group, group=group, suite=suite)
+            entry = f"focos.suites={suite} focos.groups={group}"
+            check = partial(verify_group, group=group, suite=suite)
             output = run_qemu(image, entry, "1G", f"{group}-process-{suite}.log", check,
                               f"Captured {suite} {group} cases, image SHA256 {IMAGE_SHA}", drive_mode="snapshot=on")
             if judge_dir:
@@ -352,7 +375,7 @@ def run_image(image, judge_dir=None, groups=("basic",)):
                 probe = ("assert(dofile('file_io.lua') == 0); local w = assert(io.open('test.txt','w')); "
                          "assert(w:write('FocOS-io')); assert(w:close()); local r = assert(io.open('test.txt','r')); "
                          "assert(r:read('*a') == 'FocOS-io'); assert(r:close()); print('lua: file bytes verified')")
-                run_qemu(image, f'init=/{suite}/lua cwd=/{suite} -- -e "{probe}"', "1G", f"lua-io-{suite}.log",
+                run_qemu(image, f'focos.exec-suite={suite} focos.exec-cwd=/{suite} -- ./lua -e "{probe}"', "1G", f"lua-io-{suite}.log",
                          partial(verify_marker, marker="lua: file bytes verified"),
                          f"PASS: {suite} Lua file create, write and read", drive_mode="snapshot=on")
 

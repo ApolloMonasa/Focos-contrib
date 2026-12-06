@@ -25,12 +25,19 @@ class PlatformBuildTests(unittest.TestCase):
 
     def run_build_script(self, target, target_os):
         """提供 Cargo 的目标环境变量，返回构建脚本的退出状态及输出。"""
-        environment = os.environ.copy()
-        environment.update(TARGET=target, CARGO_CFG_TARGET_OS=target_os)
-        return subprocess.run(
-            [str(self.build_script)], cwd=ROOT / "kernel", env=environment,
-            capture_output=True, text=True, check=False,
-        )
+        with tempfile.TemporaryDirectory() as directory:
+            target_dir = pathlib.Path(directory)
+            out = target_dir / "out"
+            out.mkdir()
+            environment = os.environ.copy()
+            environment.update(
+                TARGET=target, CARGO_CFG_TARGET_OS=target_os,
+                CARGO_TARGET_DIR=str(target_dir), OUT_DIR=str(out),
+            )
+            return subprocess.run(
+                [str(self.build_script)], cwd=ROOT / "kernel", env=environment,
+                capture_output=True, text=True, check=False,
+            )
 
     def test_supported_target_selects_qemu(self):
         """受支持目标必须声明并启用板型，同时显示构建选择。"""

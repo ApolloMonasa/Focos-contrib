@@ -43,6 +43,7 @@ pub mod nr {
     pub const READLINKAT: usize = 78;
     pub const NEWFSTATAT: usize = 79;
     pub const FSTAT: usize = 80;
+    pub const SYNC: usize = 81;
     pub const FSYNC: usize = 82;
     pub const FDATASYNC: usize = 83;
     pub const UTIMENSAT: usize = 88;
@@ -50,6 +51,7 @@ pub mod nr {
     pub const EXIT_GROUP: usize = 94;
     pub const WAITID: usize = 95;
     pub const SET_TID_ADDRESS: usize = 96;
+    pub const UNSHARE: usize = 97;
     pub const FUTEX: usize = 98;
     pub const SET_ROBUST_LIST: usize = 99;
     pub const GET_ROBUST_LIST: usize = 100;
@@ -146,6 +148,9 @@ pub mod nr {
 
 pub const CSIGNAL: usize = 0xff;
 pub const CLONE_VM: usize = 0x100;
+pub const CLONE_FS: usize = 0x200;
+pub const CLONE_FILES: usize = 0x400;
+pub const CLONE_NEWNS: usize = 0x0002_0000;
 pub const CLONE_VFORK: usize = 0x4000;
 
 pub const WNOHANG: u32 = 1;

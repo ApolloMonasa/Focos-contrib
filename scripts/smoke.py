@@ -70,6 +70,10 @@ def run_boot(mem="128M"):
         sys.exit(f"FAIL: BOOT-001 ({mem}) timed out; see {log}")
     try:
         validate_result(result.stdout, result.returncode)
+        lines = result.stdout.splitlines()
+        for marker in ("FocOS exec /sbin/init cwd=/", "FocOS init exit=0"):
+            if lines.count(marker) != 1:
+                raise ValueError(f"expected exactly one {marker}")
     except ValueError as error:
         write_log(log, version, command, result.stdout, f"FAIL: {error}")
         sys.exit(f"FAIL: {error} ({mem}); see {log}")

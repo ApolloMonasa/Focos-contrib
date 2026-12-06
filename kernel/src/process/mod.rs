@@ -14,7 +14,7 @@ mod signal;
 mod syscall;
 
 use crate::{
-    fs::{FsError, OpenFileDescription, OpenFlags},
+    fs::{FsError, MountNamespace, OpenFileDescription, OpenFlags, Vfs},
     hal::{self, Timer, UserContext, UserEvent, UserSignalAction},
     mm,
     sched::{RunQueue, SCHED_DEADLINE, SCHED_FIFO, SCHED_NORMAL, SchedEntity, SchedRank},
@@ -31,7 +31,8 @@ use alloc::{
 use core::cell::{Cell, RefCell};
 use error::*;
 use fd::Fds;
-pub use files::BootVolume;
+use files::BootVolume;
+use files::ProcessFiles;
 use memory::Memory;
 
 pub fn check_user_memory() {
@@ -117,7 +118,8 @@ struct Task {
     creds: Creds,
     did_exec: bool,
     exit_signal: usize,
-    files: Rc<BootVolume>,
+    files: Rc<ProcessFiles>,
+    mount_ns: Arc<MountNamespace>,
     context: UserContext,
     memory: Rc<RefCell<Memory>>,
     fds: Fds,
@@ -163,6 +165,18 @@ impl SchedEntity for Task {
 }
 
 impl Task {
+    fn vfs(&self) -> Vfs {
+        Vfs::from_namespace(self.mount_ns.clone())
+    }
+
+    // 每次从任务当前的挂载命名空间构建路径视图。
+    fn volume(&self) -> BootVolume {
+        BootVolume {
+            vfs: self.vfs(),
+            files: self.files.clone(),
+        }
+    }
+
     fn uses_timeslice(&self) -> bool {
         !matches!(self.sched_policy, SCHED_FIFO | SCHED_DEADLINE)
     }
@@ -194,12 +208,13 @@ impl Task {
                 self.fs_context
                     .borrow()
                     .cwd
-                    .directory_path()
+                    .directory_path(&self.mount_ns)
                     .map_err(FsError::to_errno)?
             } else {
                 let file = self.fds.get(dirfd as u32 as usize)?;
                 if let Ok(node) = file.node() {
-                    node.directory_path().map_err(FsError::to_errno)?
+                    node.directory_path(&self.mount_ns)
+                        .map_err(FsError::to_errno)?
                 } else if file.metadata()?.kind == crate::fs::NodeKind::Directory {
                     file.path().ok_or(ENOTDIR)?.to_string()
                 } else {
@@ -211,7 +226,9 @@ impl Task {
         if full == "/proc/self" {
             return Ok(format!("/proc/{}", self.tgid));
         }
-        if let Some(rest) = full.strip_prefix("/proc/self/") {
+        if let Some(rest) = full.strip_prefix("/proc/self/")
+            && rest != "mounts"
+        {
             return Ok(format!("/proc/{}/{rest}", self.tgid));
         }
         Ok(full)
@@ -553,17 +570,12 @@ impl Scheduler {
                 task.sched_deadline_params,
             )
         };
-        self.ready
-            .try_reserve_one(SchedRank::from_policy(policy, priority))
-            .map_err(|_| EAGAIN)?;
         let [flags, sp, parent_tid, tls, child_tid, _] = args;
         const VFORK_VM: usize = abi::CLONE_VFORK | abi::CLONE_VM;
         const SETTLS: usize = 0x0008_0000;
         const PARENT_SETTID: usize = 0x0010_0000;
         const CHILD_CLEARTID: usize = 0x0020_0000;
         const CHILD_SETTID: usize = 0x0100_0000;
-        const FS: usize = 0x200;
-        const FILES: usize = 0x400;
         const SIGHAND: usize = 0x800;
         const THREAD: usize = 0x10000;
         const SYSVSEM: usize = 0x40000;
@@ -574,6 +586,7 @@ impl Scheduler {
         let vm = flags & abi::CLONE_VM != 0;
         let sighand = flags & SIGHAND != 0;
         let exit_signal = flags & abi::CSIGNAL;
+        let new_mount_ns = flags & abi::CLONE_NEWNS != 0;
         if flags
             & !(abi::CSIGNAL
                 | VFORK_VM
@@ -581,19 +594,27 @@ impl Scheduler {
                 | PARENT_SETTID
                 | CHILD_CLEARTID
                 | CHILD_SETTID
-                | FS
-                | FILES
+                | abi::CLONE_FS
+                | abi::CLONE_FILES
+                | abi::CLONE_NEWNS
                 | SIGHAND
                 | THREAD
                 | SYSVSEM
                 | DETACHED)
             != 0
+            || new_mount_ns && flags & abi::CLONE_FS != 0
             || (vf || sighand) && !vm
             || thread && (!sighand || vf || exit_signal != 0)
             || !matches!(exit_signal, 0 | SIGCHLD)
         {
             return Err(EINVAL);
         }
+        if new_mount_ns && task.creds.euid != 0 {
+            return Err(EPERM);
+        }
+        self.ready
+            .try_reserve_one(SchedRank::from_policy(policy, priority))
+            .map_err(|_| EAGAIN)?;
         for (bit, ptr) in [(PARENT_SETTID, parent_tid), (CHILD_SETTID, child_tid)] {
             if flags & bit != 0 {
                 task.memory.borrow().check(ptr, 4, true)?;
@@ -644,6 +665,20 @@ impl Scheduler {
         if !thread {
             runtime::register_tgid(pid);
         }
+        let mount_ns = if new_mount_ns {
+            task.mount_ns.clone_namespace()
+        } else {
+            task.mount_ns.clone()
+        };
+        let fs_context = if flags & abi::CLONE_FS != 0 {
+            task.fs_context.clone()
+        } else {
+            let mut ctx = task.fs_context.borrow().clone();
+            if new_mount_ns {
+                ctx.cwd = mount_ns.rebind_cwd(&task.mount_ns, &ctx.cwd);
+            }
+            Rc::new(RefCell::new(ctx))
+        };
         self.ready.push_back(Task {
             pid,
             tgid: if thread { task.tgid } else { pid },
@@ -657,18 +692,15 @@ impl Scheduler {
                 exit_signal
             },
             files: task.files.clone(),
+            mount_ns,
             context,
             memory,
-            fds: if flags & FILES != 0 {
+            fds: if flags & abi::CLONE_FILES != 0 {
                 task.fds.clone()
             } else {
                 task.fds.fork_copy()
             },
-            fs_context: if flags & FS != 0 {
-                task.fs_context.clone()
-            } else {
-                Rc::new(RefCell::new(task.fs_context.borrow().clone()))
-            },
+            fs_context,
             stack_limit: child_stack_limit,
             rlimits: if thread {
                 task.rlimits.clone()
@@ -1165,9 +1197,12 @@ impl Scheduler {
                         break;
                     }
                     UserEvent::Syscall { number, args } => {
-                        let (r0, w0) = task.files.vfs.io_sectors();
-                        let result = self.syscall(&mut task, number, args);
-                        let (r1, w1) = task.files.vfs.io_sectors();
+                        let (r0, w0) = task.vfs().io_sectors();
+                        let result =
+                            runtime::with_mount_namespace(task.tgid, task.mount_ns.clone(), || {
+                                self.syscall(&mut task, number, args)
+                            });
+                        let (r1, w1) = task.vfs().io_sectors();
                         task.usage.input_blocks = task
                             .usage
                             .input_blocks
@@ -1246,12 +1281,11 @@ impl Scheduler {
 struct Program {
     memory: Memory,
     context: UserContext,
-    files: Rc<BootVolume>,
     exe_path: String,
 }
 
 fn load_program(
-    mut fs: Rc<BootVolume>,
+    fs: &BootVolume,
     path: &str,
     mut argv: Vec<Vec<u8>>,
     env: &[Vec<u8>],
@@ -1260,19 +1294,16 @@ fn load_program(
     let mut name = path.to_string();
     for _ in 0..4 {
         let canonical = fs.canonical(&name)?;
-        fs = fs.for_program(&canonical);
         let file = fs.executable(&canonical)?;
         let mut prefix = [0u8; 256];
         let len = file.size.min(prefix.len() as u64) as usize;
         let bytes = &mut prefix[..len];
         file.read_exact_at(0, bytes)?;
         if !bytes.starts_with(b"#!") {
-            let (memory, context) =
-                Memory::load(fs.as_ref(), &name, &file, &argv, env, stack_limit)?;
+            let (memory, context) = Memory::load(fs, &name, &file, &argv, env, stack_limit)?;
             return Ok(Program {
                 memory,
                 context,
-                files: fs,
                 exe_path: canonical,
             });
         }
@@ -1308,7 +1339,7 @@ fn load_program(
 /// # Safety
 /// 仅限单 hart，调用前必须安装异常向量、初始化内核页表、关闭本核中断并独占时钟。
 pub unsafe fn run(
-    fs: Rc<BootVolume>,
+    vfs: Vfs,
     program: &str,
     argv: Vec<String>,
     cwd: &str,
@@ -1321,13 +1352,14 @@ pub unsafe fn run(
         format!("PWD={cwd}").into_bytes(),
         b"HOME=/".to_vec(),
     ];
+    let volume = BootVolume::new(vfs);
+    let mount_ns = volume.vfs.namespace().clone();
     let Program {
         mut memory,
         context,
-        files,
         exe_path,
     } = load_program(
-        fs,
+        &volume,
         program,
         argv.into_iter().map(String::into_bytes).collect(),
         &env,
@@ -1335,8 +1367,10 @@ pub unsafe fn run(
     )?;
     let init_stack_limit = Rc::new(Cell::new([memory::STACK_CAPACITY; 2]));
     memory.set_stack_limit(init_stack_limit.clone());
-    let fds = Fds::stdio(&files)?;
-    let cwd = files.open(cwd, OpenFlags::DIRECTORY, 0)?;
+    let files = volume.files.clone();
+    let fds = Fds::stdio(&volume)?;
+    let cwd = volume.open(cwd, OpenFlags::DIRECTORY, 0)?;
+    drop(volume);
     runtime::clear_tgids();
     runtime::register_tgid(1);
     let mut sched = Scheduler {
@@ -1357,6 +1391,7 @@ pub unsafe fn run(
         did_exec: true,
         exit_signal: SIGCHLD,
         files: files.clone(),
+        mount_ns,
         context,
         memory: Rc::new(RefCell::new(memory)),
         fds,
