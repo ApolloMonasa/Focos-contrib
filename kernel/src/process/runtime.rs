@@ -1,5 +1,6 @@
 //! ELF 启动随机数、时钟与活跃进程表。平台未提供种子或 RTC 时向调用者报告缺失。
-use alloc::collections::BTreeSet;
+use crate::fs::MountNamespace;
+use alloc::{collections::BTreeSet, sync::Arc};
 use rand_chacha::{
     ChaCha20Rng,
     rand_core::{RngCore, SeedableRng},
@@ -9,6 +10,34 @@ use spin::{Mutex, Once};
 static ENTROPY: Mutex<Option<ChaCha20Rng>> = Mutex::new(None);
 static WALL_CLOCK: Once<(u64, u64, u64)> = Once::new();
 static ACTIVE_TGIDS: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
+
+static SYSCALL_MOUNT_NS: Mutex<Option<(usize, Arc<MountNamespace>)>> = Mutex::new(None);
+
+/// 单核调度器在每次系统调用（含重试）期间提供调用任务的挂载视图。
+pub(super) fn with_mount_namespace<T>(
+    tgid: usize,
+    ns: Arc<MountNamespace>,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Scope;
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            let current = SYSCALL_MOUNT_NS.lock().take();
+            drop(current);
+        }
+    }
+
+    *SYSCALL_MOUNT_NS.lock() = Some((tgid, ns));
+    let _scope = Scope;
+    run()
+}
+
+pub fn current_mount_namespace(pid: Option<u64>) -> Option<Arc<MountNamespace>> {
+    let current = SYSCALL_MOUNT_NS.lock();
+    let (tgid, ns) = current.as_ref()?;
+    pid.is_none_or(|pid| pid == *tgid as u64)
+        .then(|| ns.clone())
+}
 
 pub fn register_tgid(tgid: usize) {
     ACTIVE_TGIDS.lock().insert(tgid);

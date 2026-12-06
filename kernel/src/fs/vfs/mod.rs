@@ -14,7 +14,7 @@ use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use bitflags::bitflags;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use spin::{Mutex, RwLock};
 
 use crate::block::SharedBlockDevice;
@@ -270,13 +270,15 @@ pub struct Mount {
     pub(crate) fs: Arc<dyn Filesystem>,
     pub(crate) root_ino: u64,
     pub(crate) root_kind: NodeKind,
-    pub(crate) read_only: bool,
+    read_only: AtomicBool,
+    writable_files: AtomicUsize,
+    pins_root: bool,
     pub(crate) backing_dev: Option<usize>,
     pub(crate) attachment: MountAttachment,
     pub(crate) mount_point_hint: String,
     pub(crate) core: Weak<SharedVfsCore>,
-    // 兼容内核 mount 在非根目录下补出缺失的子目录。
-    virtual_parent_ino: Option<u64>,
+    // 虚拟挂载点及单文件挂载点需要记录宿主目录 inode。
+    attachment_parent_ino: Option<u64>,
     // 显式卸载的 Drop 在调用方持有 op_lock 时运行。
     unmounted_explicitly: AtomicBool,
 }
@@ -285,21 +287,61 @@ impl Mount {
     fn register(self, core: &SharedVfsCore) -> Arc<Self> {
         *core.active_fs_mounts.lock().entry(self.fs_key).or_default() += 1;
         if let Some(dev) = self.backing_dev {
-            *core.active_backing_devices.lock().entry(dev).or_default() += 1;
+            core.active_backing_devices.lock().insert(dev, self.fs_key);
+        }
+        if self.pins_root {
+            core.acquire_open_inode(self.fs_key, self.root_ino);
         }
         Arc::new(self)
     }
 
     fn unregister(&self, core: &SharedVfsCore) -> bool {
         let last = decrement_mount_count(&mut core.active_fs_mounts.lock(), self.fs_key);
-        if let Some(dev) = self.backing_dev {
-            decrement_mount_count(&mut core.active_backing_devices.lock(), dev);
+        // Bind 挂载不登记新设备，原设备仍由同一个文件系统实例占用。
+        if last {
+            core.active_backing_devices
+                .lock()
+                .retain(|_, fs_key| *fs_key != self.fs_key);
         }
         last
     }
 
+    fn release_root(&self, core: &SharedVfsCore) {
+        if self.pins_root {
+            core.release_open_inode_locked(self.fs_key, self.root_ino, &self.fs);
+        }
+    }
+
+    fn clone_attached(
+        &self,
+        core: &SharedVfsCore,
+        ids: &BTreeMap<MountId, MountId>,
+        mount_point_hint: String,
+        backing_dev: Option<usize>,
+    ) -> Arc<Self> {
+        let mut attachment = self.attachment.clone();
+        attachment.remap_parent(ids);
+        Self {
+            id: ids[&self.id],
+            fs_key: self.fs_key,
+            fs: self.fs.clone(),
+            root_ino: self.root_ino,
+            root_kind: self.root_kind,
+            read_only: AtomicBool::new(self.read_only.load(Ordering::Relaxed)),
+            writable_files: AtomicUsize::new(0),
+            pins_root: self.pins_root,
+            backing_dev,
+            attachment,
+            mount_point_hint,
+            core: self.core.clone(),
+            attachment_parent_ino: self.attachment_parent_ino,
+            unmounted_explicitly: AtomicBool::new(false),
+        }
+        .register(core)
+    }
+
     pub fn effective_read_only(&self) -> bool {
-        self.read_only || self.fs.is_read_only()
+        self.read_only.load(Ordering::Relaxed) || self.fs.is_read_only()
     }
 
     fn check_writable(&self) -> Result<(), FsError> {
@@ -336,6 +378,7 @@ impl Drop for Mount {
                 return;
             }
             let _op = core.op_lock.lock();
+            self.release_root(&core);
             if self.unregister(&core) && core.reap_pending_locked(Some(self.fs_key)).is_ok() {
                 // 启动根盘由传入 Vfs::with_clock 的调用方负责显式卸载。
                 if self.attachment != MountAttachment::Root {
@@ -360,7 +403,7 @@ pub struct SharedVfsCore {
     next_ns_id: AtomicU64,
     next_mount_id: AtomicU64,
     active_fs_mounts: Mutex<BTreeMap<FsKey, usize>>,
-    active_backing_devices: Mutex<BTreeMap<usize, usize>>,
+    active_backing_devices: Mutex<BTreeMap<usize, FsKey>>,
     open_inodes: Mutex<BTreeMap<(FsKey, u64), OpenInodeState>>,
 }
 
@@ -377,6 +420,10 @@ impl SharedVfsCore {
 
     fn release_open_inode(&self, fs_key: FsKey, ino: u64, fs: &Arc<dyn Filesystem>) {
         let _op = self.op_lock.lock();
+        self.release_open_inode_locked(fs_key, ino, fs);
+    }
+
+    fn release_open_inode_locked(&self, fs_key: FsKey, ino: u64, fs: &Arc<dyn Filesystem>) {
         let should_reap = {
             let mut map = self.open_inodes.lock();
             if let Some(state) = map.get_mut(&(fs_key, ino)) {
@@ -512,23 +559,12 @@ impl MountNamespace {
         let cloned = mounts
             .iter()
             .map(|mount| {
-                let mut attachment = mount.attachment.clone();
-                attachment.remap_parent(&ids);
-                Mount {
-                    id: ids[&mount.id],
-                    fs_key: mount.fs_key,
-                    fs: mount.fs.clone(),
-                    root_ino: mount.root_ino,
-                    root_kind: mount.root_kind,
-                    read_only: mount.read_only,
-                    backing_dev: mount.backing_dev,
-                    attachment,
-                    mount_point_hint: mount.mount_point_hint.clone(),
-                    core: Arc::downgrade(&self.core),
-                    virtual_parent_ino: mount.virtual_parent_ino,
-                    unmounted_explicitly: AtomicBool::new(false),
-                }
-                .register(&self.core)
+                mount.clone_attached(
+                    &self.core,
+                    &ids,
+                    mount.mount_point_hint.clone(),
+                    mount.backing_dev,
+                )
             })
             .collect();
         Arc::new_cyclic(|weak_self| Self {
@@ -568,7 +604,7 @@ impl MountNamespace {
             .iter()
             .rev()
             .find(|mount| {
-                mount.virtual_parent_ino == Some(ino)
+                mount.attachment_parent_ino == Some(ino)
                     && matches!(&mount.attachment, MountAttachment::VirtualChild {
                         parent_mount_id, name: child_name
                     } if *parent_mount_id == parent_id && child_name == name)
@@ -583,41 +619,52 @@ impl MountNamespace {
         Ok(())
     }
 
-    /// 查到最靠近目标的挂载附着点即可，不需要遍历其子挂载的后端。
-    fn has_mount_in_subtree(&self, mount: &Mount, target: Metadata) -> Result<bool, FsError> {
-        let points: Vec<_> = self
-            .mounts
-            .read()
-            .iter()
-            .filter_map(|child| match child.attachment {
-                MountAttachment::HostNode {
-                    parent_mount_id,
-                    host_ino,
-                } if parent_mount_id == mount.id => Some(host_ino),
-                MountAttachment::VirtualChild {
-                    parent_mount_id, ..
-                } if parent_mount_id == mount.id && target.kind == NodeKind::Directory => {
-                    child.virtual_parent_ino
+    fn attachment_in_subtree(
+        child: &Mount,
+        parent: &Mount,
+        target: Metadata,
+    ) -> Result<bool, FsError> {
+        let point = match child.attachment {
+            MountAttachment::HostNode {
+                parent_mount_id,
+                host_ino,
+            } if parent_mount_id == parent.id => {
+                if host_ino == target.ino {
+                    return Ok(true);
                 }
-                _ => None,
-            })
-            .collect();
-        for mut ino in points {
+                child.attachment_parent_ino.unwrap_or(host_ino)
+            }
+            MountAttachment::VirtualChild {
+                parent_mount_id, ..
+            } if parent_mount_id == parent.id => {
+                child.attachment_parent_ino.unwrap_or(parent.root_ino)
+            }
+            _ => return Ok(false),
+        };
+        if target.kind != NodeKind::Directory {
+            return Ok(false);
+        }
+        let mut ino = point;
+        let mut visited = BTreeSet::new();
+        loop {
             if ino == target.ino {
                 return Ok(true);
             }
-            if target.kind != NodeKind::Directory {
-                continue;
+            if ino == parent.root_ino {
+                return Ok(false);
             }
-            let mut visited = BTreeSet::new();
-            while ino != mount.root_ino {
-                if !visited.insert(ino) {
-                    return Err(FsError::Corrupted);
-                }
-                ino = parent_inode(mount, ino)?;
-                if ino == target.ino {
-                    return Ok(true);
-                }
+            if !visited.insert(ino) {
+                return Err(FsError::Corrupted);
+            }
+            ino = parent_inode(parent, ino)?;
+        }
+    }
+
+    fn has_mount_in_subtree(&self, mount: &Mount, target: Metadata) -> Result<bool, FsError> {
+        let mounts = self.mounts.read().clone();
+        for child in &mounts {
+            if Self::attachment_in_subtree(child, mount, target)? {
+                return Ok(true);
             }
         }
         Ok(false)
@@ -655,7 +702,7 @@ impl MountNamespace {
                 name,
             } = &child.attachment
                 && *parent_mount_id == mount.id
-                && child.virtual_parent_ino == Some(ino)
+                && child.attachment_parent_ino == Some(ino)
                 && !entries.iter().any(|entry| entry.name == *name)
             {
                 let child = top(child.id, child.root_ino).unwrap_or(child);
@@ -712,6 +759,14 @@ impl Vfs {
     }
 
     pub fn with_clock(root_fs: Arc<dyn Filesystem>, clock: FsClock) -> Self {
+        Self::with_clock_and_root_device(root_fs, clock, None)
+    }
+
+    pub fn with_clock_and_root_device(
+        root_fs: Arc<dyn Filesystem>,
+        clock: FsClock,
+        backing_dev: Option<&Arc<dyn SharedBlockDevice>>,
+    ) -> Self {
         let core = Arc::new(SharedVfsCore {
             clock,
             op_lock: Mutex::new(()),
@@ -726,7 +781,7 @@ impl Vfs {
             root_fs,
             MountAttachment::Root,
             None,
-            None,
+            backing_dev.map(|dev| Arc::as_ptr(dev) as *const () as usize),
             false,
             "/".into(),
         );
@@ -759,7 +814,7 @@ impl Vfs {
         core: &Arc<SharedVfsCore>,
         fs: Arc<dyn Filesystem>,
         attachment: MountAttachment,
-        virtual_parent_ino: Option<u64>,
+        attachment_parent_ino: Option<u64>,
         backing_dev: Option<usize>,
         read_only: bool,
         mount_point_hint: String,
@@ -769,13 +824,15 @@ impl Vfs {
             fs_key: fs_instance_key(&fs),
             root_ino: fs.root_inode(),
             root_kind: NodeKind::Directory,
-            read_only,
+            read_only: AtomicBool::new(read_only),
+            writable_files: AtomicUsize::new(0),
+            pins_root: false,
             fs,
             backing_dev,
             attachment,
             mount_point_hint,
             core: Arc::downgrade(core),
-            virtual_parent_ino,
+            attachment_parent_ino,
             unmounted_explicitly: AtomicBool::new(false),
         }
         .register(core)
@@ -800,7 +857,7 @@ impl Vfs {
         {
             return Err(FsError::Busy);
         }
-        let (attachment, virtual_parent_ino) =
+        let (attachment, attachment_parent_ino) =
             match parent.mount.fs.lookup(parent.meta.ino, &name)? {
                 Some(existing) => {
                     if existing.kind != NodeKind::Directory {
@@ -831,7 +888,7 @@ impl Vfs {
             &self.ns.core,
             fs,
             attachment,
-            virtual_parent_ino,
+            attachment_parent_ino,
             None,
             false,
             hint,
@@ -889,11 +946,14 @@ impl Vfs {
         if target_node.meta.kind != NodeKind::Directory {
             return Err(FsError::NotADirectory.to_errno());
         }
-        if target_node.meta.ino == target_node.mount.root_ino
-            || self
-                .ns
-                .has_mount_in_subtree(&target_node.mount, target_node.meta)
-                .map_err(FsError::to_errno)?
+        let at_mount_root = target_node.meta.ino == target_node.mount.root_ino;
+        if (at_mount_root
+            && (target_node.mount.attachment == MountAttachment::Root || backing_dev.is_some()))
+            || (!at_mount_root
+                && self
+                    .ns
+                    .has_mount_in_subtree(&target_node.mount, target_node.meta)
+                    .map_err(FsError::to_errno)?)
             || backing_dev.is_some_and(|dev| {
                 self.ns
                     .core
@@ -917,6 +977,125 @@ impl Vfs {
             target_node.abs_path,
         );
         self.ns.mounts.write().push(mount);
+        Ok(())
+    }
+
+    pub fn bind_mount(
+        &self,
+        cwd: &str,
+        source: &str,
+        target: &str,
+        recursive: bool,
+    ) -> Result<(), FsError> {
+        let core = &self.ns.core;
+        let _op = core.op_lock.lock();
+        let src = self.resolve_existing(cwd, source, true)?;
+        let dst = self.resolve_existing(cwd, target, true)?;
+        let directory = src.meta.kind == NodeKind::Directory;
+        if directory != (dst.meta.kind == NodeKind::Directory) {
+            return Err(FsError::NotADirectory);
+        }
+        if dst.mount.attachment == MountAttachment::Root && dst.meta.ino == dst.mount.root_ino {
+            return Err(FsError::InvalidInput);
+        }
+        let attachment_parent_ino = if !directory && dst.meta.ino != dst.mount.root_ino {
+            let (parent, _) = self.resolve_parent_and_name("/", &dst.abs_path)?;
+            Some(parent.meta.ino)
+        } else {
+            None
+        };
+
+        // 挂载表按父挂载先于子挂载的顺序登记。先完成可能失败的检查，再发布整棵子树。
+        let id = core.next_mount_id();
+        let mut ids = BTreeMap::from([(src.mount.id, id)]);
+        let mut children = Vec::new();
+        if recursive && directory {
+            let mounts = self.ns.mounts.read().clone();
+            for child in mounts {
+                let Some(parent_id) = child.attachment.parent_id() else {
+                    continue;
+                };
+                if !ids.contains_key(&parent_id)
+                    || (parent_id == src.mount.id
+                        && !MountNamespace::attachment_in_subtree(&child, &src.mount, src.meta)?)
+                {
+                    continue;
+                }
+                ids.insert(child.id, core.next_mount_id());
+                children.push(child);
+            }
+        }
+
+        let mount = Mount {
+            id,
+            fs_key: src.mount.fs_key,
+            fs: src.mount.fs.clone(),
+            root_ino: src.meta.ino,
+            root_kind: src.meta.kind,
+            read_only: AtomicBool::new(src.mount.read_only.load(Ordering::Relaxed)),
+            writable_files: AtomicUsize::new(0),
+            pins_root: true,
+            backing_dev: None,
+            attachment: MountAttachment::HostNode {
+                parent_mount_id: dst.mount.id,
+                host_ino: dst.meta.ino,
+            },
+            mount_point_hint: dst.abs_path.clone(),
+            core: Arc::downgrade(core),
+            attachment_parent_ino,
+            unmounted_explicitly: AtomicBool::new(false),
+        }
+        .register(core);
+        let mut additions = Vec::with_capacity(1 + children.len());
+        additions.push(mount);
+        let source_depth = src.abs_path.trim_end_matches('/').matches('/').count();
+        for child in children {
+            // 以路径深度截取后缀，FAT 可用不同大小写或短文件名查到同一个目录。
+            let suffix = child
+                .mount_point_hint
+                .match_indices('/')
+                .nth(source_depth)
+                .map_or("", |(start, _)| &child.mount_point_hint[start..]);
+            let hint = format!("{}{suffix}", dst.abs_path);
+            additions.push(child.clone_attached(core, &ids, hint, None));
+        }
+        self.ns.mounts.write().extend(additions);
+        Ok(())
+    }
+
+    pub fn check_private_mount(&self, cwd: &str, target: &str) -> Result<(), FsError> {
+        let _op = self.ns.core.op_lock.lock();
+        let node = self.resolve_existing(cwd, target, true)?;
+        if node.meta.kind != NodeKind::Directory {
+            return Err(FsError::NotADirectory);
+        }
+        if node.meta.ino != node.mount.root_ino {
+            return Err(FsError::InvalidInput);
+        }
+        Ok(())
+    }
+
+    pub fn remount_mount_flags(
+        &self,
+        cwd: &str,
+        target: &str,
+        read_only: bool,
+    ) -> Result<(), FsError> {
+        let _op = self.ns.core.op_lock.lock();
+        let node = self.resolve_existing(cwd, target, true)?;
+        if node.meta.ino != node.mount.root_ino {
+            return Err(FsError::InvalidInput);
+        }
+        if !read_only && node.mount.fs.is_read_only() {
+            return Err(FsError::ReadOnly);
+        }
+        if read_only
+            && !node.mount.effective_read_only()
+            && node.mount.writable_files.load(Ordering::Relaxed) != 0
+        {
+            return Err(FsError::Busy);
+        }
+        node.mount.read_only.store(read_only, Ordering::Relaxed);
         Ok(())
     }
 
@@ -1005,7 +1184,7 @@ impl Vfs {
 
     fn umount_by_id(&self, id: MountId) -> Result<(), FsError> {
         let core = &self.ns.core;
-        let (pos, fs_key, fs) = {
+        let (pos, mount) = {
             let mounts = self.ns.mounts.read();
             let pos = mounts
                 .iter()
@@ -1018,19 +1197,37 @@ impl Vfs {
             {
                 return Err(FsError::Busy);
             }
-            (pos, mount.fs_key, mount.fs.clone())
+            (pos, mount.clone())
         };
 
-        if core.active_fs_mounts.lock().get(&fs_key) == Some(&1) {
-            core.reap_pending_locked(Some(fs_key))?;
-            fs.unmount()?;
+        let mut reaped_root = false;
+        let result = if core.active_fs_mounts.lock().get(&mount.fs_key) == Some(&1) {
+            core.reap_pending_locked(Some(mount.fs_key))?;
+            let key = (mount.fs_key, mount.root_ino);
+            let last_orphan_ref = mount.pins_root
+                && core
+                    .open_inodes
+                    .lock()
+                    .get(&key)
+                    .is_some_and(|state| state.open_count == 1 && state.pending_reap);
+            if last_orphan_ref {
+                // Ext4 拒绝在尚有孤儿 inode 时卸载。此处仅剩绑定根本身持有引用。
+                mount.fs.reap_unlinked(mount.root_ino)?;
+                core.open_inodes.lock().remove(&key);
+                reaped_root = true;
+            }
+            mount.fs.unmount()
         } else {
-            fs.sync()?;
+            mount.fs.sync()
+        };
+        if !reaped_root {
+            result?;
+            mount.release_root(core);
         }
-
-        let mount = self.ns.mounts.write().remove(pos);
+        // 若根 inode 已回收，即使最后的后端卸载报错也不能保留失效的挂载点。
+        self.ns.mounts.write().remove(pos);
         mount.unmounted_explicitly.store(true, Ordering::Relaxed);
-        Ok(())
+        result
     }
 
     /// 格式化当前挂载表，供 `/proc/mounts` 使用。
@@ -1483,7 +1680,7 @@ impl Vfs {
                 MountAttachment::VirtualChild {
                     parent_mount_id, ..
                 } => {
-                    let parent_ino = cur.mount.virtual_parent_ino;
+                    let parent_ino = cur.mount.attachment_parent_ino;
                     cur.mount = self.ns.mount_by_id(parent_mount_id)?;
                     cur.meta = cur
                         .mount

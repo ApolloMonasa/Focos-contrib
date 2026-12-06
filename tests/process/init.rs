@@ -883,7 +883,127 @@ fn check_mapped_file() {
     assert_eq!(call(35, dir, c"privcopy".as_ptr() as usize, 0), 0);
     assert_eq!(call(57, dir, 0, 0), 0);
     check_vfat_mount();
+    check_mount_namespace();
     write(1, b"user: VFS and shared file mappings PASS\n");
+}
+
+fn check_mount_namespace() {
+    use core::ffi::CStr;
+    const CWD: usize = (-100isize) as usize;
+    const NEWNS: usize = 0x20000;
+    const CLONE_FS: usize = 0x200;
+    const BIND: usize = 0x1000;
+
+    let open = |path: &CStr, flags| syscall(56, [CWD, path.as_ptr() as usize, flags, 0o755, 0, 0]);
+    let mount = |src: Option<&CStr>, dst: &CStr, fs: Option<&CStr>, flags| {
+        syscall(
+            40,
+            [
+                src.map_or(0, |p| p.as_ptr() as usize),
+                dst.as_ptr() as usize,
+                fs.map_or(0, |p| p.as_ptr() as usize),
+                flags,
+                0,
+                0,
+            ],
+        )
+    };
+    let umount = |dst: &CStr| call(39, dst.as_ptr() as usize, 0, 0);
+    let read_file = |path: &CStr, buf: &mut [u8]| {
+        let fd = open(path, 0);
+        assert!(fd >= 0);
+        let n = read(fd as usize, buf);
+        assert!(n >= 0);
+        assert_eq!(call(57, fd as usize, 0, 0), 0);
+        n as usize
+    };
+    let contains = |bytes: &[u8], needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+    let mut buf = [0; 1024];
+    let n = read_file(c"/proc/cmdline", &mut buf);
+    assert_eq!(&buf[..n], b"init=/init -- vfs\n");
+    assert_eq!(open(c"/dev/vda", 1), -30);
+    let raw = open(c"/dev/vda", 0);
+    assert!(raw >= 0);
+    assert_eq!(call(62, raw as usize, 1024 + 56, 0), 1080);
+    assert_eq!(read(raw as usize, &mut buf[..2]), 2);
+    assert_eq!(&buf[..2], &[0x53, 0xef]);
+    assert_eq!(call(57, raw as usize, 0, 0), 0);
+
+    assert_eq!(call(220, NEWNS | CLONE_FS | 17, 0, 0), -22);
+    assert_eq!(call(97, 0, 0, 0), 0);
+    let src = c"/tmp/mns-source";
+    let dst = c"/tmp/mns-target";
+    let file = c"/tmp/mns-source/payload";
+    let dst_file = c"/tmp/mns-file";
+    for path in [src, dst] {
+        assert_eq!(call(34, CWD, path.as_ptr() as usize, 0o755), 0);
+    }
+    let fd = open(file, 0o101);
+    assert!(fd >= 0);
+    assert_eq!(write(fd as usize, b"bind"), 4);
+    assert_eq!(call(57, fd as usize, 0, 0), 0);
+    let fd = open(dst_file, 0o101);
+    assert!(fd >= 0);
+    assert_eq!(call(57, fd as usize, 0, 0), 0);
+    assert_eq!(mount(Some(c"/dev/vda"), dst, Some(c"ext4"), 1), -16);
+    assert_eq!(call(49, src.as_ptr() as usize, 0, 0), 0);
+
+    for via_clone in [false, true] {
+        let pid = if via_clone {
+            call(220, NEWNS | 17, 0, 0)
+        } else {
+            fork()
+        };
+        assert!(pid >= 0);
+        if pid == 0 {
+            if !via_clone {
+                assert_eq!(call(97, NEWNS, 0, 0), 0);
+            }
+            assert_eq!(mount(None, c"/", None, (1 << 18) | 0x4000), 0);
+            assert_eq!(mount(None, dst, None, 1 << 18), -22);
+            assert_eq!(mount(None, dst, None, 1 << 20), -22);
+            assert_eq!(mount(None, dst, None, BIND), -22);
+            assert_eq!(mount(Some(c"missing"), dst, None, BIND), -2);
+            assert_eq!(mount(Some(c"."), dst, None, BIND | 1), 0);
+            assert_eq!(mount(Some(c"payload"), dst_file, None, BIND), 0);
+            assert_eq!(read_file(c"/tmp/mns-target/payload", &mut buf), 4);
+            assert_eq!(&buf[..4], b"bind");
+            assert_eq!(read_file(dst_file, &mut buf), 4);
+            assert_eq!(&buf[..4], b"bind");
+            let write_fd = open(c"/tmp/mns-target/payload", 1);
+            assert!(write_fd >= 0);
+            assert_eq!(call(57, write_fd as usize, 0, 0), 0);
+            assert_eq!(mount(None, dst, None, BIND | 0x20 | 1), 0);
+            assert_eq!(open(c"/tmp/mns-target/payload", 1), -30);
+            let n = read_file(c"/proc/mounts", &mut buf);
+            assert!(contains(&buf[..n], b" /tmp/mns-target tmpfs ro "));
+            assert!(contains(&buf[..n], b" /tmp/mns-file tmpfs rw "));
+            let mut self_mounts = [0; 1024];
+            let m = read_file(c"/proc/self/mounts", &mut self_mounts);
+            assert_eq!(&self_mounts[..m], &buf[..n]);
+
+            assert_eq!(mount(Some(c"none"), c"/tmp", Some(c"tmpfs"), 0), 0);
+            assert_eq!(open(dst_file, 0), -2);
+            assert_eq!(umount(c"/tmp"), 0);
+            assert_eq!(read_file(dst_file, &mut buf), 4);
+            assert_eq!(call(147, 65534, 65534, 65534), 0);
+            assert_eq!(call(220, NEWNS | CLONE_FS | 17, 0, 0), -22);
+            assert_eq!(call(220, NEWNS | 17, 0, 0), -1);
+            assert_eq!(call(97, NEWNS | (1 << 28), 0, 0), -22);
+            assert_eq!(call(97, NEWNS, 0, 0), -1);
+            assert_eq!(umount(dst), -1);
+            exit(0);
+        }
+        assert_eq!(wait(pid), 0);
+        assert_eq!(open(c"/tmp/mns-target/payload", 0), -2);
+        assert_eq!(read_file(dst_file, &mut buf), 0);
+        for path in [c"/proc/mounts", c"/proc/self/mounts"] {
+            let n = read_file(path, &mut buf);
+            assert!(!contains(&buf[..n], b" /tmp/mns-target "));
+            assert!(!contains(&buf[..n], b" /tmp/mns-file "));
+        }
+    }
+    assert_eq!(call(49, c"/".as_ptr() as usize, 0, 0), 0);
 }
 
 fn check_vfat_mount() {

@@ -9,6 +9,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
 use spin::Mutex;
 
 use super::{
@@ -63,6 +64,11 @@ impl OpenFileDescription {
         path_hint: String,
         ns: &Arc<MountNamespace>,
     ) -> Self {
+        if flags.intersects(OpenFlags::WRONLY | OpenFlags::RDWR)
+            && matches!(kind, NodeKind::RegularFile | NodeKind::Symlink)
+        {
+            mount.writable_files.fetch_add(1, Ordering::Relaxed);
+        }
         Self {
             mount,
             ino,
@@ -85,6 +91,7 @@ impl OpenFileDescription {
     }
 
     pub(crate) fn rebind_mount(&self, new_mount: Arc<Mount>) -> Arc<Self> {
+        debug_assert_eq!(self.kind, NodeKind::Directory);
         // self 保证原 inode 的打开引用在登记新句柄期间仍然存在。
         debug_assert_eq!(self.mount.fs_key, new_mount.fs_key);
         self.core.acquire_open_inode(new_mount.fs_key, self.ino);
@@ -164,7 +171,7 @@ impl OpenFileDescription {
                     push(name.clone())?;
                     hints.next();
                     let parent = ns.mount_by_id(*parent_mount_id)?;
-                    ino = mount.virtual_parent_ino.unwrap_or(parent.root_ino);
+                    ino = mount.attachment_parent_ino.unwrap_or(parent.root_ino);
                     mount = parent;
                 }
             }
@@ -378,6 +385,9 @@ impl Drop for OpenFileDescription {
     fn drop(&mut self) {
         self.core
             .release_open_inode(self.mount.fs_key, self.ino, &self.mount.fs);
+        if self.writable() && matches!(self.kind, NodeKind::RegularFile | NodeKind::Symlink) {
+            self.mount.writable_files.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 

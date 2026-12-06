@@ -225,7 +225,9 @@ impl Task {
         if full == "/proc/self" {
             return Ok(format!("/proc/{}", self.tgid));
         }
-        if let Some(rest) = full.strip_prefix("/proc/self/") {
+        if let Some(rest) = full.strip_prefix("/proc/self/")
+            && rest != "mounts"
+        {
             return Ok(format!("/proc/{}/{rest}", self.tgid));
         }
         Ok(full)
@@ -567,17 +569,12 @@ impl Scheduler {
                 task.sched_deadline_params,
             )
         };
-        self.ready
-            .try_reserve_one(SchedRank::from_policy(policy, priority))
-            .map_err(|_| EAGAIN)?;
         let [flags, sp, parent_tid, tls, child_tid, _] = args;
         const VFORK_VM: usize = abi::CLONE_VFORK | abi::CLONE_VM;
         const SETTLS: usize = 0x0008_0000;
         const PARENT_SETTID: usize = 0x0010_0000;
         const CHILD_CLEARTID: usize = 0x0020_0000;
         const CHILD_SETTID: usize = 0x0100_0000;
-        const FS: usize = 0x200;
-        const FILES: usize = 0x400;
         const SIGHAND: usize = 0x800;
         const THREAD: usize = 0x10000;
         const SYSVSEM: usize = 0x40000;
@@ -588,6 +585,7 @@ impl Scheduler {
         let vm = flags & abi::CLONE_VM != 0;
         let sighand = flags & SIGHAND != 0;
         let exit_signal = flags & abi::CSIGNAL;
+        let new_mount_ns = flags & abi::CLONE_NEWNS != 0;
         if flags
             & !(abi::CSIGNAL
                 | VFORK_VM
@@ -595,19 +593,27 @@ impl Scheduler {
                 | PARENT_SETTID
                 | CHILD_CLEARTID
                 | CHILD_SETTID
-                | FS
-                | FILES
+                | abi::CLONE_FS
+                | abi::CLONE_FILES
+                | abi::CLONE_NEWNS
                 | SIGHAND
                 | THREAD
                 | SYSVSEM
                 | DETACHED)
             != 0
+            || new_mount_ns && flags & abi::CLONE_FS != 0
             || (vf || sighand) && !vm
             || thread && (!sighand || vf || exit_signal != 0)
             || !matches!(exit_signal, 0 | SIGCHLD)
         {
             return Err(EINVAL);
         }
+        if new_mount_ns && task.creds.euid != 0 {
+            return Err(EPERM);
+        }
+        self.ready
+            .try_reserve_one(SchedRank::from_policy(policy, priority))
+            .map_err(|_| EAGAIN)?;
         for (bit, ptr) in [(PARENT_SETTID, parent_tid), (CHILD_SETTID, child_tid)] {
             if flags & bit != 0 {
                 task.memory.borrow().check(ptr, 4, true)?;
@@ -658,6 +664,20 @@ impl Scheduler {
         if !thread {
             runtime::register_tgid(pid);
         }
+        let mount_ns = if new_mount_ns {
+            task.mount_ns.clone_namespace()
+        } else {
+            task.mount_ns.clone()
+        };
+        let fs_context = if flags & abi::CLONE_FS != 0 {
+            task.fs_context.clone()
+        } else {
+            let mut ctx = task.fs_context.borrow().clone();
+            if new_mount_ns {
+                ctx.cwd = mount_ns.rebind_cwd(&task.mount_ns, &ctx.cwd);
+            }
+            Rc::new(RefCell::new(ctx))
+        };
         self.ready.push_back(Task {
             pid,
             tgid: if thread { task.tgid } else { pid },
@@ -671,19 +691,15 @@ impl Scheduler {
                 exit_signal
             },
             files: task.files.clone(),
-            mount_ns: task.mount_ns.clone(),
+            mount_ns,
             context,
             memory,
-            fds: if flags & FILES != 0 {
+            fds: if flags & abi::CLONE_FILES != 0 {
                 task.fds.clone()
             } else {
                 task.fds.fork_copy()
             },
-            fs_context: if flags & FS != 0 {
-                task.fs_context.clone()
-            } else {
-                Rc::new(RefCell::new(task.fs_context.borrow().clone()))
-            },
+            fs_context,
             stack_limit: child_stack_limit,
             rlimits: if thread {
                 task.rlimits.clone()
@@ -1181,7 +1197,10 @@ impl Scheduler {
                     }
                     UserEvent::Syscall { number, args } => {
                         let (r0, w0) = task.vfs().io_sectors();
-                        let result = self.syscall(&mut task, number, args);
+                        let result =
+                            runtime::with_mount_namespace(task.tgid, task.mount_ns.clone(), || {
+                                self.syscall(&mut task, number, args)
+                            });
                         let (r1, w1) = task.vfs().io_sectors();
                         task.usage.input_blocks = task
                             .usage

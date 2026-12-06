@@ -569,3 +569,159 @@ fn mount_read_only_flag_applies_to_one_mount_of_shared_backend() {
     assert_eq!(ro.set_times([FileTime::Now; 2]), Err(FsError::ReadOnly));
     assert_eq!(ro.stat().unwrap().size, 4);
 }
+
+#[test]
+fn bind_directory_and_single_file_share_inodes() {
+    let vfs = Vfs::new(tmpfs(1));
+    for path in ["/source", "/target", "/target/dir"] {
+        vfs.mkdir("/", path, 0o755).unwrap();
+    }
+    let source = vfs
+        .open(
+            "/",
+            "/source/file",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o755,
+        )
+        .unwrap();
+    source.write(b"data").unwrap();
+    let target = vfs
+        .open(
+            "/",
+            "/target/file",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0o600,
+        )
+        .unwrap();
+    let original = target.stat().unwrap();
+    drop(target);
+
+    for (src, dst) in [("/source", "/target/file"), ("/source/file", "/target/dir")] {
+        assert_eq!(
+            vfs.bind_mount("/", src, dst, false),
+            Err(FsError::NotADirectory)
+        );
+    }
+    assert_eq!(
+        vfs.bind_mount("/", "/source", "/", false),
+        Err(FsError::InvalidInput)
+    );
+    vfs.bind_mount("/", "/source", "/target/dir", false)
+        .unwrap();
+    vfs.bind_mount("/", "/source/file", "/target/file", false)
+        .unwrap();
+    assert_eq!(vfs.canonical("/", "/target/dir/..").unwrap(), "/target");
+    for path in ["/target/dir/file", "/target/file"] {
+        assert_eq!(vfs.stat("/", path, false).unwrap(), source.stat().unwrap());
+        let alias = vfs.open("/", path, OpenFlags::RDWR, 0).unwrap();
+        assert_eq!(alias.identity(), source.identity());
+        assert_ne!(alias.mount_identity(), source.mount_identity());
+        assert_eq!(alias.write_at(0, b"D"), Ok(1));
+    }
+    let mut data = [0; 4];
+    assert_eq!(source.read_at(0, &mut data), Ok(4));
+    assert_eq!(&data, b"Data");
+    for path in ["/target/file/", "/target/file/child"] {
+        assert_eq!(vfs.stat("/", path, false), Err(FsError::NotADirectory));
+    }
+    vfs.unlink("/", "/source/file").unwrap();
+    drop(source);
+    let alias = vfs.open("/", "/target/file", OpenFlags::RDONLY, 0).unwrap();
+    assert_eq!(alias.read(&mut data), Ok(4));
+    assert_eq!(&data, b"Data");
+    drop(alias);
+    vfs.umount_existing("/", "/target/file", true).unwrap();
+    assert_eq!(vfs.stat("/", "/target/file", false).unwrap(), original);
+}
+
+#[test]
+fn recursive_bind_copies_only_subtree_mounts_and_preserves_local_flags() {
+    let vfs = Vfs::new(tmpfs(1));
+    for path in ["/src", "/src/child", "/copy", "/plain", "/outside"] {
+        vfs.mkdir("/", path, 0o755).unwrap();
+    }
+    let source = vfs
+        .open("/", "/src/file", OpenFlags::CREAT | OpenFlags::RDWR, 0o755)
+        .unwrap();
+    vfs.open("/", "/src/file-mount", OpenFlags::CREAT, 0o644)
+        .unwrap();
+    vfs.bind_mount("/", "/src/file", "/src/file-mount", false)
+        .unwrap();
+    vfs.mount_existing_with("/", "/src/child", Some(9), || Ok(tmpfs(2)))
+        .unwrap();
+    vfs.mount_existing_with("/", "/src/child", None, || Ok(tmpfs(3)))
+        .unwrap();
+    vfs.mount("/src/child/nested", tmpfs(4)).unwrap();
+    vfs.mount("/outside", tmpfs(5)).unwrap();
+
+    vfs.bind_mount("/", "/src", "/plain", false).unwrap();
+    assert_eq!(vfs.stat("/", "/plain/child", true).unwrap().dev, 1);
+    vfs.bind_mount("/", "/src", "/copy", true).unwrap();
+    assert_eq!(vfs.stat("/", "/copy/child/nested", true).unwrap().dev, 4);
+    assert_eq!(
+        vfs.stat("/", "/copy/file-mount", false).unwrap(),
+        source.stat().unwrap()
+    );
+    assert_eq!(vfs.stat("/", "/copy/outside", true), Err(FsError::NotFound));
+    assert!(vfs.mounts_text().contains(" /copy/child/nested "));
+    vfs.umount_existing("/", "/copy/child/nested", false)
+        .unwrap();
+    vfs.umount_existing("/", "/copy/child", false).unwrap();
+    assert_eq!(vfs.stat("/", "/copy/child", true).unwrap().dev, 2);
+    assert_eq!(vfs.stat("/", "/src/child", true).unwrap().dev, 3);
+
+    let writable = vfs.open("/", "/copy/file", OpenFlags::WRONLY, 0).unwrap();
+    assert_eq!(
+        vfs.remount_mount_flags("/", "/copy", true),
+        Err(FsError::Busy)
+    );
+    drop(writable);
+    let child = vfs.clone_namespace();
+    vfs.remount_mount_flags("/", "/copy", true).unwrap();
+    assert_eq!(
+        vfs.remount_mount_flags("/", "/copy/file", true),
+        Err(FsError::InvalidInput)
+    );
+    assert_eq!(
+        vfs.mkdir("/", "/copy/denied", 0o755),
+        Err(FsError::ReadOnly)
+    );
+    assert!(vfs.mkdir("/", "/src/allowed", 0o755).is_ok());
+    assert!(child.mkdir("/", "/copy/allowed-in-child", 0o755).is_ok());
+    vfs.remount_mount_flags("/", "/copy/file-mount", true)
+        .unwrap();
+    assert_eq!(
+        vfs.open("/", "/copy/file-mount", OpenFlags::WRONLY, 0)
+            .err(),
+        Some(FsError::ReadOnly)
+    );
+    vfs.remount_mount_flags("/", "/copy", false).unwrap();
+    assert!(vfs.mkdir("/", "/copy/allowed-again", 0o755).is_ok());
+}
+
+#[test]
+fn last_ext4_bind_reaps_unlinked_root_and_releases_device() {
+    let vfs = Vfs::new(tmpfs(1));
+    for path in ["/disk", "/other"] {
+        vfs.mkdir("/", path, 0o755).unwrap();
+    }
+    let disk = Ext4Fs::format(VecDisk(vec![0u8; 32 * 1024 * 1024])).unwrap();
+    let fs = Arc::new(Ext4Filesystem::new(Ext4Fs::mount(disk).unwrap()));
+    vfs.mount_existing_with("/", "/disk", Some(7), || Ok(fs.clone()))
+        .unwrap();
+    for path in ["/disk/file", "/bind"] {
+        vfs.open("/", path, OpenFlags::CREAT, 0o644).unwrap();
+    }
+    vfs.bind_mount("/", "/disk/file", "/bind", false).unwrap();
+    vfs.unlink("/", "/disk/file").unwrap();
+    vfs.umount_existing("/", "/disk", false).unwrap();
+    assert_eq!(
+        vfs.mount_existing_with("/", "/other", Some(7), || Ok(tmpfs(3))),
+        Err(FsError::Busy.to_errno()),
+    );
+    vfs.umount_existing("/", "/bind", false).unwrap();
+    assert!(vfs.ns.core.open_inodes.lock().is_empty());
+    assert!(fs.unmount().is_err(), "Ext4 已完成最终卸载");
+    vfs.mount_existing_with("/", "/other", Some(7), || Ok(tmpfs(3)))
+        .unwrap();
+}

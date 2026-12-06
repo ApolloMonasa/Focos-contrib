@@ -203,14 +203,43 @@ impl Scheduler {
                 mem.write(c, &target.as_bytes()[..n])?;
                 n
             }
+            nr::UNSHARE => {
+                const SUPPORTED: usize = abi::CLONE_FS | abi::CLONE_FILES | abi::CLONE_NEWNS;
+                if a & !SUPPORTED != 0 {
+                    return Err(EINVAL);
+                }
+                let new_mount_ns = a & abi::CLONE_NEWNS != 0;
+                if new_mount_ns && task.creds.euid != 0 {
+                    return Err(EPERM);
+                }
+                if a & abi::CLONE_FILES != 0 {
+                    task.fds = task.fds.fork_copy();
+                }
+                if a & (abi::CLONE_FS | abi::CLONE_NEWNS) != 0 {
+                    let mut ctx = task.fs_context.borrow().clone();
+                    if new_mount_ns {
+                        let ns = task.mount_ns.clone_namespace();
+                        ctx.cwd = ns.rebind_cwd(&task.mount_ns, &ctx.cwd);
+                        task.mount_ns = ns;
+                    }
+                    task.fs_context = Rc::new(RefCell::new(ctx));
+                }
+                0
+            }
             nr::UMOUNT2 => {
                 const UMOUNT_NOFOLLOW: usize = 8;
                 if b & !UMOUNT_NOFOLLOW != 0 {
                     return Err(EINVAL);
                 }
+                if a == 0 {
+                    return Err(EFAULT);
+                }
                 let target = task.memory.borrow().string(a, 4096)?;
                 if target.is_empty() {
                     return Err(ENOENT);
+                }
+                if task.creds.euid != 0 {
+                    return Err(EPERM);
                 }
                 let cwd = task
                     .fs_context
@@ -218,8 +247,7 @@ impl Scheduler {
                     .cwd
                     .directory_path(&task.mount_ns)
                     .map_err(FsError::to_errno)?;
-                volume
-                    .vfs
+                task.vfs()
                     .umount_existing(&cwd, &target, b & UMOUNT_NOFOLLOW != 0)
                     .map_err(FsError::to_errno)?;
                 0
@@ -2338,27 +2366,73 @@ fn mount_fs(
     data_ptr: usize,
 ) -> Result<()> {
     const MS_RDONLY: usize = 1;
+    const MS_REMOUNT: usize = 0x20;
+    const MS_BIND: usize = 0x1000;
+    const MS_REC: usize = 0x4000;
     const MS_SILENT: usize = 0x8000;
+    const MS_PRIVATE: usize = 1 << 18;
     const MS_MGC_MSK: usize = 0xffff_0000;
     const MS_MGC_VAL: usize = 0xc0ed_0000;
-    const SUPPORTED_MOUNT_FLAGS: usize = MS_RDONLY | MS_SILENT;
     let flags = if (flags & MS_MGC_MSK) == MS_MGC_VAL {
         flags & !MS_MGC_MSK
     } else {
         flags
     };
-    if flags & !SUPPORTED_MOUNT_FLAGS != 0 {
+    const REMOUNT_BIND: usize = MS_REMOUNT | MS_BIND;
+    let operation = flags & (MS_PRIVATE | REMOUNT_BIND);
+    let allowed = match operation {
+        MS_PRIVATE => MS_PRIVATE | MS_REC | MS_SILENT,
+        MS_BIND => MS_BIND | MS_REC | MS_SILENT | MS_RDONLY,
+        REMOUNT_BIND => REMOUNT_BIND | MS_RDONLY | MS_REC | MS_SILENT,
+        0 => MS_RDONLY | MS_SILENT,
+        _ => return Err(EINVAL),
+    };
+    if flags & !allowed != 0 {
         return Err(EINVAL);
     }
     if target_ptr == 0 {
         return Err(EFAULT);
     }
+    let target_raw = task.memory.borrow().string(target_ptr, 4096)?;
+    if target_raw.is_empty() {
+        return Err(ENOENT);
+    }
+
+    let vfs = task.vfs();
+    let cwd = || {
+        task.fs_context
+            .borrow()
+            .cwd
+            .directory_path(&task.mount_ns)
+            .map_err(FsError::to_errno)
+    };
+    if operation != 0 {
+        if task.creds.euid != 0 {
+            return Err(EPERM);
+        }
+        let cwd = cwd()?;
+        return match operation {
+            MS_PRIVATE => vfs.check_private_mount(&cwd, &target_raw),
+            MS_BIND => {
+                if source_ptr == 0 {
+                    return Err(EINVAL);
+                }
+                let source = task.memory.borrow().string(source_ptr, 4096)?;
+                if source.is_empty() {
+                    return Err(EINVAL);
+                }
+                vfs.bind_mount(&cwd, &source, &target_raw, flags & MS_REC != 0)
+            }
+            _ => vfs.remount_mount_flags(&cwd, &target_raw, flags & MS_RDONLY != 0),
+        }
+        .map_err(FsError::to_errno);
+    }
+
     if source_ptr == 0 || fstype_ptr == 0 {
         return Err(EINVAL);
     }
-    let (source_raw, target_raw, fstype) = {
+    let (source_raw, fstype) = {
         let mem = task.memory.borrow();
-        let target = mem.string(target_ptr, 4096)?;
         let fstype = mem.string(fstype_ptr, 256)?;
         let source = mem.string(source_ptr, 4096)?;
         if data_ptr != 0
@@ -2366,25 +2440,21 @@ fn mount_fs(
         {
             return Err(if err == ENAMETOOLONG { EINVAL } else { err });
         }
-        (source, target, fstype)
+        (source, fstype)
     };
+    if task.creds.euid != 0 {
+        return Err(EPERM);
+    }
     if !matches!(
         fstype.as_str(),
         "vfat" | "fat32" | "msdos" | "ext4" | "tmpfs"
     ) {
         return Err(ENODEV);
     }
-    if target_raw.is_empty() || (fstype != "tmpfs" && source_raw.is_empty()) {
+    if fstype != "tmpfs" && source_raw.is_empty() {
         return Err(ENOENT);
     }
-
-    let cwd = task
-        .fs_context
-        .borrow()
-        .cwd
-        .directory_path(&task.mount_ns)
-        .map_err(FsError::to_errno)?;
-    let vfs = task.vfs();
+    let cwd = cwd()?;
     let clock = vfs.clock();
     if fstype == "tmpfs" {
         static NEXT_TMPFS_DEV: core::sync::atomic::AtomicU64 =

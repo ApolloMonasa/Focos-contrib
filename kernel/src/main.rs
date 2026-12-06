@@ -12,8 +12,8 @@ use alloc::{
 };
 use core::sync::atomic::{AtomicU64, Ordering};
 use focos_kernel::block::{
-    BLOCK_SIZE, BlockDevice, BlockError, MutexBlockDevice, SharedBlockDevice, SparseBlockDevice,
-    probe_mbr_partition,
+    ArcBlockDevice, BLOCK_SIZE, BlockDevice, BlockError, MutexBlockDevice, SharedBlockDevice,
+    SparseBlockDevice, probe_mbr_partition,
 };
 use focos_kernel::drivers::virtio_blk::VirtIOBlock;
 use focos_kernel::fs::{
@@ -97,14 +97,24 @@ impl focos_kernel::fs::ConsoleIo for KernelConsole {
 
 struct KernelProcProvider {
     mount_ns: Weak<MountNamespace>,
+    cmdline: String,
     total_kib: u64,
 }
 
 impl ProcStateProvider for KernelProcProvider {
     fn mounts_text(&self) -> String {
-        self.mount_ns
-            .upgrade()
+        process::runtime::current_mount_namespace(None)
+            .or_else(|| self.mount_ns.upgrade())
             .map_or_else(String::new, |ns| Vfs::from_namespace(ns).mounts_text())
+    }
+
+    fn pid_mounts_text(&self, pid: u64) -> Option<String> {
+        process::runtime::current_mount_namespace(Some(pid))
+            .map(|ns| Vfs::from_namespace(ns).mounts_text())
+    }
+
+    fn cmdline(&self) -> String {
+        self.cmdline.clone()
     }
 
     fn memory_kib(&self) -> (u64, u64) {
@@ -232,14 +242,23 @@ extern "C" fn kernel_main(_hart_id: usize, dtb_start: usize) -> ! {
                         .take_while(|word| *word != "--")
                         .any(|s| s == "focos.ext4-smoke")
                     {
-                        run_ext4_smoke(blk, (boot.ram.end - boot.ram.start) / 1024);
+                        run_ext4_smoke(blk, (boot.ram.end - boot.ram.start) / 1024, &boot.bootargs);
                     } else {
                         let ro = blk.read_only();
+                        let clock = FsClock::new(kernel_fs_timespec);
+                        let root_disk: Arc<dyn SharedBlockDevice> =
+                            Arc::new(MutexBlockDevice::new(blk, ro));
                         let fs = Arc::new(Ext4Filesystem::new(
-                            Ext4Fs::mount_with_clock(blk, FsClock::new(kernel_fs_timespec), ro)
+                            Ext4Fs::mount_with_clock(ArcBlockDevice(root_disk.clone()), clock, ro)
                                 .expect("Ext4 boot volume mount failed"),
                         ));
-                        let mut dev_blocks: Vec<(String, Arc<dyn SharedBlockDevice>)> = Vec::new();
+                        // 根卷在线期间允许读取裸盘，原始写入只能经过根文件系统。
+                        let vda: Arc<dyn SharedBlockDevice> = if ro {
+                            root_disk
+                        } else {
+                            Arc::new(MutexBlockDevice::new(ArcBlockDevice(root_disk), true))
+                        };
+                        let mut dev_blocks = vec![("vda".to_string(), vda.clone())];
                         if let Some(blk2) = extra_disks.into_iter().next() {
                             let ro2 = blk2.read_only();
                             let dev2: Arc<dyn SharedBlockDevice> =
@@ -260,7 +279,7 @@ extern "C" fn kernel_main(_hart_id: usize, dtb_start: usize) -> ! {
                                 Arc::new(MutexBlockDevice::new(formatted, false)),
                             ));
                         }
-                        let vfs = Vfs::with_clock(fs.clone(), FsClock::new(kernel_fs_timespec));
+                        let vfs = Vfs::with_clock_and_root_device(fs.clone(), clock, Some(&vda));
                         vfs.mount(
                             "/dev",
                             Arc::new(
@@ -276,6 +295,7 @@ extern "C" fn kernel_main(_hart_id: usize, dtb_start: usize) -> ! {
                             "/proc",
                             Arc::new(ProcFs::new(Arc::new(KernelProcProvider {
                                 mount_ns: Arc::downgrade(vfs.namespace()),
+                                cmdline: format!("{}\n", boot.bootargs.trim()),
                                 total_kib: ((boot.ram.end - boot.ram.start) / 1024) as u64,
                             }))),
                         )
@@ -526,7 +546,7 @@ fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
 
 /// 临时 VirtIO-Ext4 落盘冒烟（仅在 `focos.ext4-smoke` 且盘带 `/.focos_ext4_test` 标记时运行；
 /// 待系统调用接入统一 VFS 后由官方测试替代）。
-fn run_ext4_smoke(mut blk: VirtIOBlock, total_kib: usize) {
+fn run_ext4_smoke(mut blk: VirtIOBlock, total_kib: usize, bootargs: &str) {
     let is_test_disk = {
         let mut ro = Ext4Fs::mount_readonly(&mut blk).expect("ext4 ro probe failed");
         let has_marker = match ro.resolve_path("/.focos_ext4_test", true) {
@@ -551,6 +571,7 @@ fn run_ext4_smoke(mut blk: VirtIOBlock, total_kib: usize) {
         "/proc",
         Arc::new(ProcFs::new(Arc::new(KernelProcProvider {
             mount_ns: Arc::downgrade(vfs.namespace()),
+            cmdline: format!("{}\n", bootargs.trim()),
             total_kib: total_kib as u64,
         }))),
     )
