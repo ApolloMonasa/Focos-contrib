@@ -18,10 +18,12 @@ use focos_kernel::block::{
 use focos_kernel::drivers::virtio_blk::VirtIOBlock;
 use focos_kernel::fs::{
     DevFs, Ext4Filesystem, Ext4Fs, Fat32Fs, FsClock, FsError, MountNamespace, NullConsole,
-    OpenFlags, ProcFs, ProcStateProvider, TmpFs, Vfs,
+    OpenFlags, ProcFs, ProcStateProvider, TmpFs, Vfs, unpack_newc_cpio,
 };
 use focos_kernel::process::{self, BootVolume};
 use focos_kernel::{hal, mm, platform};
+
+const ROOTFS_CPIO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rootfs.cpio"));
 
 static BOOT_TIMEBASE_HZ: AtomicU64 = AtomicU64::new(0);
 
@@ -198,11 +200,32 @@ extern "C" fn kernel_main(_hart_id: usize, dtb_start: usize) -> ! {
     // SAFETY: 内核 Sv39 与高地址 MMIO 映射已激活，单核启动期探测全部 VirtIO 块设备。
     let mut disks =
         unsafe { VirtIOBlock::probe_all(&boot.virtio_mmio, boot.timebase_hz) }.into_iter();
+    let words = boot_words(&boot.bootargs);
+    let options = words.split(|word| word == "--").next().unwrap_or_default();
+    let total_kib = ((boot.ram.end - boot.ram.start) / 1024) as u64;
+    if options
+        .iter()
+        .any(|word| word.starts_with("rdinit=") || word == "focos.rootfs=cpio")
+    {
+        boot_cpio_rootfs(disks, &words, &boot.bootargs, total_kib, boot.timebase_hz);
+        hal::console_write("FocOS: early S-mode boot\nFOCOS_BOOT_OK\n");
+        hal::shutdown(false);
+    }
+
+    let explicit_disk_root = options.iter().any(|word| word == "root=/dev/vda");
     if let Some(mut blk) = disks.next() {
         let extra_disks: Vec<VirtIOBlock> = disks.collect();
         let blocks = blk.block_count();
         hal::console_write_fmt(format_args!("FocOS virtio-blk: {blocks} blocks\n"));
-        if blocks == 0 {
+        if explicit_disk_root {
+            run_ext4_root(
+                blk,
+                extra_disks,
+                total_kib,
+                &boot.bootargs,
+                boot.timebase_hz,
+            );
+        } else if blocks == 0 {
             hal::console_write("FocOS virtio-blk: empty device, skip probe\n");
         } else {
             let mut sec0 = [0u8; BLOCK_SIZE];
@@ -244,86 +267,162 @@ extern "C" fn kernel_main(_hart_id: usize, dtb_start: usize) -> ! {
                     {
                         run_ext4_smoke(blk, (boot.ram.end - boot.ram.start) / 1024, &boot.bootargs);
                     } else {
-                        let ro = blk.read_only();
-                        let clock = FsClock::new(kernel_fs_timespec);
-                        let root_disk: Arc<dyn SharedBlockDevice> =
-                            Arc::new(MutexBlockDevice::new(blk, ro));
-                        let fs = Arc::new(Ext4Filesystem::new(
-                            Ext4Fs::mount_with_clock(ArcBlockDevice(root_disk.clone()), clock, ro)
-                                .expect("Ext4 boot volume mount failed"),
-                        ));
-                        // 根卷在线期间允许读取裸盘，原始写入只能经过根文件系统。
-                        let vda: Arc<dyn SharedBlockDevice> = if ro {
-                            root_disk
-                        } else {
-                            Arc::new(MutexBlockDevice::new(ArcBlockDevice(root_disk), true))
-                        };
-                        let mut dev_blocks = vec![("vda".to_string(), vda.clone())];
-                        if let Some(blk2) = extra_disks.into_iter().next() {
-                            let ro2 = blk2.read_only();
-                            let dev2: Arc<dyn SharedBlockDevice> =
-                                Arc::new(MutexBlockDevice::new(blk2, ro2));
-                            dev_blocks.push(("vdb".to_string(), dev2.clone()));
-                            let vda2 = probe_mbr_partition(&dev2, 1)
-                                .ok()
-                                .flatten()
-                                .or_else(|| probe_mbr_partition(&dev2, 0).ok().flatten())
-                                .unwrap_or(dev2);
-                            dev_blocks.push(("vda2".to_string(), vda2));
-                        } else {
-                            let sparse = SparseBlockDevice::new(67_072, 8_192);
-                            let formatted =
-                                Fat32Fs::format(sparse).expect("format fallback /dev/vda2 failed");
-                            dev_blocks.push((
-                                "vda2".to_string(),
-                                Arc::new(MutexBlockDevice::new(formatted, false)),
-                            ));
-                        }
-                        let vfs = Vfs::with_clock_and_root_device(fs.clone(), clock, Some(&vda));
-                        vfs.mount(
-                            "/dev",
-                            Arc::new(
-                                DevFs::with_block_devices(
-                                    Arc::new(KernelConsole::default()),
-                                    dev_blocks,
-                                )
-                                .with_rng(process::runtime::fill_urandom),
-                            ),
-                        )
-                        .expect("mount /dev");
-                        vfs.mount(
-                            "/proc",
-                            Arc::new(ProcFs::new(Arc::new(KernelProcProvider {
-                                mount_ns: Arc::downgrade(vfs.namespace()),
-                                cmdline: format!("{}\n", boot.bootargs.trim()),
-                                total_kib: ((boot.ram.end - boot.ram.start) / 1024) as u64,
-                            }))),
-                        )
-                        .expect("mount /proc");
-                        let fs_clock = FsClock::new(kernel_fs_timespec);
-                        vfs.mount("/tmp", Arc::new(TmpFs::with_clock(5, fs_clock)))
-                            .expect("mount /tmp");
-                        vfs.mount("/dev/shm", Arc::new(TmpFs::with_clock(6, fs_clock)))
-                            .expect("mount /dev/shm");
-                        run_init(
-                            &BootVolume::new(vfs.clone()),
-                            &vfs,
+                        run_ext4_root(
+                            blk,
+                            extra_disks,
+                            total_kib,
                             &boot.bootargs,
                             boot.timebase_hz,
                         );
-                        vfs.umount_all_non_root().expect("unmount submounts");
-                        vfs.sync_all().expect("sync root");
-                        fs.unmount().expect("unmount root");
                     }
                 }
             }
         }
     } else {
+        assert!(
+            !explicit_disk_root,
+            "root=/dev/vda requested without a disk"
+        );
         hal::console_write("FocOS virtio-blk: none\n");
     }
 
     hal::console_write("FocOS: early S-mode boot\nFOCOS_BOOT_OK\n");
     hal::shutdown(false)
+}
+
+type DevBlocks = Vec<(String, Arc<dyn SharedBlockDevice>)>;
+
+fn shared_virtio(blk: VirtIOBlock) -> Arc<dyn SharedBlockDevice> {
+    let ro = blk.read_only();
+    Arc::new(MutexBlockDevice::new(blk, ro))
+}
+
+fn disk_nodes(vda: Arc<dyn SharedBlockDevice>, extra: Option<VirtIOBlock>) -> DevBlocks {
+    let mut blocks = vec![("vda".to_string(), vda)];
+    let vda2 = if let Some(blk) = extra {
+        let vdb = shared_virtio(blk);
+        blocks.push(("vdb".to_string(), vdb.clone()));
+        probe_mbr_partition(&vdb, 1)
+            .ok()
+            .flatten()
+            .or_else(|| probe_mbr_partition(&vdb, 0).ok().flatten())
+            .unwrap_or(vdb)
+    } else {
+        let sparse = SparseBlockDevice::new(67_072, 8_192);
+        let formatted = Fat32Fs::format(sparse).expect("format fallback /dev/vda2 failed");
+        Arc::new(MutexBlockDevice::new(formatted, false))
+    };
+    blocks.push(("vda2".to_string(), vda2));
+    blocks
+}
+
+fn mount_boot_filesystems(vfs: &Vfs, blocks: DevBlocks, bootargs: &str, total_kib: u64) {
+    vfs.mount(
+        "/dev",
+        Arc::new(
+            DevFs::with_block_devices(Arc::new(KernelConsole::default()), blocks)
+                .with_rng(process::runtime::fill_urandom),
+        ),
+    )
+    .expect("mount /dev");
+    vfs.mount(
+        "/proc",
+        Arc::new(ProcFs::new(Arc::new(KernelProcProvider {
+            mount_ns: Arc::downgrade(vfs.namespace()),
+            cmdline: format!("{}\n", bootargs.trim()),
+            total_kib,
+        }))),
+    )
+    .expect("mount /proc");
+    let clock = vfs.clock();
+    vfs.mount("/tmp", Arc::new(TmpFs::with_clock(5, clock)))
+        .expect("mount /tmp");
+    vfs.mount("/dev/shm", Arc::new(TmpFs::with_clock(6, clock)))
+        .expect("mount /dev/shm");
+}
+
+fn run_ext4_root(
+    blk: VirtIOBlock,
+    extra_disks: Vec<VirtIOBlock>,
+    total_kib: u64,
+    bootargs: &str,
+    frequency: u64,
+) {
+    let clock = FsClock::new(kernel_fs_timespec);
+    let root_disk = shared_virtio(blk);
+    let ro = root_disk.read_only();
+    let fs = Arc::new(Ext4Filesystem::new(
+        Ext4Fs::mount_with_clock(ArcBlockDevice(root_disk.clone()), clock, ro)
+            .expect("Ext4 boot volume mount failed"),
+    ));
+    // 根卷在线期间允许读取裸盘，原始写入只能经过根文件系统。
+    let vda: Arc<dyn SharedBlockDevice> = if ro {
+        root_disk
+    } else {
+        Arc::new(MutexBlockDevice::new(ArcBlockDevice(root_disk), true))
+    };
+    let vfs = Vfs::with_clock_and_root_device(fs.clone(), clock, Some(&vda));
+    mount_boot_filesystems(
+        &vfs,
+        disk_nodes(vda, extra_disks.into_iter().next()),
+        bootargs,
+        total_kib,
+    );
+    run_init(&BootVolume::new(vfs.clone()), &vfs, bootargs, frequency);
+    vfs.umount_all_non_root().expect("unmount submounts");
+    vfs.sync_all().expect("sync root");
+    fs.unmount().expect("unmount root");
+}
+
+fn boot_cpio_rootfs(
+    mut disks: impl Iterator<Item = VirtIOBlock>,
+    words: &[String],
+    bootargs: &str,
+    total_kib: u64,
+    frequency: u64,
+) {
+    let clock = FsClock::new(kernel_fs_timespec);
+    let vfs = Vfs::with_clock_and_root_device(Arc::new(TmpFs::with_clock(1, clock)), clock, None);
+    vfs.set_mode("/", "/", false, 0o755)
+        .expect("set rootfs mode");
+    unpack_newc_cpio(&vfs, ROOTFS_CPIO).expect("unpack rootfs.cpio");
+    let blocks = disks
+        .next()
+        .map_or_else(Vec::new, |blk| disk_nodes(shared_virtio(blk), disks.next()));
+    mount_boot_filesystems(&vfs, blocks, bootargs, total_kib);
+    let mut parts = words.splitn(2, |word| word == "--");
+    let options = parts.next().unwrap_or_default();
+    let init = options
+        .iter()
+        .find_map(|word| word.strip_prefix("rdinit="))
+        .unwrap_or("/sbin/init");
+    let mut args = vec![init.to_string()];
+    // /sbin/init reads the original boot command from /proc/cmdline.
+    if init != "/sbin/init" {
+        args.extend_from_slice(parts.next().unwrap_or_default());
+    }
+    let trace = options.iter().any(|word| word == "focos.trace");
+    hal::console_write_fmt(format_args!("FocOS exec {init} cwd=/\n"));
+    // SAFETY: 已安装异常向量并启用内核映射，当前单 hart 进入用户态调度。
+    let status = unsafe {
+        process::run(
+            alloc::rc::Rc::new(BootVolume::with_native_paths(vfs.clone())),
+            init,
+            args,
+            "/",
+            frequency,
+            trace,
+        )
+    }
+    .unwrap_or_else(|errno| panic!("cannot run {init}: errno {errno}"));
+    if status & 127 != 0 {
+        hal::console_write_fmt(format_args!("FocOS init signal={}\n", status & 127));
+    } else {
+        hal::console_write_fmt(format_args!("FocOS init exit={}\n", status >> 8));
+    }
+    vfs.umount_all_non_root().expect("unmount rootfs submounts");
+    vfs.sync_all().expect("sync rootfs");
+    assert_eq!(status, 0, "init failed");
 }
 
 /// DTB 启动参数以空白分词；双引号保留单个参数内的空白，例如传给 sh -c 的命令。

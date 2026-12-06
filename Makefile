@@ -1,16 +1,25 @@
 .PHONY: all build fmt lint test smoke process-smoke check clean
 
 TARGET := riscv64gc-unknown-none-elf
+USER_ARTIFACTS := $(or $(CARGO_TARGET_DIR),target)/user
 HOST_TARGET := $(shell rustc -vV | sed -n 's/^host: //p')
 
 all: build
 
 build:
 	cargo build --locked --release --target $(TARGET)
+	@set -e; for binary in init runner; do \
+		elf="$(USER_ARTIFACTS)/$$binary"; \
+		report=$$(LC_ALL=C readelf -l -d "$$elf"); \
+		if printf '%s\n' "$$report" | grep -Eq 'INTERP|\(NEEDED\)'; then \
+			echo "$$elf: unexpected PT_INTERP or DT_NEEDED" >&2; exit 1; \
+		fi; \
+	done
 
 fmt:
 	cargo fmt --all -- --check
 	rustfmt --edition 2024 --check tests/process/init.rs tests/process/syslog_diff.rs tests/process/sched_diff.rs
+	rustfmt --edition 2024 --check user/init/main.rs user/runner/main.rs
 
 lint:
 	cargo clippy --locked --release --target $(TARGET) -- -D warnings

@@ -43,6 +43,7 @@ pub mod nr {
     pub const READLINKAT: usize = 78;
     pub const NEWFSTATAT: usize = 79;
     pub const FSTAT: usize = 80;
+    pub const SYNC: usize = 81;
     pub const FSYNC: usize = 82;
     pub const FDATASYNC: usize = 83;
     pub const UTIMENSAT: usize = 88;

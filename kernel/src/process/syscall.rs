@@ -466,6 +466,10 @@ impl Scheduler {
                 }
                 0
             }
+            nr::SYNC => {
+                task.vfs().sync_all().map_err(FsError::to_errno)?;
+                0
+            }
             nr::FSYNC | nr::FDATASYNC => {
                 let fd = task.fds.get(a)?;
                 if fd.is_path_only() {

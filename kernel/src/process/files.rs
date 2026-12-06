@@ -146,6 +146,7 @@ pub(super) struct ProcessFiles {
     pub(super) shm: Rc<ShmTable>,
     pub(super) locks: Rc<FileLocks>,
     suite: Option<&'static str>,
+    native_paths: bool,
 }
 
 impl BootVolume {
@@ -156,7 +157,21 @@ impl BootVolume {
         }
     }
 
+    /// 自有根文件系统由用户态布置路径，直接按挂载命名空间解析。
+    pub fn with_native_paths(vfs: Vfs) -> Self {
+        Self {
+            vfs,
+            files: Rc::new(ProcessFiles {
+                native_paths: true,
+                ..ProcessFiles::default()
+            }),
+        }
+    }
+
     pub(super) fn for_program(&mut self, canonical: &str) {
+        if self.files.native_paths {
+            return;
+        }
         let suite = ["/musl", "/glibc"].into_iter().find(|dir| {
             canonical
                 .strip_prefix(dir)
@@ -168,6 +183,9 @@ impl BootVolume {
     }
 
     pub(super) fn resolve<'a>(&self, path: &'a str) -> Result<Cow<'a, str>> {
+        if self.files.native_paths {
+            return Ok(Cow::Borrowed(path));
+        }
         if matches!(path, "/etc/passwd" | "/etc/group") {
             let fallback = if path == "/etc/passwd" {
                 "/proc/passwd"
