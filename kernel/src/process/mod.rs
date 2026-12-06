@@ -216,6 +216,12 @@ enum Wait {
     Until(u64, usize),
     Suspend,
     Futex(futex::FutexWait),
+    FileLock {
+        key: (usize, u64),
+        l_type: i16,
+        start: u64,
+        end: u64,
+    },
     Stopped,
     SignalSet(u64, usize, Option<u64>),
 }
@@ -413,6 +419,24 @@ impl Scheduler {
                     Wait::Futex(f) => {
                         if f.deadline.is_some_and(|t| hal::read_time() >= t) {
                             task.finish(-ETIMEDOUT);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    Wait::FileLock {
+                        key,
+                        l_type,
+                        start,
+                        end,
+                    } => {
+                        if task
+                            .files
+                            .locks
+                            .set_lock(*key, task.tgid, *l_type, *start, *end)
+                            .is_ok()
+                        {
+                            task.finish(0);
                             true
                         } else {
                             false
@@ -884,6 +908,7 @@ impl Scheduler {
         if self.live().any(|t| t.tgid == task.tgid) {
             return None;
         }
+        task.files.locks.release_pid(task.tgid);
         let status = if whole_group {
             status
         } else {
@@ -1322,6 +1347,7 @@ pub unsafe fn run(
     runtime::clear_tgids();
     let reap_result = files.mappings.reap();
     files.shm.clear_all();
+    files.locks.clear_all();
     if let Err(errno) = reap_result {
         hal::console_write_fmt(format_args!(
             "FocOS cleanup: file mapping reap failed errno={errno}\n"

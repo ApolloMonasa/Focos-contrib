@@ -171,6 +171,21 @@ pub trait Filesystem: Send + Sync {
             FsError::Unsupported
         })
     }
+    fn set_owner(&self, _ino: u64, _uid: Option<u32>, _gid: Option<u32>) -> Result<(), FsError> {
+        Err(if self.is_read_only() {
+            FsError::ReadOnly
+        } else {
+            FsError::Unsupported
+        })
+    }
+    /// 新建节点后初始化属主/属组（不触发 `chown(2)` 的 SUID/SGID 清除）。
+    fn init_owner(&self, _ino: u64, _uid: u32, _gid: u32) -> Result<(), FsError> {
+        Err(if self.is_read_only() {
+            FsError::ReadOnly
+        } else {
+            FsError::Unsupported
+        })
+    }
     fn root_inode(&self) -> u64;
     fn stat(&self, ino: u64) -> Result<Metadata, FsError>;
     fn lookup(&self, parent: u64, name: &str) -> Result<Option<Metadata>, FsError>;
@@ -917,6 +932,32 @@ impl Vfs {
             return Err(FsError::Unsupported);
         }
         node.fs.set_mode(node.meta.ino, mode & 0o7777)
+    }
+
+    pub fn set_owner(
+        &self,
+        cwd: &str,
+        path: &str,
+        follow: bool,
+        uid: Option<u32>,
+        gid: Option<u32>,
+    ) -> Result<(), FsError> {
+        let _ns = self.inner.namespace_lock.lock();
+        let node = self.resolve_existing(cwd, path, follow)?;
+        node.fs.set_owner(node.meta.ino, uid, gid)
+    }
+
+    pub fn init_owner(
+        &self,
+        cwd: &str,
+        path: &str,
+        follow: bool,
+        uid: u32,
+        gid: u32,
+    ) -> Result<(), FsError> {
+        let _ns = self.inner.namespace_lock.lock();
+        let node = self.resolve_existing(cwd, path, follow)?;
+        node.fs.init_owner(node.meta.ino, uid, gid)
     }
 
     pub fn stat(&self, cwd: &str, path: &str, follow_last: bool) -> Result<Metadata, FsError> {

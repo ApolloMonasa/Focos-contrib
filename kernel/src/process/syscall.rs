@@ -49,8 +49,24 @@ impl Scheduler {
                 len
             }
             nr::DUP => task.fds.dup(a)?,
-            nr::DUP3 => task.fds.dup3(a, b, c)?,
-            nr::FCNTL => task.fds.fcntl(a, b, c)?,
+            nr::DUP3 => {
+                let replaced = (a != b)
+                    .then(|| task.fds.get(b).ok())
+                    .flatten()
+                    .and_then(|f| f.node().ok().map(|n| n.identity()));
+                let fd = task.fds.dup3(a, b, c)?;
+                if let Some(key) = replaced {
+                    task.files.locks.release_inode(task.tgid, key);
+                }
+                fd
+            }
+            nr::FCNTL => {
+                if matches!(b, 5..=7) {
+                    return self.fcntl_record_lock(task, a, b, c);
+                } else {
+                    task.fds.fcntl(a, b, c)?
+                }
+            }
             nr::IOCTL => {
                 const RTC_RD_TIME: u32 = 0x8024_7009;
                 let file = task.fds.get(a)?;
@@ -89,6 +105,15 @@ impl Scheduler {
                         (c & !task.fs_context.borrow().umask & 0o7777) as u16,
                     )
                     .map_err(FsError::to_errno)?;
+                if task.creds.euid != 0 || task.creds.egid != 0 {
+                    let _ = task.files.vfs.init_owner(
+                        "/",
+                        &path,
+                        false,
+                        task.creds.euid,
+                        task.creds.egid,
+                    );
+                }
                 0
             }
             nr::UNLINKAT => {
@@ -131,6 +156,15 @@ impl Scheduler {
                     .vfs
                     .symlink("/", &target, &name)
                     .map_err(FsError::to_errno)?;
+                if task.creds.euid != 0 || task.creds.egid != 0 {
+                    let _ = task.files.vfs.init_owner(
+                        "/",
+                        &name,
+                        false,
+                        task.creds.euid,
+                        task.creds.egid,
+                    );
+                }
                 0
             }
             nr::READLINKAT => {
@@ -260,16 +294,42 @@ impl Scheduler {
                     return Err(EBADF);
                 }
                 let node = fd.node().map_err(|_| EINVAL)?;
-                node.set_mode(b as u16).map_err(FsError::to_errno)?;
+                if node.is_read_only() {
+                    return Err(EROFS);
+                }
+                let meta = node.stat().map_err(FsError::to_errno)?;
+                let mut mode = b as u16;
+                if task.creds.euid != 0 {
+                    if meta.uid != task.creds.euid {
+                        return Err(EPERM);
+                    }
+                    if meta.gid != task.creds.egid {
+                        mode &= !0o2000;
+                    }
+                }
+                node.set_mode(mode).map_err(FsError::to_errno)?;
                 0
             }
             nr::FCHMODAT => {
                 // Linux fchmodat(dirfd, pathname, mode) 仅取 3 个参数，不含 flags。
                 let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
+                let meta = task.files.info(&path)?;
+                if task.files.read_only_with_follow(&path, true)? {
+                    return Err(EROFS);
+                }
+                let mut mode = c as u16;
+                if task.creds.euid != 0 {
+                    if meta.uid != task.creds.euid {
+                        return Err(EPERM);
+                    }
+                    if meta.gid != task.creds.egid {
+                        mode &= !0o2000;
+                    }
+                }
                 let resolved = task.files.resolve(&path)?;
                 task.files
                     .vfs
-                    .set_mode("/", &resolved, true, c as u16)
+                    .set_mode("/", &resolved, true, mode)
                     .map_err(FsError::to_errno)?;
                 0
             }
@@ -278,10 +338,28 @@ impl Scheduler {
                     return Err(EINVAL);
                 }
                 let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
+                let follow = d & 0x100 == 0;
+                let meta = if follow {
+                    task.files.info(&path)?
+                } else {
+                    task.files.symlink_info(&path)?
+                };
+                if task.files.read_only_with_follow(&path, follow)? {
+                    return Err(EROFS);
+                }
+                let mut mode = c as u16;
+                if task.creds.euid != 0 {
+                    if meta.uid != task.creds.euid {
+                        return Err(EPERM);
+                    }
+                    if meta.gid != task.creds.egid {
+                        mode &= !0o2000;
+                    }
+                }
                 let resolved = task.files.resolve(&path)?;
                 task.files
                     .vfs
-                    .set_mode("/", &resolved, d & 0x100 == 0, c as u16)
+                    .set_mode("/", &resolved, follow, mode)
                     .map_err(FsError::to_errno)?;
                 0
             }
@@ -294,34 +372,70 @@ impl Scheduler {
                 if node.is_read_only() {
                     return Err(EROFS);
                 }
+                let uid = (b as u32 != u32::MAX).then_some(b as u32);
+                let gid = (c as u32 != u32::MAX).then_some(c as u32);
+                let meta = node.stat().map_err(FsError::to_errno)?;
+                check_chown_perm(task, &meta, uid, gid)?;
+                node.set_owner(uid, gid).map_err(FsError::to_errno)?;
                 0
             }
             nr::FCHOWNAT => {
                 if e & !0x1100 != 0 {
                     return Err(EINVAL);
                 }
+                let uid = (c as u32 != u32::MAX).then_some(c as u32);
+                let gid = (d as u32 != u32::MAX).then_some(d as u32);
                 let raw = task.memory.borrow().string(b, 4096)?;
                 if raw.is_empty() && e & 0x1000 != 0 {
-                    let ro = if a as i32 == -100 {
-                        task.fs_context.borrow().cwd.is_read_only()
+                    if a as i32 == -100 {
+                        let node = task.fs_context.borrow().cwd.clone();
+                        if node.is_read_only() {
+                            return Err(EROFS);
+                        }
+                        let meta = node.stat().map_err(FsError::to_errno)?;
+                        check_chown_perm(task, &meta, uid, gid)?;
+                        node.set_owner(uid, gid).map_err(FsError::to_errno)?;
                     } else {
                         let fd = task.fds.get(a)?;
-                        fd.node().map_err(|_| EINVAL)?.is_read_only()
-                    };
-                    if ro {
-                        return Err(EROFS);
+                        if fd.is_path_only() {
+                            let path = fd.path().ok_or(ENOENT)?;
+                            let meta = task.files.symlink_info(path)?;
+                            if task.files.read_only_with_follow(path, false)? {
+                                return Err(EROFS);
+                            }
+                            check_chown_perm(task, &meta, uid, gid)?;
+                            let resolved = task.files.resolve(path)?;
+                            task.files
+                                .vfs
+                                .set_owner("/", &resolved, false, uid, gid)
+                                .map_err(FsError::to_errno)?;
+                        } else {
+                            let node = fd.node().map_err(|_| EINVAL)?.clone();
+                            if node.is_read_only() {
+                                return Err(EROFS);
+                            }
+                            let meta = node.stat().map_err(FsError::to_errno)?;
+                            check_chown_perm(task, &meta, uid, gid)?;
+                            node.set_owner(uid, gid).map_err(FsError::to_errno)?;
+                        }
                     }
                 } else {
                     let path = task.path(a, &raw)?;
                     let follow = e & 0x100 == 0;
-                    if follow {
-                        let _ = task.files.info(&path)?;
+                    let meta = if follow {
+                        task.files.info(&path)?
                     } else {
-                        let _ = task.files.symlink_info(&path)?;
-                    }
+                        task.files.symlink_info(&path)?
+                    };
                     if task.files.read_only_with_follow(&path, follow)? {
                         return Err(EROFS);
                     }
+                    check_chown_perm(task, &meta, uid, gid)?;
+                    let resolved = task.files.resolve(&path)?;
+                    task.files
+                        .vfs
+                        .set_owner("/", &resolved, follow, uid, gid)
+                        .map_err(FsError::to_errno)?;
                 }
                 0
             }
@@ -425,16 +539,22 @@ impl Scheduler {
                 {
                     return Err(EROFS);
                 }
-                if c & 1 != 0 && info.mode & 0o111 == 0 {
-                    return Err(EACCES);
-                }
+                let use_eff = number == nr::FACCESSAT2 && d & 0x200 != 0;
+                let (uid, gid) = if use_eff {
+                    (task.creds.euid, task.creds.egid)
+                } else {
+                    (task.creds.uid, task.creds.gid)
+                };
+                check_access(&info, uid, gid, c)?;
                 0
             }
             nr::CHDIR => {
                 let path =
                     task.path((-100isize) as usize, &task.memory.borrow().string(a, 4096)?)?;
-                task.fs_context.borrow_mut().cwd =
-                    task.files.open(&path, OpenFlags::DIRECTORY, 0)?;
+                let dir = task.files.open(&path, OpenFlags::DIRECTORY, 0)?;
+                let meta = dir.stat().map_err(FsError::to_errno)?;
+                check_access(&meta, task.creds.euid, task.creds.egid, 1)?;
+                task.fs_context.borrow_mut().cwd = dir;
                 0
             }
             nr::FCHDIR => {
@@ -450,6 +570,8 @@ impl Scheduler {
                 } else {
                     return Err(ENOTDIR);
                 };
+                let meta = dir.stat().map_err(FsError::to_errno)?;
+                check_access(&meta, task.creds.euid, task.creds.egid, 1)?;
                 task.fs_context.borrow_mut().cwd = dir;
                 0
             }
@@ -458,15 +580,37 @@ impl Scheduler {
                 if task.is_proc_exe(&path) {
                     path = task.exe_path.clone();
                 }
-                task.fds
-                    .open(&task.files, &path, c, d & !task.fs_context.borrow().umask)?
+                let creating = c & 0x40 != 0
+                    && if c & 0x20000 != 0 {
+                        task.files.symlink_info(&path).is_err()
+                    } else {
+                        task.files.info(&path).is_err()
+                    };
+                let fd =
+                    task.fds
+                        .open(&task.files, &path, c, d & !task.fs_context.borrow().umask)?;
+                if creating
+                    && (task.creds.euid != 0 || task.creds.egid != 0)
+                    && let Ok(file) = task.fds.get(fd)
+                    && let Ok(node) = file.node()
+                {
+                    let _ = node.init_owner(task.creds.euid, task.creds.egid);
+                }
+                fd
             }
             nr::CLOSE => {
+                if let Ok(file) = task.fds.get(a)
+                    && let Ok(node) = file.node()
+                {
+                    task.files.locks.release_inode(task.tgid, node.identity());
+                }
                 task.fds.close(a)?;
                 0
             }
             nr::CLOSE_RANGE => {
-                task.fds.close_range(a, b, c)?;
+                for key in task.fds.close_range(a, b, c)? {
+                    task.files.locks.release_inode(task.tgid, key);
+                }
                 0
             }
             nr::PIPE2 => {
@@ -1235,9 +1379,17 @@ impl Scheduler {
                     path = task.exe_path.clone();
                 }
                 let mut budget = 0;
-                let argv = mem.strings(b, &mut budget)?;
+                let mut argv = mem.strings(b, &mut budget)?;
                 let env = mem.strings(c, &mut budget)?;
                 drop(mem);
+                // Linux 5.18+ (CVE-2021-4034): 空 argv 补入一个空串使 argc == 1。
+                if argv.is_empty() {
+                    argv.push(Vec::new());
+                }
+                if task.creds.euid != 0 {
+                    let meta = task.files.info(&path)?;
+                    check_access(&meta, task.creds.euid, task.creds.egid, 1)?;
+                }
                 let mut program = load_program(
                     task.files.clone(),
                     &path,
@@ -1272,7 +1424,9 @@ impl Scheduler {
                     action.handler == 1
                 });
                 task.fds = task.fds.fork_copy();
-                task.fds.on_exec();
+                for key in task.fds.on_exec() {
+                    task.files.locks.release_inode(task.tgid, key);
+                }
                 return Ok(Action::Exec);
             }
             nr::MMAP => {
@@ -2337,4 +2491,204 @@ fn copy_between_fds(
         mem.write(off_out_ptr, &(off as i64).to_le_bytes())?;
     }
     Ok(total)
+}
+
+fn check_access(meta: &Metadata, uid: u32, gid: u32, mode: usize) -> Result<()> {
+    if mode == 0 {
+        return Ok(());
+    }
+    if uid == 0 {
+        if mode & 1 != 0 && meta.kind != NodeKind::Directory && meta.mode & 0o111 == 0 {
+            return Err(EACCES);
+        }
+        return Ok(());
+    }
+    let shift = if uid == meta.uid {
+        6
+    } else if gid == meta.gid {
+        3
+    } else {
+        0
+    };
+    let perm = usize::from((meta.mode >> shift) & 7);
+    if perm & mode != mode {
+        return Err(EACCES);
+    }
+    Ok(())
+}
+
+fn check_chown_perm(
+    task: &Task,
+    meta: &Metadata,
+    uid: Option<u32>,
+    gid: Option<u32>,
+) -> Result<()> {
+    if task.creds.euid == 0 {
+        return Ok(());
+    }
+    if meta.uid != task.creds.euid {
+        return Err(EPERM);
+    }
+    if let Some(u) = uid
+        && u != meta.uid
+    {
+        return Err(EPERM);
+    }
+    if let Some(g) = gid
+        && g != meta.gid
+        && g != task.creds.egid
+    {
+        return Err(EPERM);
+    }
+    Ok(())
+}
+
+impl Scheduler {
+    fn file_lock_deadlocks(
+        &self,
+        locks: &super::files::FileLocks,
+        requester: usize,
+        key: (usize, u64),
+        write: bool,
+        start: u64,
+        end: u64,
+    ) -> bool {
+        let mut visited = alloc::collections::BTreeSet::new();
+        let mut stack = Vec::new();
+        for pid in locks.conflict_pids(key, requester, write, start, end) {
+            if visited.insert(pid) {
+                stack.push(pid);
+            }
+        }
+        while let Some(holder) = stack.pop() {
+            for (task, wait) in &self.blocked {
+                if task.tgid != holder {
+                    continue;
+                }
+                if let Wait::FileLock {
+                    key: wk,
+                    l_type,
+                    start: ws,
+                    end: we,
+                } = *wait
+                {
+                    for next in locks.conflict_pids(wk, holder, l_type == 1, ws, we) {
+                        if next == requester {
+                            return true;
+                        }
+                        if visited.insert(next) {
+                            stack.push(next);
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn fcntl_record_lock(&self, task: &Task, fd: usize, cmd: usize, arg: usize) -> Result<Action> {
+        let file = task.fds.get(fd)?;
+        if file.is_path_only() {
+            return Err(EBADF);
+        }
+        let node = file.node().map_err(|_| EINVAL)?;
+        let meta = node.stat().map_err(FsError::to_errno)?;
+        let mut buf = [0u8; 32];
+        task.memory.borrow().read(arg, &mut buf)?;
+        let l_type = i16::from_le_bytes(buf[0..2].try_into().unwrap());
+        let l_whence = i16::from_le_bytes(buf[2..4].try_into().unwrap());
+        let l_start = i64::from_le_bytes(buf[8..16].try_into().unwrap());
+        let l_len = i64::from_le_bytes(buf[16..24].try_into().unwrap());
+        if !matches!(l_type, 0..=2) || !matches!(l_whence, 0..=2) {
+            return Err(EINVAL);
+        }
+        let base: i128 = match l_whence {
+            0 => 0,
+            1 => i128::from(node.offset()),
+            2 => i128::from(meta.size),
+            _ => unreachable!(),
+        };
+        let mut start = base + i128::from(l_start);
+        let end = if l_len < 0 {
+            let e = start - 1;
+            start += i128::from(l_len);
+            e
+        } else if l_len == 0 {
+            i128::from(u64::MAX)
+        } else {
+            start + i128::from(l_len) - 1
+        };
+        if start < 0 || start > i128::from(i64::MAX) || end < start {
+            return Err(EINVAL);
+        }
+        if l_len != 0 && end > i128::from(i64::MAX) {
+            return Err(EOVERFLOW);
+        }
+        let key = node.identity();
+        if cmd == 5 {
+            // F_GETLK
+            if l_type == 2 {
+                return Err(EINVAL);
+            }
+            if let Some(c) = task.files.locks.find_conflict(
+                key,
+                task.tgid,
+                l_type == 1,
+                start as u64,
+                end as u64,
+            ) {
+                let c_type: i16 = if c.write { 1 } else { 0 };
+                let c_len: i64 = if c.end == u64::MAX {
+                    0
+                } else {
+                    (c.end - c.start + 1) as i64
+                };
+                buf[0..2].copy_from_slice(&c_type.to_le_bytes());
+                buf[2..4].copy_from_slice(&0i16.to_le_bytes());
+                buf[8..16].copy_from_slice(&(c.start as i64).to_le_bytes());
+                buf[16..24].copy_from_slice(&c_len.to_le_bytes());
+                buf[24..28].copy_from_slice(&(c.pid as i32).to_le_bytes());
+            } else {
+                buf[0..2].copy_from_slice(&2i16.to_le_bytes()); // F_UNLCK
+            }
+            task.memory.borrow().write(arg, &buf)?;
+            return Ok(Action::Return(0));
+        }
+        if (l_type == 0 && !file.can_read()) || (l_type == 1 && !file.can_write()) {
+            return Err(EBADF);
+        }
+        if cmd == 7 {
+            // F_SETLKW: 遇冲突检测死锁环（EDEADLK），否则阻塞直到锁释放或信号中断（EINTR）。
+            match task
+                .files
+                .locks
+                .set_lock(key, task.tgid, l_type, start as u64, end as u64)
+            {
+                Ok(()) => return Ok(Action::Return(0)),
+                Err(EAGAIN) => {
+                    if self.file_lock_deadlocks(
+                        &task.files.locks,
+                        task.tgid,
+                        key,
+                        l_type == 1,
+                        start as u64,
+                        end as u64,
+                    ) {
+                        return Err(EDEADLK);
+                    }
+                    return Ok(Action::Block(Wait::FileLock {
+                        key,
+                        l_type,
+                        start: start as u64,
+                        end: end as u64,
+                    }));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        task.files
+            .locks
+            .set_lock(key, task.tgid, l_type, start as u64, end as u64)?;
+        Ok(Action::Return(0))
+    }
 }
