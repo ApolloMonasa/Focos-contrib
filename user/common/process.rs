@@ -2,7 +2,8 @@ use super::syscall::{self, *};
 use core::ffi::{CStr, c_char};
 use core::ptr;
 
-pub const CMDLINE_SIZE: usize = 4096;
+// The UnixBench setup command carries a compressed fixture in bootargs.
+pub const CMDLINE_SIZE: usize = 8192;
 pub const MAX_WORDS: usize = 128;
 
 /// Linux enters _start with argc followed by argv on the initial stack.

@@ -31,7 +31,7 @@ use alloc::{
 use core::cell::{Cell, RefCell};
 use error::*;
 use fd::Fds;
-pub use files::BootVolume;
+use files::BootVolume;
 use files::ProcessFiles;
 use memory::Memory;
 
@@ -169,6 +169,7 @@ impl Task {
         Vfs::from_namespace(self.mount_ns.clone())
     }
 
+    // 每次从任务当前的挂载命名空间构建路径视图。
     fn volume(&self) -> BootVolume {
         BootVolume {
             vfs: self.vfs(),
@@ -1280,12 +1281,11 @@ impl Scheduler {
 struct Program {
     memory: Memory,
     context: UserContext,
-    files: Rc<ProcessFiles>,
     exe_path: String,
 }
 
 fn load_program(
-    mut fs: BootVolume,
+    fs: &BootVolume,
     path: &str,
     mut argv: Vec<Vec<u8>>,
     env: &[Vec<u8>],
@@ -1294,18 +1294,16 @@ fn load_program(
     let mut name = path.to_string();
     for _ in 0..4 {
         let canonical = fs.canonical(&name)?;
-        fs.for_program(&canonical);
         let file = fs.executable(&canonical)?;
         let mut prefix = [0u8; 256];
         let len = file.size.min(prefix.len() as u64) as usize;
         let bytes = &mut prefix[..len];
         file.read_exact_at(0, bytes)?;
         if !bytes.starts_with(b"#!") {
-            let (memory, context) = Memory::load(&fs, &name, &file, &argv, env, stack_limit)?;
+            let (memory, context) = Memory::load(fs, &name, &file, &argv, env, stack_limit)?;
             return Ok(Program {
                 memory,
                 context,
-                files: fs.files,
                 exe_path: canonical,
             });
         }
@@ -1341,7 +1339,7 @@ fn load_program(
 /// # Safety
 /// 仅限单 hart，调用前必须安装异常向量、初始化内核页表、关闭本核中断并独占时钟。
 pub unsafe fn run(
-    fs: Rc<BootVolume>,
+    vfs: Vfs,
     program: &str,
     argv: Vec<String>,
     cwd: &str,
@@ -1354,14 +1352,14 @@ pub unsafe fn run(
         format!("PWD={cwd}").into_bytes(),
         b"HOME=/".to_vec(),
     ];
-    let mount_ns = fs.vfs.namespace().clone();
+    let volume = BootVolume::new(vfs);
+    let mount_ns = volume.vfs.namespace().clone();
     let Program {
         mut memory,
         context,
-        files,
         exe_path,
     } = load_program(
-        fs.as_ref().clone(),
+        &volume,
         program,
         argv.into_iter().map(String::into_bytes).collect(),
         &env,
@@ -1369,10 +1367,7 @@ pub unsafe fn run(
     )?;
     let init_stack_limit = Rc::new(Cell::new([memory::STACK_CAPACITY; 2]));
     memory.set_stack_limit(init_stack_limit.clone());
-    let volume = BootVolume {
-        vfs: Vfs::from_namespace(mount_ns.clone()),
-        files: files.clone(),
-    };
+    let files = volume.files.clone();
     let fds = Fds::stdio(&volume)?;
     let cwd = volume.open(cwd, OpenFlags::DIRECTORY, 0)?;
     drop(volume);

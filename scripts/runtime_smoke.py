@@ -89,10 +89,9 @@ def pthread(lines, kind, case):
 
 
 def run(image, suite, groups, require_all=False, sort_source=None):
-    args = f"init=/{suite}/busybox cwd=/{suite} -- sh"
+    args = f"focos.exec-suite={suite} focos.exec-cwd=/{suite} -- /bin/sh"
 
     def shell(label, command, verify, seconds=180):
-        # shell 保持为 PID 1。lmbench 的工作进程会主动退出以 PID 1 为父进程的情形。
         boot = f'{args} -c "{command}; echo runtime-status=$?"'
         run_qemu(image, boot, "1G", f"runtime-{suite}-{label}.log", verify,
                  f"PASS {suite} {label}", drive_mode="snapshot=on", timeout=seconds)

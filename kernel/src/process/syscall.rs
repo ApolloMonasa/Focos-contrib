@@ -176,10 +176,7 @@ impl Scheduler {
                 let target = if raw.is_empty() && a as i32 != -100 {
                     let file = task.fds.get(a as u32 as usize)?;
                     let p = file.path().ok_or(EINVAL)?;
-                    volume
-                        .vfs
-                        .readlink("/", &volume.resolve(p)?)
-                        .map_err(FsError::to_errno)?
+                    volume.vfs.readlink("/", p).map_err(FsError::to_errno)?
                 } else {
                     let path = task.path(a, &raw)?;
                     if task.is_proc_exe(&path) {
@@ -193,10 +190,7 @@ impl Scheduler {
                     {
                         task.fds.get(fd_num)?.path().ok_or(ENOENT)?.into()
                     } else {
-                        volume
-                            .vfs
-                            .readlink("/", &volume.resolve(&path)?)
-                            .map_err(FsError::to_errno)?
+                        volume.vfs.readlink("/", &path).map_err(FsError::to_errno)?
                     }
                 };
                 let n = target.len().min(size as usize);
@@ -262,10 +256,7 @@ impl Scheduler {
                 } else {
                     let path =
                         task.path((-100isize) as usize, &task.memory.borrow().string(a, 4096)?)?;
-                    volume
-                        .vfs
-                        .stats("/", &volume.resolve(&path)?)
-                        .map_err(FsError::to_errno)?
+                    volume.vfs.stats("/", &path).map_err(FsError::to_errno)?
                 };
                 let words = [
                     stats.magic,
@@ -353,10 +344,9 @@ impl Scheduler {
                         mode &= !0o2000;
                     }
                 }
-                let resolved = volume.resolve(&path)?;
                 volume
                     .vfs
-                    .set_mode("/", &resolved, true, mode)
+                    .set_mode("/", &path, true, mode)
                     .map_err(FsError::to_errno)?;
                 0
             }
@@ -383,10 +373,9 @@ impl Scheduler {
                         mode &= !0o2000;
                     }
                 }
-                let resolved = volume.resolve(&path)?;
                 volume
                     .vfs
-                    .set_mode("/", &resolved, follow, mode)
+                    .set_mode("/", &path, follow, mode)
                     .map_err(FsError::to_errno)?;
                 0
             }
@@ -431,10 +420,9 @@ impl Scheduler {
                                 return Err(EROFS);
                             }
                             check_chown_perm(task, &meta, uid, gid)?;
-                            let resolved = volume.resolve(path)?;
                             volume
                                 .vfs
-                                .set_owner("/", &resolved, false, uid, gid)
+                                .set_owner("/", path, false, uid, gid)
                                 .map_err(FsError::to_errno)?;
                         } else {
                             let node = fd.node().map_err(|_| EINVAL)?.clone();
@@ -458,10 +446,9 @@ impl Scheduler {
                         return Err(EROFS);
                     }
                     check_chown_perm(task, &meta, uid, gid)?;
-                    let resolved = volume.resolve(&path)?;
                     volume
                         .vfs
-                        .set_owner("/", &resolved, follow, uid, gid)
+                        .set_owner("/", &path, follow, uid, gid)
                         .map_err(FsError::to_errno)?;
                 }
                 0
@@ -1441,7 +1428,7 @@ impl Scheduler {
                     check_access(&meta, task.creds.euid, task.creds.egid, 1)?;
                 }
                 let mut program =
-                    load_program(volume, &path, argv, &env, task.stack_limit.get()[0])?;
+                    load_program(&volume, &path, argv, &env, task.stack_limit.get()[0])?;
                 program.memory.set_stack_limit(task.stack_limit.clone());
                 self.end_peers(task.tgid);
                 self.release_thread_words(task);
@@ -1454,7 +1441,6 @@ impl Scheduler {
                 task.memory = Rc::new(RefCell::new(program.memory));
                 let _ = task.files.mappings.reap();
                 task.context = program.context;
-                task.files = program.files;
                 task.exe_path = program.exe_path;
                 task.clear_tid = 0;
                 task.did_exec = true;
@@ -2147,7 +2133,7 @@ fn set_file_times(
     let path = task.path(dirfd, &path)?;
     volume
         .vfs
-        .set_times("/", &volume.resolve(&path)?, flags & NOFOLLOW == 0, times)
+        .set_times("/", &path, flags & NOFOLLOW == 0, times)
         .map_err(FsError::to_errno)
 }
 

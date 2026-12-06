@@ -163,7 +163,7 @@ def run(args):
             subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-d", str(root),
                             str(disk), "16M"], check=True)
             kernels = {
-                "focos": (ELF, qemu(ELF, "-append", "init=/init", "-drive",
+                "focos": (ELF, qemu(ELF, "-append", "root=/dev/vda init=/init", "-drive",
                                     f"file={disk},format=raw,if=none,id=root,readonly=on",
                                     "-device", "virtio-blk-device,drive=root")),
             }

@@ -426,8 +426,6 @@ const PROC_PID_MAX_INO: u64 = 8;
 const PROC_SELF_INO: u64 = 9;
 const PROC_SELF_STAT_INO: u64 = 10;
 const PROC_SELF_STATUS_INO: u64 = 11;
-const PROC_PASSWD_INO: u64 = 12;
-const PROC_GROUP_INO: u64 = 13;
 const PROC_CMDLINE_INO: u64 = 14;
 const PROC_SELF_MOUNTS_INO: u64 = 15;
 const PROC_PID_DIR_BASE: u64 = 0x10000;
@@ -497,14 +495,6 @@ impl ProcFs {
             ),
             PROC_SELF_STATUS_INO => Ok(
                 "Name:\tfocos\nState:\tR (running)\nTgid:\t1\nPid:\t1\nPPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t1\n"
-                    .to_string(),
-            ),
-            PROC_PASSWD_INO => Ok(
-                "root:x:0:0:root:/root:/bin/sh\ndaemon:x:1:1:daemon:/usr/sbin:/bin/false\nbin:x:2:2:bin:/bin:/bin/false\nnobody:x:65534:65534:nobody:/nonexistent:/bin/false\n"
-                    .to_string(),
-            ),
-            PROC_GROUP_INO => Ok(
-                "root:x:0:\ndaemon:x:1:\nbin:x:2:\nusers:x:100:\nnogroup:x:65534:\nnobody:x:65534:\n"
                     .to_string(),
             ),
             ino if (PROC_PID_STAT_BASE + 1..=PROC_PID_STAT_BASE + PROC_PID_LIMIT).contains(&ino) => {
@@ -609,8 +599,6 @@ impl Filesystem for ProcFs {
             (PROC_ROOT_INO, "cpuinfo") => PROC_CPUINFO_INO,
             (PROC_ROOT_INO, "sys") => PROC_SYS_INO,
             (PROC_ROOT_INO, "self") => PROC_SELF_INO,
-            (PROC_ROOT_INO, "passwd") => PROC_PASSWD_INO,
-            (PROC_ROOT_INO, "group") => PROC_GROUP_INO,
             (PROC_ROOT_INO, s) => {
                 let Ok(pid) = s.parse::<u64>() else {
                     return Ok(None);
