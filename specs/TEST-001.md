@@ -1,6 +1,6 @@
 # TEST-001：运行官方测试并保留原始输出
 
-关联：[Issue #8](https://github.com/MindScrath/Focos/issues/8) · 状态：宿主入口（[PR #64](https://github.com/MindScrath/Focos/pull/64)）、1 GiB 启动（[PR #69](https://github.com/MindScrath/Focos/pull/69)）、12 组官方判分器核对与 M1 原 11 组差距表（[m1-gap-report.md](../docs/reference/m1-gap-report.md)）及内核多组串行入口与组间清理（`--groups` / `--suites`、后台进程/SHM/页帧与 `/tmp` `/dev/shm` 回收）已实现；无参默认运行 `basic`，传 `--groups all` 可串行运行两套 libc 全部 12 组。
+关联：[Issue #8](https://github.com/MindScrath/Focos/issues/8) · 状态：宿主入口（[PR #64](https://github.com/MindScrath/Focos/pull/64)）、1 GiB 启动（[PR #69](https://github.com/MindScrath/Focos/pull/69)）、12 组官方判分器核对与 M1 原 11 组差距表（[m1-gap-report.md](../docs/reference/m1-gap-report.md)）及用户态静态 `/sbin/init` + `/sbin/runner` 多组串行入口与 `MountNamespace` 隔离清理（[PR #102](https://github.com/MindScrath/Focos/pull/102)，`--groups` / `--suites`、每组独立子进程私有 `/tmp` `/dev/shm` `/var/tmp` 与后台进程回收）已实现；无参默认运行 `basic`，传 `--groups all` 可串行运行两套 libc 全部 12 组。
 
 ## 要做到什么
 
@@ -9,8 +9,8 @@
 ## 行为约定
 
 - 宿主入口：`python3 scripts/official_test.py --image /绝对路径/sdcard-rv.img --out target/official/run-001 --timeout 3600`（支持可选 `--suites musl glibc` 与 `--groups all|<组列表>`，默认无参保持仅跑 `basic` 以稳定回归）。先校验参数、镜像哈希和新输出目录，再调用 `make build` 构建当前 FocOS，按官方 RISC-V 启动参数挂载镜像；参数取值与版本见[依据](../docs/reference/official-test-entry.md)。不把参考 Linux 当作默认内核。
-- 使用固定镜像的原始程序和脚本。宿主入口负责启动 QEMU；内核负责扫描、串行运行两套 libc 的测试脚本并关机。不得把上游 `test_all.sh` 当成全量入口，它未启用 LTP。入口始终保留官方 1G 配置（[PR #69](https://github.com/MindScrath/Focos/pull/69) 已支持）；尚未就绪的客体用户态能力必须在运行说明中明示，不自动改成较小内存或通过扫描日志推断兼容状态。
-- 在客体内以对应的 `/musl` 或 `/glibc` 为工作目录，按脚本要求提供 shell、子脚本解释器和 ELF 所需的动态加载器与库。启动出错时保留原始诊断和脚本路径。每组结束后回收该组留下的后台服务及后代，确认资源释放后再启动下一组。清理失败时停止后续组，记录中止位置。
+- 使用固定镜像的原始程序和脚本。宿主入口负责启动 QEMU 并通过启动参数传入目标套件/组；客体内嵌 CPIO 根文件系统的静态 `/sbin/init` 挂载 `/dev/vda` 至 `/mnt/contest` 后启动 `/sbin/runner`，由 `/sbin/runner` 按 `/proc/cmdline` 串行拉起各测试组并由 `/sbin/init` 关机。不得把上游 `test_all.sh` 当成全量入口，它未启用 LTP。入口始终保留官方 1G 配置（[PR #69](https://github.com/MindScrath/Focos/pull/69) 已支持）；尚未就绪的客体用户态能力必须在运行说明中明示，不自动改成较小内存或通过扫描日志推断兼容状态。
+- 在客体内每组派生独立子进程调用 `unshare(CLONE_NEWNS)`，在子进程私有 `MountNamespace` 中装配私有 `/tmp`、`/dev/shm`、`/var/tmp` 及 `/bin`、`/lib`、`/musl` 或 `/glibc` 绑定挂载，切换至对应工作目录并显式按脚本要求启动解释器与原始脚本。启动出错时保留原始诊断和脚本路径。每组结束后回收该组留下的后台服务及后代并释放子进程 `MountNamespace`，确认资源释放后再启动下一组。清理失败时停止后续组，记录中止位置。
 - 每次使用全新的输出目录，保存实际命令、内核/镜像 SHA-256、工具版本、构建日志、原始串口日志及运行结束原因；已有目录直接拒绝。运行时同步显示串口输出。串口内容不删改、不去重，不从中计算总通过结论。
 - 复制输入镜像到本次私有输出目录，校验副本并从该只读副本启动；使用 QEMU 临时写入层供文件测试使用，运行结束后丢弃。启动失败、超时、用户中断和日志写入失败均停止本次运行，回收本次 QEMU 及其子进程；已有日志保留，清理失败明确报错。
 - 退出 0 只表示构建成功且 QEMU 进程返回 0，不保证内核未 panic；参数、缺失输入或镜像校验错误退出 2，构建/启动/运行/写入/清理失败退出 1，超时退出 124，Ctrl-C 退出 130，SIGTERM 退出 143。`--timeout` 为启动 QEMU 后的正整数秒数，不含构建；中断也须停止构建子进程。停止时先请求终止，最多等待 5 秒后强制回收；清理失败优先退出 1，同时保留原始结束原因，不覆盖旧证据。
