@@ -28,6 +28,66 @@ pub use tmpfs::TmpFs;
 
 const MAX_SYMLINK_DEPTH: usize = 40;
 
+pub const MAY_EXEC: u8 = 1;
+pub const MAY_WRITE: u8 = 2;
+pub const MAY_READ: u8 = 4;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FsCreds {
+    pub uid: u32,
+    pub gid: u32,
+    pub groups: Arc<[u32]>,
+}
+
+impl Default for FsCreds {
+    fn default() -> Self {
+        Self::root()
+    }
+}
+
+impl FsCreds {
+    pub fn root() -> Self {
+        Self {
+            uid: 0,
+            gid: 0,
+            groups: Arc::from([]),
+        }
+    }
+
+    pub fn in_group(&self, gid: u32) -> bool {
+        self.gid == gid || self.groups.contains(&gid)
+    }
+
+    pub fn check_access(&self, meta: &Metadata, mask: u8) -> Result<(), FsError> {
+        if mask == 0 {
+            return Ok(());
+        }
+        if self.uid == 0 {
+            return if meta.kind != NodeKind::Directory
+                && mask & MAY_EXEC != 0
+                && meta.mode & 0o111 == 0
+            {
+                Err(FsError::PermissionDenied)
+            } else {
+                Ok(())
+            };
+        }
+        let shift = if self.uid == meta.uid {
+            6
+        } else if self.in_group(meta.gid) {
+            3
+        } else {
+            0
+        };
+        let triad = ((meta.mode >> shift) & 7) as u8;
+        if triad & mask == mask {
+            Ok(())
+        } else {
+            Err(FsError::PermissionDenied)
+        }
+    }
+}
+
 pub(crate) type FsKey = usize;
 pub type MountId = u64;
 
@@ -373,6 +433,18 @@ impl Mount {
         } else {
             Ok(())
         }
+    }
+
+    fn set_times_as(&self, ino: u64, times: [FileTime; 2], creds: &FsCreds) -> Result<(), FsError> {
+        self.check_writable()?;
+        let meta = self.fs.stat(ino)?;
+        if creds.uid != 0 && creds.uid != meta.uid {
+            if times != [FileTime::Now; 2] {
+                return Err(FsError::NotPermitted);
+            }
+            creds.check_access(&meta, MAY_WRITE)?;
+        }
+        self.fs.set_times(ino, times)
     }
 
     fn stats(&self) -> Result<FsStats, FsError> {
@@ -787,6 +859,7 @@ struct ResolvedNode {
     mount: Arc<Mount>,
     meta: Metadata,
     parent_ino: Option<u64>,
+    parent_meta: Option<Metadata>,
     abs_path: String,
 }
 
@@ -799,6 +872,9 @@ impl ResolvedNode {
     fn set_mount_root(&mut self, mount: Arc<Mount>) -> Result<(), FsError> {
         self.meta = mount.fs.stat(mount.root_ino)?;
         self.parent_ino = None;
+        if self.meta.kind == NodeKind::Directory {
+            self.parent_meta = None;
+        }
         self.mount = mount;
         Ok(())
     }
@@ -929,7 +1005,7 @@ impl Vfs {
         if mount_point.trim_end_matches('/').is_empty() {
             return Err(FsError::Busy);
         }
-        let (parent, name) = self.resolve_parent_and_name("/", mount_point)?;
+        let (parent, name) = self.resolve_parent_and_name("/", mount_point, &FsCreds::root())?;
         let hint = child_abs_path(&parent.abs_path, &name);
         let parent_mount_id = parent.mount.id;
         if self
@@ -984,9 +1060,18 @@ impl Vfs {
         cwd: impl Into<PathBase<'a>>,
         path: &str,
     ) -> Result<Arc<dyn SharedBlockDevice>, FsError> {
+        self.open_block_device_as(cwd, path, &FsCreds::root())
+    }
+
+    pub fn open_block_device_as<'a>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        path: &str,
+        creds: &FsCreds,
+    ) -> Result<Arc<dyn SharedBlockDevice>, FsError> {
         let cwd = cwd.into();
         let _op = self.lock_paths([cwd]);
-        let node = self.resolve_existing(cwd, path, true)?;
+        let node = self.resolve_existing(cwd, path, true, creds)?;
         if node.meta.kind != NodeKind::BlockDevice {
             return Err(FsError::NotBlockDevice);
         }
@@ -1007,7 +1092,21 @@ impl Vfs {
     where
         F: FnOnce() -> Result<Arc<dyn Filesystem>, isize>,
     {
-        self.mount_existing_with_read_only(cwd, target, backing_dev, false, build_fs)
+        self.mount_existing_with_as(cwd, target, backing_dev, build_fs, &FsCreds::root())
+    }
+
+    pub fn mount_existing_with_as<'a, F>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        target: &str,
+        backing_dev: Option<usize>,
+        build_fs: F,
+        creds: &FsCreds,
+    ) -> Result<(), isize>
+    where
+        F: FnOnce() -> Result<Arc<dyn Filesystem>, isize>,
+    {
+        self.mount_existing_with_read_only_as(cwd, target, backing_dev, false, build_fs, creds)
     }
 
     pub fn mount_existing_with_read_only<'a, F>(
@@ -1021,7 +1120,37 @@ impl Vfs {
     where
         F: FnOnce() -> Result<Arc<dyn Filesystem>, isize>,
     {
-        self.mount_existing_with_flags(cwd, target, backing_dev, read_only, false, build_fs)
+        self.mount_existing_with_read_only_as(
+            cwd,
+            target,
+            backing_dev,
+            read_only,
+            build_fs,
+            &FsCreds::root(),
+        )
+    }
+
+    pub fn mount_existing_with_read_only_as<'a, F>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        target: &str,
+        backing_dev: Option<usize>,
+        read_only: bool,
+        build_fs: F,
+        creds: &FsCreds,
+    ) -> Result<(), isize>
+    where
+        F: FnOnce() -> Result<Arc<dyn Filesystem>, isize>,
+    {
+        self.mount_existing_with_flags_as(
+            cwd,
+            target,
+            backing_dev,
+            read_only,
+            false,
+            build_fs,
+            creds,
+        )
     }
 
     pub fn mount_existing_with_flags<'a, F>(
@@ -1036,10 +1165,35 @@ impl Vfs {
     where
         F: FnOnce() -> Result<Arc<dyn Filesystem>, isize>,
     {
+        self.mount_existing_with_flags_as(
+            cwd,
+            target,
+            backing_dev,
+            read_only,
+            nosuid,
+            build_fs,
+            &FsCreds::root(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mount_existing_with_flags_as<'a, F>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        target: &str,
+        backing_dev: Option<usize>,
+        read_only: bool,
+        nosuid: bool,
+        build_fs: F,
+        creds: &FsCreds,
+    ) -> Result<(), isize>
+    where
+        F: FnOnce() -> Result<Arc<dyn Filesystem>, isize>,
+    {
         let cwd = cwd.into();
         let _op = self.lock_paths([cwd]);
         let target_node = self
-            .resolve_existing(cwd, target, true)
+            .resolve_existing(cwd, target, true, creds)
             .map_err(FsError::to_errno)?;
         if !self.ns.contains_mount(target_node.mount.id) {
             return Err(FsError::InvalidInput.to_errno());
@@ -1091,11 +1245,22 @@ impl Vfs {
         target: &str,
         recursive: bool,
     ) -> Result<(), FsError> {
+        self.bind_mount_as(cwd, source, target, recursive, &FsCreds::root())
+    }
+
+    pub fn bind_mount_as<'a>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        source: &str,
+        target: &str,
+        recursive: bool,
+        creds: &FsCreds,
+    ) -> Result<(), FsError> {
         let core = &self.ns.core;
         let cwd = cwd.into();
         let _op = self.lock_paths([cwd]);
-        let src = self.resolve_existing(cwd, source, true)?;
-        let dst = self.resolve_existing(cwd, target, true)?;
+        let src = self.resolve_existing(cwd, source, true, creds)?;
+        let dst = self.resolve_existing(cwd, target, true, creds)?;
         if !self.ns.contains_mount(src.mount.id) || !self.ns.contains_mount(dst.mount.id) {
             return Err(FsError::InvalidInput);
         }
@@ -1173,9 +1338,18 @@ impl Vfs {
         cwd: impl Into<PathBase<'a>>,
         target: &str,
     ) -> Result<(), FsError> {
+        self.check_private_mount_as(cwd, target, &FsCreds::root())
+    }
+
+    pub fn check_private_mount_as<'a>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        target: &str,
+        creds: &FsCreds,
+    ) -> Result<(), FsError> {
         let cwd = cwd.into();
         let _op = self.lock_paths([cwd]);
-        let node = self.resolve_existing(cwd, target, true)?;
+        let node = self.resolve_existing(cwd, target, true, creds)?;
         if !self.ns.contains_mount(node.mount.id) {
             return Err(FsError::InvalidInput);
         }
@@ -1194,7 +1368,17 @@ impl Vfs {
         target: &str,
         read_only: bool,
     ) -> Result<(), FsError> {
-        self.remount_mount_flags_inner(cwd, target, read_only, None)
+        self.remount_mount_flags_as(cwd, target, read_only, &FsCreds::root())
+    }
+
+    pub fn remount_mount_flags_as<'a>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        target: &str,
+        read_only: bool,
+        creds: &FsCreds,
+    ) -> Result<(), FsError> {
+        self.remount_mount_flags_inner(cwd, target, read_only, None, creds)
     }
 
     pub fn remount_mount_flags_with_nosuid<'a>(
@@ -1204,7 +1388,18 @@ impl Vfs {
         read_only: bool,
         nosuid: bool,
     ) -> Result<(), FsError> {
-        self.remount_mount_flags_inner(cwd, target, read_only, Some(nosuid))
+        self.remount_mount_flags_with_nosuid_as(cwd, target, read_only, nosuid, &FsCreds::root())
+    }
+
+    pub fn remount_mount_flags_with_nosuid_as<'a>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        target: &str,
+        read_only: bool,
+        nosuid: bool,
+        creds: &FsCreds,
+    ) -> Result<(), FsError> {
+        self.remount_mount_flags_inner(cwd, target, read_only, Some(nosuid), creds)
     }
 
     fn remount_mount_flags_inner<'a>(
@@ -1213,10 +1408,11 @@ impl Vfs {
         target: &str,
         read_only: bool,
         nosuid: Option<bool>,
+        creds: &FsCreds,
     ) -> Result<(), FsError> {
         let cwd = cwd.into();
         let _op = self.lock_paths([cwd]);
-        let node = self.resolve_existing(cwd, target, true)?;
+        let node = self.resolve_existing(cwd, target, true, creds)?;
         if !self.ns.contains_mount(node.mount.id) {
             return Err(FsError::InvalidInput);
         }
@@ -1248,7 +1444,7 @@ impl Vfs {
         if mount_point.trim_end_matches('/').is_empty() {
             return Err(FsError::Busy);
         }
-        let (parent, name) = self.resolve_parent_and_name("/", mount_point)?;
+        let (parent, name) = self.resolve_parent_and_name("/", mount_point, &FsCreds::root())?;
         let mut node = parent;
         if let Some(mount) = self.ns.virtual_mount(node.mount.id, node.meta.ino, &name) {
             node.set_mount_root(mount)?;
@@ -1275,9 +1471,19 @@ impl Vfs {
         target: &str,
         nofollow: bool,
     ) -> Result<(), FsError> {
+        self.umount_existing_as(cwd, target, nofollow, &FsCreds::root())
+    }
+
+    pub fn umount_existing_as<'a>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        target: &str,
+        nofollow: bool,
+        creds: &FsCreds,
+    ) -> Result<(), FsError> {
         let cwd = cwd.into();
         let _op = self.lock_paths([cwd]);
-        let node = self.resolve_existing(cwd, target, !nofollow)?;
+        let node = self.resolve_existing(cwd, target, !nofollow, creds)?;
         if !self.ns.contains_mount(node.mount.id) {
             return Err(FsError::InvalidInput);
         }
@@ -1300,7 +1506,7 @@ impl Vfs {
         let _op = self.ns.core.op_lock.lock();
         let mut kept_ids = BTreeSet::new();
         for path in keep {
-            match self.resolve_existing("/", path, true) {
+            match self.resolve_existing("/", path, true, &FsCreds::root()) {
                 Ok(node) if node.meta.ino == node.mount.root_ino => {
                     let mut mount = node.mount;
                     kept_ids.insert(mount.id);
@@ -1403,9 +1609,21 @@ impl Vfs {
         flags: OpenFlags,
         mode: u16,
     ) -> Result<Arc<OpenFileDescription>, FsError> {
+        self.open_as(cwd, path, flags, mode, &FsCreds::root())
+    }
+
+    pub fn open_as<'a>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        path: &str,
+        flags: OpenFlags,
+        mode: u16,
+        creds: &FsCreds,
+    ) -> Result<Arc<OpenFileDescription>, FsError> {
         let cwd = cwd.into();
         let _op = self.lock_paths([cwd]);
         let path_only = flags.contains(OpenFlags::PATH);
+        let requested_creat = !path_only && flags.contains(OpenFlags::CREAT);
         let flags = if path_only {
             flags & (OpenFlags::PATH | OpenFlags::DIRECTORY | OpenFlags::NOFOLLOW)
         } else {
@@ -1414,7 +1632,7 @@ impl Vfs {
         let creat_excl = flags.contains(OpenFlags::CREAT | OpenFlags::EXCL);
         let follow_last = !flags.contains(OpenFlags::NOFOLLOW) && !creat_excl;
 
-        let resolved = match self.walk_path(cwd, path, follow_last)? {
+        let (resolved, created) = match self.walk_path(cwd, path, follow_last, creds)? {
             WalkOutcome::Found(node) => {
                 if creat_excl {
                     return Err(FsError::AlreadyExists);
@@ -1425,7 +1643,17 @@ impl Vfs {
                 {
                     return Err(FsError::TooManySymlinks);
                 }
-                node
+                // fs.protected_regular=1 也适用于 root 和只读 O_CREAT。
+                if requested_creat
+                    && node.meta.kind == NodeKind::RegularFile
+                    && let Some(parent) = node.parent_meta
+                    && parent.mode & 0o1002 == 0o1002
+                    && node.meta.uid != parent.uid
+                    && node.meta.uid != creds.uid
+                {
+                    return Err(FsError::PermissionDenied);
+                }
+                (node, false)
             }
             WalkOutcome::MissingLeaf {
                 parent,
@@ -1442,13 +1670,31 @@ impl Vfs {
                     return Err(FsError::IsADirectory);
                 }
                 parent.mount.check_writable()?;
-                let meta = parent.mount.fs.create_file(parent.meta.ino, &name, mode)?;
-                ResolvedNode {
-                    mount: parent.mount,
-                    meta,
-                    parent_ino: Some(parent.meta.ino),
-                    abs_path: child_abs_path(&parent.abs_path, &name),
-                }
+                creds.check_access(&parent.meta, MAY_WRITE | MAY_EXEC)?;
+                let mut child_mode = mode & 0o7777;
+                let child_gid = if parent.meta.mode & 0o2000 != 0 {
+                    if creds.uid != 0 && !creds.in_group(parent.meta.gid) {
+                        child_mode &= !0o2000;
+                    }
+                    parent.meta.gid
+                } else {
+                    creds.gid
+                };
+                let meta = parent
+                    .mount
+                    .fs
+                    .create_file(parent.meta.ino, &name, child_mode)?;
+                let meta = init_child_owner(&parent.mount, meta, creds.uid, child_gid)?;
+                (
+                    ResolvedNode {
+                        mount: parent.mount,
+                        meta,
+                        parent_ino: Some(parent.meta.ino),
+                        parent_meta: Some(parent.meta),
+                        abs_path: child_abs_path(&parent.abs_path, &name),
+                    },
+                    true,
+                )
             }
         };
 
@@ -1474,6 +1720,19 @@ impl Vfs {
         {
             return Err(FsError::ReadOnly);
         }
+        if !path_only && !created {
+            let mut mask = if flags.contains(OpenFlags::RDWR) {
+                MAY_READ | MAY_WRITE
+            } else if flags.contains(OpenFlags::WRONLY) {
+                MAY_WRITE
+            } else {
+                MAY_READ
+            };
+            if flags.contains(OpenFlags::TRUNC) {
+                mask |= MAY_WRITE;
+            }
+            creds.check_access(&resolved.meta, mask)?;
+        }
         if flags.contains(OpenFlags::TRUNC)
             && writable
             && resolved.meta.kind == NodeKind::RegularFile
@@ -1481,17 +1740,37 @@ impl Vfs {
             resolved.mount.fs.truncate(resolved.meta.ino, 0)?;
         }
 
+        Ok(self.finish_open(resolved, flags))
+    }
+
+    pub fn open_exec_as<'a>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        path: &str,
+        creds: &FsCreds,
+    ) -> Result<Arc<OpenFileDescription>, FsError> {
+        let cwd = cwd.into();
+        let _op = self.lock_paths([cwd]);
+        let node = self.resolve_existing(cwd, path, true, creds)?;
+        if node.meta.kind != NodeKind::RegularFile {
+            return Err(FsError::PermissionDenied);
+        }
+        creds.check_access(&node.meta, MAY_EXEC)?;
+        Ok(self.finish_open(node, OpenFlags::RDONLY))
+    }
+
+    fn finish_open(&self, resolved: ResolvedNode, flags: OpenFlags) -> Arc<OpenFileDescription> {
         self.ns
             .core
             .acquire_open_inode(resolved.mount.fs_key, resolved.meta.ino);
-        Ok(Arc::new(OpenFileDescription::new(
+        Arc::new(OpenFileDescription::new(
             resolved.mount,
             resolved.meta.ino,
             resolved.meta.kind,
             flags,
             resolved.abs_path,
             &self.ns.core,
-        )))
+        ))
     }
 
     pub fn canonical<'a>(
@@ -1499,9 +1778,18 @@ impl Vfs {
         cwd: impl Into<PathBase<'a>>,
         path: &str,
     ) -> Result<String, FsError> {
+        self.canonical_as(cwd, path, &FsCreds::root())
+    }
+
+    pub fn canonical_as<'a>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        path: &str,
+        creds: &FsCreds,
+    ) -> Result<String, FsError> {
         let cwd = cwd.into();
         let _op = self.lock_paths([cwd]);
-        Ok(self.resolve_existing(cwd, path, true)?.abs_path)
+        Ok(self.resolve_existing(cwd, path, true, creds)?.abs_path)
     }
 
     pub fn read_only(&self, path: &str) -> Result<bool, FsError> {
@@ -1514,10 +1802,20 @@ impl Vfs {
         path: &str,
         follow: bool,
     ) -> Result<bool, FsError> {
+        self.read_only_with_follow_as(cwd, path, follow, &FsCreds::root())
+    }
+
+    pub fn read_only_with_follow_as<'a>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        path: &str,
+        follow: bool,
+        creds: &FsCreds,
+    ) -> Result<bool, FsError> {
         let cwd = cwd.into();
         let _op = self.lock_paths([cwd]);
         Ok(self
-            .resolve_existing(cwd, path, follow)?
+            .resolve_existing(cwd, path, follow, creds)?
             .mount
             .effective_read_only())
     }
@@ -1536,9 +1834,18 @@ impl Vfs {
     }
 
     pub fn stats<'a>(&self, cwd: impl Into<PathBase<'a>>, path: &str) -> Result<FsStats, FsError> {
+        self.stats_as(cwd, path, &FsCreds::root())
+    }
+
+    pub fn stats_as<'a>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        path: &str,
+        creds: &FsCreds,
+    ) -> Result<FsStats, FsError> {
         let cwd = cwd.into();
         let _op = self.lock_paths([cwd]);
-        self.resolve_existing(cwd, path, true)?.mount.stats()
+        self.resolve_existing(cwd, path, true, creds)?.mount.stats()
     }
 
     pub fn set_times<'a>(
@@ -1548,11 +1855,21 @@ impl Vfs {
         follow: bool,
         times: [FileTime; 2],
     ) -> Result<(), FsError> {
+        self.set_times_as(cwd, path, follow, times, &FsCreds::root())
+    }
+
+    pub fn set_times_as<'a>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        path: &str,
+        follow: bool,
+        times: [FileTime; 2],
+        creds: &FsCreds,
+    ) -> Result<(), FsError> {
         let cwd = cwd.into();
         let _op = self.lock_paths([cwd]);
-        let node = self.resolve_existing(cwd, path, follow)?;
-        node.mount.check_writable()?;
-        node.mount.fs.set_times(node.meta.ino, times)
+        let node = self.resolve_existing(cwd, path, follow, creds)?;
+        node.mount.set_times_as(node.meta.ino, times, creds)
     }
 
     pub fn set_mode<'a>(
@@ -1562,9 +1879,20 @@ impl Vfs {
         follow: bool,
         mode: u16,
     ) -> Result<(), FsError> {
+        self.set_mode_as(cwd, path, follow, mode, &FsCreds::root())
+    }
+
+    pub fn set_mode_as<'a>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        path: &str,
+        follow: bool,
+        mode: u16,
+        creds: &FsCreds,
+    ) -> Result<(), FsError> {
         let cwd = cwd.into();
         let _op = self.lock_paths([cwd]);
-        let node = self.resolve_existing(cwd, path, follow)?;
+        let node = self.resolve_existing(cwd, path, follow, creds)?;
         node.mount.check_writable()?;
         if node.meta.kind == NodeKind::Symlink {
             return Err(FsError::Unsupported);
@@ -1580,9 +1908,21 @@ impl Vfs {
         uid: Option<u32>,
         gid: Option<u32>,
     ) -> Result<(), FsError> {
+        self.set_owner_as(cwd, path, follow, uid, gid, &FsCreds::root())
+    }
+
+    pub fn set_owner_as<'a>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        path: &str,
+        follow: bool,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        creds: &FsCreds,
+    ) -> Result<(), FsError> {
         let cwd = cwd.into();
         let _op = self.lock_paths([cwd]);
-        let node = self.resolve_existing(cwd, path, follow)?;
+        let node = self.resolve_existing(cwd, path, follow, creds)?;
         node.mount.check_writable()?;
         node.mount.fs.set_owner(node.meta.ino, uid, gid)
     }
@@ -1595,9 +1935,21 @@ impl Vfs {
         uid: u32,
         gid: u32,
     ) -> Result<(), FsError> {
+        self.init_owner_as(cwd, path, follow, uid, gid, &FsCreds::root())
+    }
+
+    pub fn init_owner_as<'a>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        path: &str,
+        follow: bool,
+        uid: u32,
+        gid: u32,
+        creds: &FsCreds,
+    ) -> Result<(), FsError> {
         let cwd = cwd.into();
         let _op = self.lock_paths([cwd]);
-        let node = self.resolve_existing(cwd, path, follow)?;
+        let node = self.resolve_existing(cwd, path, follow, creds)?;
         node.mount.check_writable()?;
         node.mount.fs.init_owner(node.meta.ino, uid, gid)
     }
@@ -1608,9 +1960,19 @@ impl Vfs {
         path: &str,
         follow_last: bool,
     ) -> Result<Metadata, FsError> {
+        self.stat_as(cwd, path, follow_last, &FsCreds::root())
+    }
+
+    pub fn stat_as<'a>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        path: &str,
+        follow_last: bool,
+        creds: &FsCreds,
+    ) -> Result<Metadata, FsError> {
         let cwd = cwd.into();
         let _op = self.lock_paths([cwd]);
-        Ok(self.resolve_existing(cwd, path, follow_last)?.meta)
+        Ok(self.resolve_existing(cwd, path, follow_last, creds)?.meta)
     }
 
     pub fn read_dir<'a>(
@@ -1618,12 +1980,22 @@ impl Vfs {
         cwd: impl Into<PathBase<'a>>,
         path: &str,
     ) -> Result<Vec<DirEntry>, FsError> {
+        self.read_dir_as(cwd, path, &FsCreds::root())
+    }
+
+    pub fn read_dir_as<'a>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        path: &str,
+        creds: &FsCreds,
+    ) -> Result<Vec<DirEntry>, FsError> {
         let cwd = cwd.into();
         let _op = self.lock_paths([cwd]);
-        let node = self.resolve_existing(cwd, path, true)?;
+        let node = self.resolve_existing(cwd, path, true, creds)?;
         if node.meta.kind != NodeKind::Directory {
             return Err(FsError::NotADirectory);
         }
+        creds.check_access(&node.meta, MAY_READ)?;
         let mut entries = node.mount.fs.read_dir(node.meta.ino)?;
         if let Some(ns) = node.mount.active_namespace() {
             ns.augment_dir_with_mounts(&node.mount, node.meta.ino, &mut entries);
@@ -1637,11 +2009,31 @@ impl Vfs {
         path: &str,
         mode: u16,
     ) -> Result<Metadata, FsError> {
+        self.mkdir_as(cwd, path, mode, &FsCreds::root())
+    }
+
+    pub fn mkdir_as<'a>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        path: &str,
+        mode: u16,
+        creds: &FsCreds,
+    ) -> Result<Metadata, FsError> {
         let cwd = cwd.into();
         let _op = self.lock_paths([cwd]);
-        let (parent, name) = self.vacant_entry(cwd, path, true)?;
+        let (parent, name) = self.vacant_entry_as(cwd, path, true, creds)?;
         parent.mount.check_writable()?;
-        parent.mount.fs.create_dir(parent.meta.ino, &name, mode)
+        creds.check_access(&parent.meta, MAY_WRITE | MAY_EXEC)?;
+        let (child_gid, child_mode) = if parent.meta.mode & 0o2000 != 0 {
+            (parent.meta.gid, (mode & 0o7777) | 0o2000)
+        } else {
+            (creds.gid, mode & 0o7777)
+        };
+        let meta = parent
+            .mount
+            .fs
+            .create_dir(parent.meta.ino, &name, child_mode)?;
+        init_child_owner(&parent.mount, meta, creds.uid, child_gid)
     }
 
     pub fn symlink<'a>(
@@ -1650,17 +2042,34 @@ impl Vfs {
         target: &str,
         linkpath: &str,
     ) -> Result<Metadata, FsError> {
+        self.symlink_as(cwd, target, linkpath, &FsCreds::root())
+    }
+
+    pub fn symlink_as<'a>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        target: &str,
+        linkpath: &str,
+        creds: &FsCreds,
+    ) -> Result<Metadata, FsError> {
         let cwd = cwd.into();
         let _op = self.lock_paths([cwd]);
         if target.is_empty() {
             return Err(FsError::NotFound);
         }
-        let (parent, name) = self.vacant_entry(cwd, linkpath, false)?;
+        let (parent, name) = self.vacant_entry_as(cwd, linkpath, false, creds)?;
         parent.mount.check_writable()?;
-        parent
+        creds.check_access(&parent.meta, MAY_WRITE | MAY_EXEC)?;
+        let child_gid = if parent.meta.mode & 0o2000 != 0 {
+            parent.meta.gid
+        } else {
+            creds.gid
+        };
+        let meta = parent
             .mount
             .fs
-            .create_symlink(parent.meta.ino, &name, target)
+            .create_symlink(parent.meta.ino, &name, target)?;
+        init_child_owner(&parent.mount, meta, creds.uid, child_gid)
     }
 
     pub fn readlink<'a>(
@@ -1668,9 +2077,18 @@ impl Vfs {
         cwd: impl Into<PathBase<'a>>,
         path: &str,
     ) -> Result<String, FsError> {
+        self.readlink_as(cwd, path, &FsCreds::root())
+    }
+
+    pub fn readlink_as<'a>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        path: &str,
+        creds: &FsCreds,
+    ) -> Result<String, FsError> {
         let cwd = cwd.into();
         let _op = self.lock_paths([cwd]);
-        let node = self.resolve_existing(cwd, path, false)?;
+        let node = self.resolve_existing(cwd, path, false, creds)?;
         if node.meta.kind != NodeKind::Symlink {
             return Err(FsError::InvalidInput);
         }
@@ -1683,7 +2101,17 @@ impl Vfs {
         oldpath: &str,
         newpath: &str,
     ) -> Result<Metadata, FsError> {
-        self.link_at(cwd, oldpath, newpath, false)
+        self.hard_link_as(cwd, oldpath, newpath, &FsCreds::root())
+    }
+
+    pub fn hard_link_as<'a>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        oldpath: &str,
+        newpath: &str,
+        creds: &FsCreds,
+    ) -> Result<Metadata, FsError> {
+        self.link_at_as(cwd, oldpath, newpath, false, creds)
     }
 
     pub fn link_at<'a>(
@@ -1693,8 +2121,19 @@ impl Vfs {
         newpath: &str,
         follow_source: bool,
     ) -> Result<Metadata, FsError> {
+        self.link_at_as(cwd, oldpath, newpath, follow_source, &FsCreds::root())
+    }
+
+    pub fn link_at_as<'a>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        oldpath: &str,
+        newpath: &str,
+        follow_source: bool,
+        creds: &FsCreds,
+    ) -> Result<Metadata, FsError> {
         let cwd = cwd.into();
-        self.link_at_bases(cwd, oldpath, cwd, newpath, follow_source)
+        self.link_at_bases_as(cwd, oldpath, cwd, newpath, follow_source, creds)
     }
 
     pub fn link_at_bases<'a, 'b>(
@@ -1705,15 +2144,35 @@ impl Vfs {
         link_path: &str,
         follow_target: bool,
     ) -> Result<Metadata, FsError> {
+        self.link_at_bases_as(
+            old_base,
+            target,
+            new_base,
+            link_path,
+            follow_target,
+            &FsCreds::root(),
+        )
+    }
+
+    pub fn link_at_bases_as<'a, 'b>(
+        &self,
+        old_base: impl Into<PathBase<'a>>,
+        target: &str,
+        new_base: impl Into<PathBase<'b>>,
+        link_path: &str,
+        follow_target: bool,
+        creds: &FsCreds,
+    ) -> Result<Metadata, FsError> {
         let old_base = old_base.into();
         let new_base = new_base.into();
         let _op = self.lock_paths([old_base, new_base]);
-        let target = self.resolve_existing(old_base, target, follow_target)?;
-        let (new_parent, new_name) = self.vacant_entry(new_base, link_path, false)?;
+        let target = self.resolve_existing(old_base, target, follow_target, creds)?;
+        let (new_parent, new_name) = self.vacant_entry_as(new_base, link_path, false, creds)?;
         if target.mount.id != new_parent.mount.id {
             return Err(FsError::CrossDevice);
         }
         new_parent.mount.check_writable()?;
+        creds.check_access(&new_parent.meta, MAY_WRITE | MAY_EXEC)?;
         new_parent
             .mount
             .fs
@@ -1721,6 +2180,15 @@ impl Vfs {
     }
 
     pub fn unlink<'a>(&self, cwd: impl Into<PathBase<'a>>, path: &str) -> Result<(), FsError> {
+        self.unlink_as(cwd, path, &FsCreds::root())
+    }
+
+    pub fn unlink_as<'a>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        path: &str,
+        creds: &FsCreds,
+    ) -> Result<(), FsError> {
         let cwd = cwd.into();
         let _op = self.lock_paths([cwd]);
         if path.ends_with('/') {
@@ -1728,7 +2196,7 @@ impl Vfs {
             if trimmed.is_empty() {
                 return Err(FsError::IsADirectory);
             }
-            let target = self.resolve_existing(cwd, trimmed, true)?;
+            let target = self.resolve_existing(cwd, trimmed, true, creds)?;
             return if target.meta.ino == target.mount.root_ino
                 && target.mount.attachment != MountAttachment::Root
                 && target.mount.active_namespace().is_some()
@@ -1740,7 +2208,7 @@ impl Vfs {
                 Err(FsError::NotADirectory)
             };
         }
-        let (parent, name) = self.resolve_parent_and_name(cwd, path)?;
+        let (parent, name) = self.resolve_parent_and_name(cwd, path, creds)?;
         if let Some(ns) = parent.mount.active_namespace()
             && (ns
                 .virtual_mount(parent.mount.id, parent.meta.ino, &name)
@@ -1754,6 +2222,10 @@ impl Vfs {
             return Err(FsError::Busy);
         }
         parent.mount.check_writable()?;
+        creds.check_access(&parent.meta, MAY_WRITE | MAY_EXEC)?;
+        if let Some(victim) = parent.mount.fs.lookup(parent.meta.ino, &name)? {
+            check_sticky(&parent.meta, &victim, creds)?;
+        }
         let (ino, requires_reap) = parent.mount.fs.unlink(parent.meta.ino, &name)?;
         self.ns.core.handle_unlinked_inode(
             parent.mount.fs_key,
@@ -1764,9 +2236,18 @@ impl Vfs {
     }
 
     pub fn rmdir<'a>(&self, cwd: impl Into<PathBase<'a>>, path: &str) -> Result<(), FsError> {
+        self.rmdir_as(cwd, path, &FsCreds::root())
+    }
+
+    pub fn rmdir_as<'a>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        path: &str,
+        creds: &FsCreds,
+    ) -> Result<(), FsError> {
         let cwd = cwd.into();
         let _op = self.lock_paths([cwd]);
-        let (parent, name) = self.resolve_parent_and_name(cwd, path)?;
+        let (parent, name) = self.resolve_parent_and_name(cwd, path, creds)?;
         if let Some(ns) = parent.mount.active_namespace()
             && (ns
                 .virtual_mount(parent.mount.id, parent.meta.ino, &name)
@@ -1780,6 +2261,10 @@ impl Vfs {
             return Err(FsError::Busy);
         }
         parent.mount.check_writable()?;
+        creds.check_access(&parent.meta, MAY_WRITE | MAY_EXEC)?;
+        if let Some(victim) = parent.mount.fs.lookup(parent.meta.ino, &name)? {
+            check_sticky(&parent.meta, &victim, creds)?;
+        }
         let (ino, requires_reap) = parent.mount.fs.rmdir(parent.meta.ino, &name)?;
         self.ns.core.handle_unlinked_inode(
             parent.mount.fs_key,
@@ -1795,7 +2280,17 @@ impl Vfs {
         oldpath: &str,
         newpath: &str,
     ) -> Result<(), FsError> {
-        self.rename_with_flags(cwd, oldpath, newpath, false)
+        self.rename_as(cwd, oldpath, newpath, &FsCreds::root())
+    }
+
+    pub fn rename_as<'a>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        oldpath: &str,
+        newpath: &str,
+        creds: &FsCreds,
+    ) -> Result<(), FsError> {
+        self.rename_with_flags_as(cwd, oldpath, newpath, false, creds)
     }
 
     pub fn rename_with_flags<'a>(
@@ -1805,8 +2300,19 @@ impl Vfs {
         newpath: &str,
         noreplace: bool,
     ) -> Result<(), FsError> {
+        self.rename_with_flags_as(cwd, oldpath, newpath, noreplace, &FsCreds::root())
+    }
+
+    pub fn rename_with_flags_as<'a>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        oldpath: &str,
+        newpath: &str,
+        noreplace: bool,
+        creds: &FsCreds,
+    ) -> Result<(), FsError> {
         let cwd = cwd.into();
-        self.rename_at(cwd, oldpath, cwd, newpath, noreplace)
+        self.rename_at_as(cwd, oldpath, cwd, newpath, noreplace, creds)
     }
 
     pub fn rename_at<'a, 'b>(
@@ -1817,11 +2323,30 @@ impl Vfs {
         newpath: &str,
         noreplace: bool,
     ) -> Result<(), FsError> {
+        self.rename_at_as(
+            old_base,
+            oldpath,
+            new_base,
+            newpath,
+            noreplace,
+            &FsCreds::root(),
+        )
+    }
+
+    pub fn rename_at_as<'a, 'b>(
+        &self,
+        old_base: impl Into<PathBase<'a>>,
+        oldpath: &str,
+        new_base: impl Into<PathBase<'b>>,
+        newpath: &str,
+        noreplace: bool,
+        creds: &FsCreds,
+    ) -> Result<(), FsError> {
         let old_base = old_base.into();
         let new_base = new_base.into();
         let _op = self.lock_paths([old_base, new_base]);
-        let (old_parent, old_name) = self.resolve_parent_and_name(old_base, oldpath)?;
-        let (new_parent, new_name) = self.resolve_parent_and_name(new_base, newpath)?;
+        let (old_parent, old_name) = self.resolve_parent_and_name(old_base, oldpath, creds)?;
+        let (new_parent, new_name) = self.resolve_parent_and_name(new_base, newpath, creds)?;
         let old_ns = old_parent.mount.active_namespace();
         let new_ns = new_parent.mount.active_namespace();
         if old_ns.as_ref().is_some_and(|ns| {
@@ -1870,6 +2395,16 @@ impl Vfs {
             return Err(FsError::AlreadyExists);
         }
         old_parent.mount.check_writable()?;
+        new_parent.mount.check_writable()?;
+        creds.check_access(&old_parent.meta, MAY_WRITE | MAY_EXEC)?;
+        creds.check_access(&new_parent.meta, MAY_WRITE | MAY_EXEC)?;
+        check_sticky(&old_parent.meta, &old_meta, creds)?;
+        if let Some(ref victim) = new_meta {
+            check_sticky(&new_parent.meta, victim, creds)?;
+        }
+        if old_meta.kind == NodeKind::Directory && old_parent.meta.ino != new_parent.meta.ino {
+            creds.check_access(&old_meta, MAY_WRITE)?;
+        }
         let replaced = old_parent.mount.fs.rename(
             old_parent.meta.ino,
             &old_name,
@@ -1919,6 +2454,7 @@ impl Vfs {
             mount,
             meta,
             parent_ino: None,
+            parent_meta: None,
             abs_path: "/".into(),
         };
         self.ns.enter_topmost_mount(&mut root)?;
@@ -1926,6 +2462,8 @@ impl Vfs {
     }
 
     fn step_dotdot(&self, cur: &mut ResolvedNode) -> Result<(), FsError> {
+        cur.parent_ino = None;
+        cur.parent_meta = None;
         while cur.meta.ino == cur.mount.root_ino {
             let Some(ns) = cur.mount.active_namespace() else {
                 return Ok(());
@@ -1967,8 +2505,9 @@ impl Vfs {
         cwd: impl Into<PathBase<'a>>,
         path: &str,
         follow_last: bool,
+        creds: &FsCreds,
     ) -> Result<ResolvedNode, FsError> {
-        match self.walk_path(cwd.into(), path, follow_last)? {
+        match self.walk_path(cwd.into(), path, follow_last, creds)? {
             WalkOutcome::Found(node) => Ok(node),
             WalkOutcome::MissingLeaf { .. } => Err(FsError::NotFound),
         }
@@ -1980,6 +2519,7 @@ impl Vfs {
         base: PathBase<'_>,
         path: &str,
         follow_last: bool,
+        creds: &FsCreds,
     ) -> Result<WalkOutcome, FsError> {
         if path.is_empty() {
             return Err(FsError::NotFound);
@@ -2009,6 +2549,7 @@ impl Vfs {
                     mount: dir.mount.clone(),
                     meta: dir.stat()?,
                     parent_ino: None,
+                    parent_meta: None,
                     abs_path: dir.path_hint_in(&self.ns),
                 }
             }
@@ -2022,22 +2563,16 @@ impl Vfs {
 
         while let Some(comp) = queue.pop_front() {
             let is_last = queue.is_empty();
+            if cur.meta.kind != NodeKind::Directory {
+                return Err(FsError::NotADirectory);
+            }
+            creds.check_access(&cur.meta, MAY_EXEC)?;
             if comp == "." {
-                if cur.meta.kind != NodeKind::Directory {
-                    return Err(FsError::NotADirectory);
-                }
                 continue;
             }
             if comp == ".." {
-                if cur.meta.kind != NodeKind::Directory {
-                    return Err(FsError::NotADirectory);
-                }
                 self.step_dotdot(&mut cur)?;
                 continue;
-            }
-
-            if cur.meta.kind != NodeKind::Directory {
-                return Err(FsError::NotADirectory);
             }
 
             let candidate_abs = child_abs_path(&cur.abs_path, &comp);
@@ -2089,6 +2624,7 @@ impl Vfs {
                         }
                     } else {
                         cur.parent_ino = Some(cur.meta.ino);
+                        cur.parent_meta = Some(cur.meta);
                         cur.meta = next_meta;
                         if let Some(ns) = ns {
                             ns.enter_topmost_mount(&mut cur)?;
@@ -2107,15 +2643,16 @@ impl Vfs {
     }
 
     /// 创建目录项时，已存在的末级链接占用该名字。只有 mkdir 能在尾斜杠下创建新名字。
-    fn vacant_entry<'a>(
+    fn vacant_entry_as<'a>(
         &self,
         cwd: impl Into<PathBase<'a>>,
         path: &str,
         directory: bool,
+        creds: &FsCreds,
     ) -> Result<(ResolvedNode, String), FsError> {
         let trimmed = path.trim_end_matches('/');
         let lookup = if trimmed.is_empty() { path } else { trimmed };
-        match self.walk_path(cwd.into(), lookup, false)? {
+        match self.walk_path(cwd.into(), lookup, false, creds)? {
             WalkOutcome::Found(_) => Err(FsError::AlreadyExists),
             WalkOutcome::MissingLeaf { .. } if !directory && path.ends_with('/') => {
                 Err(FsError::NotFound)
@@ -2129,6 +2666,7 @@ impl Vfs {
         &self,
         cwd: impl Into<PathBase<'a>>,
         path: &str,
+        creds: &FsCreds,
     ) -> Result<(ResolvedNode, String), FsError> {
         if path.is_empty() {
             return Err(FsError::NotFound);
@@ -2145,11 +2683,37 @@ impl Vfs {
         if name.is_empty() || name == "." || name == ".." {
             return Err(FsError::InvalidInput);
         }
-        let parent = self.resolve_existing(cwd, parent_spec, true)?;
+        let parent = self.resolve_existing(cwd, parent_spec, true, creds)?;
         if parent.meta.kind != NodeKind::Directory {
             return Err(FsError::NotADirectory);
         }
         Ok((parent, name.to_string()))
+    }
+}
+
+fn init_child_owner(
+    mount: &Mount,
+    meta: Metadata,
+    uid: u32,
+    gid: u32,
+) -> Result<Metadata, FsError> {
+    if uid == 0 && gid == 0 {
+        return Ok(meta);
+    }
+    // FAT32 等后端不提供每个 inode 的属主。
+    let _ = mount.fs.init_owner(meta.ino, uid, gid);
+    mount.fs.stat(meta.ino)
+}
+
+fn check_sticky(parent: &Metadata, victim: &Metadata, creds: &FsCreds) -> Result<(), FsError> {
+    if parent.mode & 0o1000 != 0
+        && creds.uid != 0
+        && creds.uid != parent.uid
+        && creds.uid != victim.uid
+    {
+        Err(FsError::NotPermitted)
+    } else {
+        Ok(())
     }
 }
 

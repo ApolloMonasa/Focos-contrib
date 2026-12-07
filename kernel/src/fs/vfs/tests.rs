@@ -9,7 +9,8 @@ use crate::fs::error::FsError;
 use crate::fs::ext4::Ext4Fs;
 use crate::fs::fat32::Fat32Fs;
 use crate::fs::vfs::{
-    DevFs, Ext4Filesystem, Fat32Filesystem, FdTable, NullConsole, OpenFlags, SeekFrom, Vfs,
+    DevFs, Ext4Filesystem, Fat32Filesystem, FdTable, FileTime, FsCreds, MAY_EXEC, MAY_READ,
+    MAY_WRITE, NullConsole, OpenFlags, SeekFrom, Vfs,
 };
 
 struct VecDisk(Vec<u8>);
@@ -914,4 +915,421 @@ fn proc_formats_task_status_and_stat() {
     assert!(read("/proc/43/status").contains("\nGroups:\t \n"));
     assert!(read("/proc/self/stat").starts_with("42 (worker) S 3 "));
     assert!(read("/proc/42/stat").starts_with("42 (worker) S 3 "));
+}
+
+fn fs_creds(uid: u32, gid: u32, groups: &[u32]) -> FsCreds {
+    FsCreds {
+        uid,
+        gid,
+        groups: Arc::from(groups),
+    }
+}
+
+#[test]
+fn dac_selects_one_permission_triad_and_checks_directory_search() {
+    let vfs = Vfs::new(tmpfs(1));
+    let owner = fs_creds(100, 500, &[]);
+    let member = fs_creds(200, 600, &[500]);
+    let primary_member = fs_creds(200, 500, &[]);
+    let other = fs_creds(300, 600, &[]);
+    let denied = FsError::PermissionDenied;
+
+    vfs.mkdir("/", "/dir", 0o070).unwrap();
+    vfs.init_owner("/", "/dir", true, 100, 500).unwrap();
+    vfs.open("/", "/dir/file", OpenFlags::CREAT, 0o076).unwrap();
+    vfs.init_owner("/", "/dir/file", true, 100, 500).unwrap();
+    vfs.symlink("/", "/dir/file", "/link").unwrap();
+
+    let file = vfs.stat("/", "/dir/file", true).unwrap();
+    let full_access = MAY_READ | MAY_WRITE | MAY_EXEC;
+    assert_eq!(owner.check_access(&file, 0), Ok(()));
+    for mask in [MAY_READ, MAY_WRITE, MAY_EXEC] {
+        assert_eq!(owner.check_access(&file, mask), Err(denied));
+    }
+    assert_eq!(member.check_access(&file, full_access), Ok(()));
+    assert_eq!(primary_member.check_access(&file, full_access), Ok(()));
+    assert_eq!(other.check_access(&file, MAY_READ | MAY_WRITE), Ok(()));
+    assert_eq!(other.check_access(&file, MAY_EXEC), Err(denied));
+
+    assert!(vfs.stat_as("/", "/dir", true, &owner).is_ok());
+    assert_eq!(vfs.read_dir_as("/", "/dir", &owner).err(), Some(denied));
+    assert!(vfs.read_dir_as("/", "/dir", &member).is_ok());
+    for path in ["/dir/file", "/dir/.", "/dir/..", "/link"] {
+        assert_eq!(vfs.stat_as("/", path, true, &owner), Err(denied), "{path}");
+        assert!(vfs.stat_as("/", path, true, &member).is_ok(), "{path}");
+    }
+    let dirfd = vfs.open("/", "/dir", OpenFlags::PATH, 0).unwrap();
+    assert_eq!(vfs.stat_as(&dirfd, "file", true, &owner), Err(denied));
+    for path in ["/dir/file/.", "/dir/file/..", "/dir/file/child"] {
+        assert_eq!(
+            vfs.stat_as("/", path, true, &member),
+            Err(FsError::NotADirectory),
+            "{path}"
+        );
+    }
+
+    vfs.set_mode("/", "/dir", true, 0).unwrap();
+    vfs.set_mode("/", "/dir/file", true, 0o644).unwrap();
+    let root = FsCreds::default();
+    let dir = vfs.stat("/", "/dir", true).unwrap();
+    assert_eq!(root.check_access(&dir, full_access), Ok(()));
+    assert!(vfs.read_dir_as("/", "/dir", &root).is_ok());
+    assert!(vfs.mkdir_as("/", "/dir/child", 0o700, &root).is_ok());
+    assert!(vfs.stat_as("/", "/dir/file", true, &root).is_ok());
+    assert_eq!(
+        vfs.open_exec_as("/", "/dir/file", &root).err(),
+        Some(denied)
+    );
+}
+
+#[test]
+fn execute_only_files_and_directories_need_no_read_access() {
+    let vfs = Vfs::new(tmpfs(1));
+    let user = fs_creds(100, 100, &[]);
+    let denied = FsError::PermissionDenied;
+    vfs.mkdir("/", "/search", 0o111).unwrap();
+    let file = vfs
+        .open(
+            "/",
+            "/search/program",
+            OpenFlags::CREAT | OpenFlags::WRONLY,
+            0o111,
+        )
+        .unwrap();
+    file.write(b"program").unwrap();
+    let exe = vfs.open_exec_as("/", "/search/program", &user).unwrap();
+    let mut bytes = [0; 7];
+    assert_eq!(exe.read(&mut bytes).unwrap(), bytes.len());
+    assert_eq!(&bytes, b"program");
+    assert_eq!(
+        vfs.open_as("/", "/search/program", OpenFlags::RDONLY, 0, &user)
+            .err(),
+        Some(denied)
+    );
+    assert_eq!(vfs.open_exec_as("/", "/search", &user).err(), Some(denied));
+
+    let dir = vfs
+        .open_as(
+            "/",
+            "/search",
+            OpenFlags::PATH | OpenFlags::DIRECTORY,
+            0,
+            &user,
+        )
+        .unwrap();
+    let meta = dir.stat().unwrap();
+    assert_eq!(user.check_access(&meta, MAY_EXEC), Ok(()));
+    assert_eq!(
+        vfs.open_as("/", "/search", OpenFlags::DIRECTORY, 0, &user)
+            .err(),
+        Some(denied)
+    );
+    vfs.set_mode("/", "/search", true, 0o666).unwrap();
+    let meta = dir.stat().unwrap();
+    assert_eq!(user.check_access(&meta, MAY_EXEC), Err(denied));
+    assert_eq!(FsCreds::root().check_access(&meta, MAY_EXEC), Ok(()));
+}
+
+#[test]
+fn sticky_directory_protects_unlink_rmdir_and_both_rename_entries() {
+    const DIR_OWNER: u32 = 100;
+    const VICTIM_OWNER: u32 = 200;
+    for uid in [300, VICTIM_OWNER, DIR_OWNER, 0] {
+        let vfs = Vfs::new(tmpfs(1));
+        let actor = fs_creds(uid, 0, &[]);
+        vfs.mkdir("/", "/sticky", 0o1777).unwrap();
+        vfs.init_owner("/", "/sticky", true, DIR_OWNER, 0).unwrap();
+        vfs.mkdir("/", "/free", 0o777).unwrap();
+        vfs.mkdir("/", "/sticky/dir", 0o777).unwrap();
+        vfs.init_owner("/", "/sticky/dir", true, VICTIM_OWNER, 0)
+            .unwrap();
+        for path in ["/sticky/unlink", "/sticky/source", "/sticky/dest"] {
+            vfs.open("/", path, OpenFlags::CREAT, 0o666).unwrap();
+            vfs.init_owner("/", path, true, VICTIM_OWNER, 0).unwrap();
+        }
+        vfs.open_as("/", "/free/source", OpenFlags::CREAT, 0o666, &actor)
+            .unwrap();
+
+        let expected = if uid == 300 {
+            Err(FsError::NotPermitted)
+        } else {
+            Ok(())
+        };
+        assert_eq!(
+            vfs.unlink_as("/", "/sticky/unlink", &actor),
+            expected,
+            "uid {uid}"
+        );
+        assert_eq!(
+            vfs.rmdir_as("/", "/sticky/dir", &actor),
+            expected,
+            "uid {uid}"
+        );
+        assert_eq!(
+            vfs.rename_at_as("/", "/sticky/source", "/", "/free/moved", false, &actor),
+            expected,
+            "source, uid {uid}"
+        );
+        assert_eq!(
+            vfs.rename_at_as("/", "/free/source", "/", "/sticky/dest", false, &actor),
+            expected,
+            "destination, uid {uid}"
+        );
+        assert_eq!(
+            vfs.unlink_as("/", "/sticky/missing", &actor),
+            Err(FsError::NotFound)
+        );
+    }
+    assert_eq!(FsError::NotPermitted.to_errno(), 1);
+}
+
+#[test]
+fn sgid_directory_inherits_group_and_preserves_sgid_for_eligible_creators() {
+    let vfs = Vfs::new(tmpfs(1));
+    let outside_group = fs_creds(100, 600, &[]);
+    let supplementary_member = fs_creds(200, 600, &[500]);
+    let primary_member = fs_creds(300, 500, &[]);
+    let root = FsCreds::root();
+    vfs.mkdir("/", "/shared", 0o2775).unwrap();
+    vfs.init_owner("/", "/shared", true, outside_group.uid, 500)
+        .unwrap();
+    let dir = vfs
+        .mkdir_as("/", "/shared/dir", 0o755, &outside_group)
+        .unwrap();
+    assert_eq!((dir.uid, dir.gid, dir.mode & 0o7777), (100, 500, 0o2755));
+    let link = vfs
+        .symlink_as("/", "/shared/dir", "/shared/link", &outside_group)
+        .unwrap();
+    assert_eq!((link.uid, link.gid), (100, 500));
+
+    for (path, creds, expected_mode) in [
+        ("/shared/outside", &outside_group, 0o0644),
+        ("/shared/supplementary", &supplementary_member, 0o2644),
+        ("/shared/primary", &primary_member, 0o2644),
+        ("/shared/root", &root, 0o2644),
+    ] {
+        let file = vfs
+            .open_as("/", path, OpenFlags::CREAT | OpenFlags::RDWR, 0o2644, creds)
+            .unwrap()
+            .stat()
+            .unwrap();
+        assert_eq!(
+            (file.uid, file.gid, file.mode & 0o7777),
+            (creds.uid, 500, expected_mode),
+            "{path}"
+        );
+        assert_eq!(vfs.stat("/", path, true), Ok(file));
+    }
+}
+
+#[test]
+fn protected_regular_blocks_foreign_files_only_for_creat_in_world_writable_sticky_dirs() {
+    let vfs = Vfs::new(tmpfs(1));
+    let owner = fs_creds(100, 500, &[]);
+    let caller = fs_creds(200, 500, &[]);
+    let foreign = fs_creds(300, 500, &[]);
+    let root = FsCreds::root();
+    for (dir, mode) in [("/sticky", 0o1777), ("/plain", 0o777), ("/group", 0o1775)] {
+        vfs.mkdir("/", dir, mode).unwrap();
+        vfs.init_owner("/", dir, true, owner.uid, 500).unwrap();
+    }
+    for (path, creds) in [
+        ("/sticky/foreign", &foreign),
+        ("/sticky/own", &caller),
+        ("/sticky/dir-owner", &owner),
+        ("/plain/foreign", &foreign),
+        ("/group/foreign", &foreign),
+    ] {
+        vfs.open_as("/", path, OpenFlags::CREAT, 0o666, creds)
+            .unwrap();
+    }
+    vfs.symlink("/", "/sticky/foreign", "/foreign-alias")
+        .unwrap();
+    // A file bind uses the mounted file's owner and the host directory's sticky bits.
+    vfs.bind_mount("/", "/plain/foreign", "/sticky/own", false)
+        .unwrap();
+    let creat = OpenFlags::CREAT;
+    for creds in [&caller, &root] {
+        for path in ["/sticky/foreign", "/foreign-alias", "/sticky/own"] {
+            for access in [OpenFlags::RDONLY, OpenFlags::WRONLY] {
+                assert_eq!(
+                    vfs.open_as("/", path, creat | access, 0, creds).err(),
+                    Some(FsError::PermissionDenied),
+                    "{path}, uid {}",
+                    creds.uid
+                );
+            }
+            assert_eq!(
+                vfs.open_as("/", path, creat | OpenFlags::EXCL, 0, creds)
+                    .err(),
+                Some(FsError::AlreadyExists)
+            );
+        }
+        for (path, flags) in [
+            ("/sticky/foreign", OpenFlags::PATH | creat),
+            ("/sticky/foreign", OpenFlags::WRONLY),
+            ("/sticky/dir-owner", creat),
+            ("/plain/foreign", creat),
+            ("/group/foreign", creat),
+        ] {
+            assert!(vfs.open_as("/", path, flags, 0, creds).is_ok(), "{path}");
+        }
+    }
+    vfs.umount_existing("/", "/sticky/own", false).unwrap();
+    assert!(vfs.open_as("/", "/sticky/own", creat, 0, &caller).is_ok());
+}
+
+#[test]
+fn dac_existing_open_creation_and_directory_moves_check_the_relevant_inode() {
+    let vfs = Vfs::new(tmpfs(1));
+    let user = fs_creds(100, 100, &[]);
+    let denied = FsError::PermissionDenied;
+
+    vfs.mkdir("/", "/readonly", 0o555).unwrap();
+    vfs.open("/", "/readonly/writable", OpenFlags::CREAT, 0o666)
+        .unwrap();
+    vfs.open("/", "/readonly/readable", OpenFlags::CREAT, 0o644)
+        .unwrap();
+    assert!(
+        vfs.open_as(
+            "/",
+            "/readonly/writable",
+            OpenFlags::CREAT | OpenFlags::WRONLY,
+            0,
+            &user
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        vfs.open_as("/", "/readonly/new", OpenFlags::CREAT, 0, &user)
+            .err(),
+        Some(denied)
+    );
+    assert_eq!(
+        vfs.open_as(
+            "/",
+            "/readonly/readable",
+            OpenFlags::RDONLY | OpenFlags::TRUNC,
+            0,
+            &user
+        )
+        .err(),
+        Some(denied)
+    );
+    assert_eq!(
+        vfs.mkdir_as("/", "/readonly/new", 0o777, &user).err(),
+        Some(denied)
+    );
+    assert_eq!(
+        vfs.symlink_as("/", "/readonly/writable", "/readonly/new", &user)
+            .err(),
+        Some(denied)
+    );
+    assert_eq!(
+        vfs.hard_link_as("/", "/readonly/writable", "/readonly/new", &user)
+            .err(),
+        Some(denied)
+    );
+    assert_eq!(vfs.unlink_as("/", "/readonly/writable", &user), Err(denied));
+
+    vfs.mkdir("/", "/old", 0o777).unwrap();
+    vfs.mkdir("/", "/new", 0o777).unwrap();
+    let file = vfs
+        .open_as(
+            "/",
+            "/old/zero",
+            OpenFlags::CREAT | OpenFlags::RDWR,
+            0,
+            &user,
+        )
+        .unwrap();
+    assert_eq!(file.write(b"ok").unwrap(), 2);
+    assert_eq!(
+        vfs.open_as("/", "/old/zero", OpenFlags::RDONLY, 0, &user)
+            .err(),
+        Some(denied)
+    );
+    vfs.mkdir("/", "/old/child", 0o555).unwrap();
+    vfs.rename_as("/", "/old/child", "/old/renamed", &user)
+        .unwrap();
+    assert_eq!(
+        vfs.rename_as("/", "/old/renamed", "/new/child", &user),
+        Err(denied)
+    );
+    vfs.set_mode("/", "/old/renamed", true, 0o777).unwrap();
+    vfs.rename_as("/", "/old/renamed", "/new/child", &user)
+        .unwrap();
+}
+
+#[test]
+fn timestamps_obey_owner_and_write_permissions_and_readonly_mounts_win_over_dac() {
+    let vfs = Vfs::new(tmpfs(1));
+    let user = fs_creds(100, 100, &[]);
+    vfs.mkdir("/", "/fs", 0o755).unwrap();
+    vfs.mount_existing_with("/", "/fs", None, || Ok(tmpfs(2)))
+        .unwrap();
+    let file = vfs.open("/", "/fs/file", OpenFlags::CREAT, 0o666).unwrap();
+    let now = [FileTime::Now; 2];
+    let explicit = [FileTime::Set(1), FileTime::Omit];
+    assert_eq!(vfs.set_times_as("/", "/fs/file", true, now, &user), Ok(()));
+    assert_eq!(file.set_times_as(now, &user), Ok(()));
+    assert_eq!(
+        vfs.set_times_as("/", "/fs/file", true, explicit, &user),
+        Err(FsError::NotPermitted)
+    );
+    assert_eq!(
+        file.set_times_as(explicit, &user),
+        Err(FsError::NotPermitted)
+    );
+    file.set_mode(0o644).unwrap();
+    assert_eq!(
+        vfs.set_times_as("/", "/fs/file", true, now, &user),
+        Err(FsError::PermissionDenied)
+    );
+    assert_eq!(
+        file.set_times_as(now, &user),
+        Err(FsError::PermissionDenied)
+    );
+    file.init_owner(user.uid, user.gid).unwrap();
+    assert_eq!(file.set_times_as(explicit, &user), Ok(()));
+    let other = fs_creds(200, 200, &[]);
+
+    vfs.mkdir("/", "/bind", 0o755).unwrap();
+    vfs.bind_mount("/", "/fs", "/bind", false).unwrap();
+    for (root, path, missing) in [
+        ("/bind", "/bind/file", "/bind/new"),
+        ("/fs", "/fs/file", "/fs/new"),
+    ] {
+        vfs.remount_mount_flags("/", root, true).unwrap();
+        assert_eq!(
+            vfs.open_as("/", path, OpenFlags::WRONLY, 0, &other).err(),
+            Some(FsError::ReadOnly)
+        );
+        assert_eq!(
+            vfs.open_as("/", missing, OpenFlags::CREAT, 0, &other).err(),
+            Some(FsError::ReadOnly)
+        );
+        assert_eq!(
+            vfs.mkdir_as("/", missing, 0o777, &other).err(),
+            Some(FsError::ReadOnly)
+        );
+        assert_eq!(
+            vfs.symlink_as("/", path, missing, &other).err(),
+            Some(FsError::ReadOnly)
+        );
+        assert_eq!(
+            vfs.hard_link_as("/", path, missing, &other).err(),
+            Some(FsError::ReadOnly)
+        );
+        assert_eq!(vfs.unlink_as("/", path, &other), Err(FsError::ReadOnly));
+        assert_eq!(
+            vfs.rename_as("/", path, missing, &other),
+            Err(FsError::ReadOnly)
+        );
+        assert_eq!(
+            vfs.set_times_as("/", path, true, explicit, &other),
+            Err(FsError::ReadOnly)
+        );
+    }
+    assert_eq!(file.set_times_as(explicit, &other), Err(FsError::ReadOnly));
 }

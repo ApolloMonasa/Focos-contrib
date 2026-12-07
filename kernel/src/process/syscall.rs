@@ -8,8 +8,8 @@ use super::{
 };
 use crate::block::ArcBlockDevice;
 use crate::fs::{
-    Ext4Filesystem, Ext4Fs, Fat32Filesystem, Fat32Fs, FsError, Metadata, NodeKind, OpenFlags,
-    PathBase, SeekFrom, TmpFs,
+    Ext4Filesystem, Ext4Fs, Fat32Filesystem, Fat32Fs, FsCreds, FsError, MAY_EXEC, MAY_WRITE,
+    Metadata, NodeKind, OpenFlags, PathBase, SeekFrom, TmpFs,
 };
 use crate::hal;
 use crate::klog::{
@@ -105,28 +105,24 @@ impl Scheduler {
                 let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
                 volume
                     .vfs
-                    .mkdir(
+                    .mkdir_as(
                         path.base(),
                         &path.name,
                         (c & !task.fs_context.borrow().umask & 0o7777) as u16,
+                        &task.fs_creds(),
                     )
                     .map_err(FsError::to_errno)?;
-                if task.creds.euid != 0 || task.creds.egid != 0 {
-                    let _ = volume.vfs.init_owner(
-                        path.base(),
-                        &path.name,
-                        false,
-                        task.creds.euid,
-                        task.creds.egid,
-                    );
-                }
                 0
             }
             nr::UNLINKAT => {
                 let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
                 match c {
-                    0 => volume.vfs.unlink(path.base(), &path.name),
-                    0x200 => volume.vfs.rmdir(path.base(), &path.name),
+                    0 => volume
+                        .vfs
+                        .unlink_as(path.base(), &path.name, &task.fs_creds()),
+                    0x200 => volume
+                        .vfs
+                        .rmdir_as(path.base(), &path.name, &task.fs_creds()),
                     _ => return Err(EINVAL),
                 }
                 .map_err(FsError::to_errno)?;
@@ -145,18 +141,26 @@ impl Scheduler {
                 let to = task.path(c, &mem.string(d, 4096)?)?;
                 let vfs = &volume.vfs;
                 if number == nr::LINKAT {
-                    vfs.link_at_bases(
+                    vfs.link_at_bases_as(
                         from.base(),
                         &from.name,
                         to.base(),
                         &to.name,
                         e & AT_SYMLINK_FOLLOW != 0,
+                        &task.fs_creds(),
                     )
                     .map_err(FsError::to_errno)?;
                 } else {
                     let noreplace = number == nr::RENAMEAT2 && e & 1 != 0;
-                    vfs.rename_at(from.base(), &from.name, to.base(), &to.name, noreplace)
-                        .map_err(FsError::to_errno)?;
+                    vfs.rename_at_as(
+                        from.base(),
+                        &from.name,
+                        to.base(),
+                        &to.name,
+                        noreplace,
+                        &task.fs_creds(),
+                    )
+                    .map_err(FsError::to_errno)?;
                 }
                 0
             }
@@ -166,17 +170,8 @@ impl Scheduler {
                 let name = task.path(b, &mem.string(c, 4096)?)?;
                 volume
                     .vfs
-                    .symlink(name.base(), &target, &name.name)
+                    .symlink_as(name.base(), &target, &name.name, &task.fs_creds())
                     .map_err(FsError::to_errno)?;
-                if task.creds.euid != 0 || task.creds.egid != 0 {
-                    let _ = volume.vfs.init_owner(
-                        name.base(),
-                        &name.name,
-                        false,
-                        task.creds.euid,
-                        task.creds.egid,
-                    );
-                }
                 0
             }
             nr::READLINKAT => {
@@ -208,7 +203,7 @@ impl Scheduler {
                     } else {
                         volume
                             .vfs
-                            .readlink(path.base(), &path.name)
+                            .readlink_as(path.base(), &path.name, &task.fs_creds())
                             .map_err(FsError::to_errno)?
                     }
                 };
@@ -256,7 +251,12 @@ impl Scheduler {
                 }
                 let target = task.path(-100isize as usize, &target)?;
                 task.vfs()
-                    .umount_existing(target.base(), &target.name, b & UMOUNT_NOFOLLOW != 0)
+                    .umount_existing_as(
+                        target.base(),
+                        &target.name,
+                        b & UMOUNT_NOFOLLOW != 0,
+                        &task.fs_creds(),
+                    )
                     .map_err(FsError::to_errno)?;
                 0
             }
@@ -272,7 +272,7 @@ impl Scheduler {
                         task.path((-100isize) as usize, &task.memory.borrow().string(a, 4096)?)?;
                     volume
                         .vfs
-                        .stats(path.base(), &path.name)
+                        .stats_as(path.base(), &path.name, &task.fs_creds())
                         .map_err(FsError::to_errno)?
                 };
                 let words = [
@@ -305,7 +305,13 @@ impl Scheduler {
                     return Err(EINVAL);
                 }
                 let path = task.path(-100isize as usize, &task.memory.borrow().string(a, 4096)?)?;
-                let node = volume.open_at(path.base(), &path.name, OpenFlags::WRONLY, 0)?;
+                let node = volume.open_at_as(
+                    path.base(),
+                    &path.name,
+                    OpenFlags::WRONLY,
+                    0,
+                    &task.fs_creds(),
+                )?;
                 node.truncate(b as u64).map_err(FsError::to_errno)?;
                 task.files.mappings.truncated(&node, b as u64);
                 0
@@ -348,8 +354,12 @@ impl Scheduler {
             nr::FCHMODAT => {
                 // Linux fchmodat(dirfd, pathname, mode) 仅取 3 个参数，不含 flags。
                 let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
-                let meta = volume.info_at(path.base(), &path.name, true)?;
-                if volume.read_only_with_follow(path.base(), &path.name, true)? {
+                let meta = volume.info_at_as(path.base(), &path.name, true, &task.fs_creds())?;
+                if volume
+                    .vfs
+                    .read_only_with_follow_as(path.base(), &path.name, true, &task.fs_creds())
+                    .map_err(FsError::to_errno)?
+                {
                     return Err(EROFS);
                 }
                 let mut mode = c as u16;
@@ -363,7 +373,7 @@ impl Scheduler {
                 }
                 volume
                     .vfs
-                    .set_mode(path.base(), &path.name, true, mode)
+                    .set_mode_as(path.base(), &path.name, true, mode, &task.fs_creds())
                     .map_err(FsError::to_errno)?;
                 0
             }
@@ -373,8 +383,12 @@ impl Scheduler {
                 }
                 let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
                 let follow = d & 0x100 == 0;
-                let meta = volume.info_at(path.base(), &path.name, follow)?;
-                if volume.read_only_with_follow(path.base(), &path.name, follow)? {
+                let meta = volume.info_at_as(path.base(), &path.name, follow, &task.fs_creds())?;
+                if volume
+                    .vfs
+                    .read_only_with_follow_as(path.base(), &path.name, follow, &task.fs_creds())
+                    .map_err(FsError::to_errno)?
+                {
                     return Err(EROFS);
                 }
                 let mut mode = c as u16;
@@ -388,7 +402,7 @@ impl Scheduler {
                 }
                 volume
                     .vfs
-                    .set_mode(path.base(), &path.name, follow, mode)
+                    .set_mode_as(path.base(), &path.name, follow, mode, &task.fs_creds())
                     .map_err(FsError::to_errno)?;
                 0
             }
@@ -430,14 +444,19 @@ impl Scheduler {
                 } else {
                     let path = task.path(a, &raw)?;
                     let follow = e & 0x100 == 0;
-                    let meta = volume.info_at(path.base(), &path.name, follow)?;
-                    if volume.read_only_with_follow(path.base(), &path.name, follow)? {
+                    let meta =
+                        volume.info_at_as(path.base(), &path.name, follow, &task.fs_creds())?;
+                    if volume
+                        .vfs
+                        .read_only_with_follow_as(path.base(), &path.name, follow, &task.fs_creds())
+                        .map_err(FsError::to_errno)?
+                    {
                         return Err(EROFS);
                     }
                     check_chown_perm(task, &meta, uid, gid)?;
                     volume
                         .vfs
-                        .set_owner(path.base(), &path.name, follow, uid, gid)
+                        .set_owner_as(path.base(), &path.name, follow, uid, gid, &task.fs_creds())
                         .map_err(FsError::to_errno)?;
                 }
                 0
@@ -535,28 +554,41 @@ impl Scheduler {
                 }
                 let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
                 let follow = !(number == nr::FACCESSAT2 && d & 0x100 != 0);
-                let info = volume.info_at(path.base(), &path.name, follow)?;
-                if c & 2 != 0
+                let info = volume.info_at_as(path.base(), &path.name, follow, &task.fs_creds())?;
+                if c & usize::from(MAY_WRITE) != 0
                     && !matches!(info.kind, NodeKind::CharDevice | NodeKind::BlockDevice)
-                    && volume.read_only_with_follow(path.base(), &path.name, follow)?
+                    && volume
+                        .vfs
+                        .read_only_with_follow_as(path.base(), &path.name, follow, &task.fs_creds())
+                        .map_err(FsError::to_errno)?
                 {
                     return Err(EROFS);
                 }
                 let use_eff = number == nr::FACCESSAT2 && d & 0x200 != 0;
-                let (uid, gid) = if use_eff {
-                    (task.creds.euid, task.creds.egid)
+                let creds = if use_eff {
+                    task.fs_creds()
                 } else {
-                    (task.creds.uid, task.creds.gid)
+                    task.real_fs_creds()
                 };
-                check_access(&info, uid, gid, c)?;
+                creds
+                    .check_access(&info, (c & 7) as u8)
+                    .map_err(FsError::to_errno)?;
                 0
             }
             nr::CHDIR => {
                 let path =
                     task.path((-100isize) as usize, &task.memory.borrow().string(a, 4096)?)?;
-                let dir = volume.open_at(path.base(), &path.name, OpenFlags::DIRECTORY, 0)?;
+                let dir = volume.open_at_as(
+                    path.base(),
+                    &path.name,
+                    OpenFlags::PATH | OpenFlags::DIRECTORY,
+                    0,
+                    &task.fs_creds(),
+                )?;
                 let meta = dir.stat().map_err(FsError::to_errno)?;
-                check_access(&meta, task.creds.euid, task.creds.egid, 1)?;
+                task.fs_creds()
+                    .check_access(&meta, MAY_EXEC)
+                    .map_err(FsError::to_errno)?;
                 task.fs_context.borrow_mut().cwd = dir;
                 0
             }
@@ -567,7 +599,9 @@ impl Scheduler {
                     return Err(ENOTDIR);
                 }
                 let meta = dir.stat().map_err(FsError::to_errno)?;
-                check_access(&meta, task.creds.euid, task.creds.egid, 1)?;
+                task.fs_creds()
+                    .check_access(&meta, MAY_EXEC)
+                    .map_err(FsError::to_errno)?;
                 task.fs_context.borrow_mut().cwd = dir.clone();
                 0
             }
@@ -580,26 +614,15 @@ impl Scheduler {
                 } else {
                     volume
                 };
-                let creating = c & 0x40 != 0
-                    && c & super::fd::O_PATH == 0
-                    && (task.creds.euid != 0 || task.creds.egid != 0)
-                    && volume
-                        .info_at(path.base(), &path.name, c & 0x20000 == 0)
-                        .is_err();
-                let fd = task.fds.open(
+                let creds = task.fs_creds();
+                task.fds.open_as(
                     &volume,
                     path.base(),
                     &path.name,
                     c,
                     d & !task.fs_context.borrow().umask,
-                )?;
-                if creating
-                    && let Ok(file) = task.fds.get(fd)
-                    && let Ok(node) = file.node()
-                {
-                    let _ = node.init_owner(task.creds.euid, task.creds.egid);
-                }
-                fd
+                    &creds,
+                )?
             }
             nr::CLOSE => {
                 if let Ok(file) = task.fds.get(a)
@@ -1554,9 +1577,14 @@ impl Scheduler {
                 let id = NEXT_MEMFD.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 let path = alloc::format!("/dev/shm/.memfd-{id}");
                 let open_flags = 2 | 0x40 | 0x80 | if b & MFD_CLOEXEC != 0 { 0x80000 } else { 0 };
-                let fd = task
-                    .fds
-                    .open(&volume, PathBase::Root, &path, open_flags, 0o600)?;
+                let fd = task.fds.open_as(
+                    &volume,
+                    PathBase::Root,
+                    &path,
+                    open_flags,
+                    0o600,
+                    &FsCreds::root(),
+                )?;
                 let _ = volume.vfs.unlink(PathBase::Root, &path);
                 fd
             }
@@ -1684,10 +1712,17 @@ impl Scheduler {
                     ctime: 0,
                 })
             } else {
-                target.volume().info(&target.exe_path)
+                target
+                    .volume()
+                    .info_at_as(PathBase::Root, &target.exe_path, true, &task.fs_creds())
             };
         }
-        volume.info_at(path.base(), &path.name, flags & NOFOLLOW == 0)
+        volume.info_at_as(
+            path.base(),
+            &path.name,
+            flags & NOFOLLOW == 0,
+            &task.fs_creds(),
+        )
     }
 
     fn set_group(&mut self, task: &mut Task, pid: usize, pgid: usize) -> Result<()> {
@@ -2175,7 +2210,7 @@ fn set_file_times(
             .fds
             .get(dirfd)?
             .node()?
-            .set_times(times)
+            .set_times_as(times, &task.fs_creds())
             .map_err(FsError::to_errno);
     }
     let path = mem.string(path_ptr, 4096)?;
@@ -2185,12 +2220,20 @@ fn set_file_times(
         } else {
             task.fds.get(dirfd)?.node()?.clone()
         };
-        return node.set_times(times).map_err(FsError::to_errno);
+        return node
+            .set_times_as(times, &task.fs_creds())
+            .map_err(FsError::to_errno);
     }
     let path = task.path(dirfd, &path)?;
     volume
         .vfs
-        .set_times(path.base(), &path.name, flags & NOFOLLOW == 0, times)
+        .set_times_as(
+            path.base(),
+            &path.name,
+            flags & NOFOLLOW == 0,
+            times,
+            &task.fs_creds(),
+        )
         .map_err(FsError::to_errno)
 }
 
@@ -2313,6 +2356,9 @@ fn statx(task: &Task, address: usize, m: Metadata) -> Result<()> {
 
 fn getdents(task: &Task, fd: usize, address: usize, count: usize) -> Result<usize> {
     let fd = task.fds.get(fd)?;
+    if fd.is_path_only() {
+        return Err(EBADF);
+    }
     let open = fd.node().map_err(|_| ENOTDIR)?;
     let entries = open
         .read_dir_in(&task.mount_ns)
@@ -2451,6 +2497,7 @@ fn mount_fs(
     }
 
     let vfs = task.vfs();
+    let creds = task.fs_creds();
     let want_ro = flags & MS_RDONLY != 0;
     let nosuid = flags & MS_NOSUID != 0;
     if operation != 0 {
@@ -2459,7 +2506,7 @@ fn mount_fs(
         }
         let target = task.path(-100isize as usize, &target_raw)?;
         return match operation {
-            MS_PRIVATE => vfs.check_private_mount(target.base(), &target.name),
+            MS_PRIVATE => vfs.check_private_mount_as(target.base(), &target.name, &creds),
             MS_BIND => {
                 if source_ptr == 0 {
                     return Err(EINVAL);
@@ -2475,9 +2522,21 @@ fn mount_fs(
                 } else {
                     source.base()
                 };
-                vfs.bind_mount(base, &source.name, &target.name, flags & MS_REC != 0)
+                vfs.bind_mount_as(
+                    base,
+                    &source.name,
+                    &target.name,
+                    flags & MS_REC != 0,
+                    &creds,
+                )
             }
-            _ => vfs.remount_mount_flags_with_nosuid(target.base(), &target.name, want_ro, nosuid),
+            _ => vfs.remount_mount_flags_with_nosuid_as(
+                target.base(),
+                &target.name,
+                want_ro,
+                nosuid,
+                &creds,
+            ),
         }
         .map_err(FsError::to_errno);
     }
@@ -2514,18 +2573,19 @@ fn mount_fs(
         static NEXT_TMPFS_DEV: core::sync::atomic::AtomicU64 =
             core::sync::atomic::AtomicU64::new(20);
         let dev = NEXT_TMPFS_DEV.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        return vfs.mount_existing_with_flags(
+        return vfs.mount_existing_with_flags_as(
             target.base(),
             &target.name,
             None,
             want_ro,
             nosuid,
             || Ok(Arc::new(TmpFs::with_clock(dev, clock))),
+            &creds,
         );
     }
     let source = task.path(-100isize as usize, &source_raw)?;
     let blk = vfs
-        .open_block_device(source.base(), &source.name)
+        .open_block_device_as(source.base(), &source.name, &creds)
         .map_err(FsError::to_errno)?;
     if !want_ro && blk.read_only() {
         return Err(EROFS);
@@ -2537,7 +2597,7 @@ fn mount_fs(
         FsError::Corrupted | FsError::InvalidInput | FsError::Unsupported => EINVAL,
         other => other.to_errno(),
     };
-    vfs.mount_existing_with_flags(
+    vfs.mount_existing_with_flags_as(
         target.base(),
         &target.name,
         Some(dev_key),
@@ -2556,6 +2616,7 @@ fn mount_fs(
             }
             _ => Err(ENODEV),
         },
+        &creds,
     )
 }
 
@@ -2694,39 +2755,6 @@ fn copy_between_fds(
         mem.write(off_out_ptr, &(off as i64).to_le_bytes())?;
     }
     Ok(total)
-}
-
-fn check_access(meta: &Metadata, uid: u32, gid: u32, mode: usize) -> Result<()> {
-    check_access_for_group(meta, uid, gid == meta.gid, mode)
-}
-
-pub(super) fn check_access_for_group(
-    meta: &Metadata,
-    uid: u32,
-    in_group: bool,
-    mode: usize,
-) -> Result<()> {
-    if mode == 0 {
-        return Ok(());
-    }
-    if uid == 0 {
-        if mode & 1 != 0 && meta.kind != NodeKind::Directory && meta.mode & 0o111 == 0 {
-            return Err(EACCES);
-        }
-        return Ok(());
-    }
-    let shift = if uid == meta.uid {
-        6
-    } else if in_group {
-        3
-    } else {
-        0
-    };
-    let perm = usize::from((meta.mode >> shift) & 7);
-    if perm & mode != mode {
-        return Err(EACCES);
-    }
-    Ok(())
 }
 
 fn check_chown_perm(

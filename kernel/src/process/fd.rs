@@ -1,7 +1,8 @@
 //! fork/dup 共享打开文件描述，最后一个管道端关闭后唤醒读写者。
 use super::{BootVolume, error::*};
 use crate::fs::{
-    FdTable, FsError, Metadata, NodeKind, OpenFileDescription, OpenFlags, PathBase, SeekFrom,
+    FdTable, FsCreds, FsError, Metadata, NodeKind, OpenFileDescription, OpenFlags, PathBase,
+    SeekFrom,
 };
 use alloc::{collections::VecDeque, rc::Rc, sync::Arc};
 use core::cell::{Cell, RefCell};
@@ -275,8 +276,9 @@ impl Fds {
             table: Rc::new(RefCell::new(FdTable::new())),
             nofile: Rc::new(Cell::new([FD_LIMIT, FD_LIMIT])),
         };
-        fds.open(fs, PathBase::Root, "/dev/console", 0, 0)?;
-        let out = fds.open(fs, PathBase::Root, "/dev/console", 1, 0)?;
+        let creds = FsCreds::root();
+        fds.open_as(fs, PathBase::Root, "/dev/console", 0, 0, &creds)?;
+        let out = fds.open_as(fs, PathBase::Root, "/dev/console", 1, 0, &creds)?;
         fds.dup_from(out, 2, false)?;
         Ok(fds)
     }
@@ -456,13 +458,14 @@ impl Fds {
             }
         }
     }
-    pub fn open(
+    pub fn open_as(
         &mut self,
         fs: &BootVolume,
         base: PathBase<'_>,
         path: &str,
         flags: usize,
         mode: usize,
+        creds: &FsCreds,
     ) -> Result<usize> {
         let fd = self
             .table
@@ -516,7 +519,7 @@ impl Fds {
                 options |= opt;
             }
         }
-        let node = fs.open_at(base, path, options, mode as u16 & 0o7777)?;
+        let node = fs.open_at_as(base, path, options, mode as u16 & 0o7777, creds)?;
         let (kind, keep) = if path_only {
             (
                 Kind::PathOnly(node),

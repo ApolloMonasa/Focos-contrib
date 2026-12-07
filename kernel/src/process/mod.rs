@@ -15,7 +15,8 @@ mod syscall;
 
 use crate::{
     fs::{
-        FsError, Metadata, MountNamespace, NodeKind, OpenFileDescription, OpenFlags, PathBase, Vfs,
+        FsCreds, FsError, MAY_READ, Metadata, MountNamespace, NodeKind, OpenFileDescription,
+        OpenFlags, PathBase, Vfs,
     },
     hal::{self, Timer, UserContext, UserEvent, UserSignalAction},
     mm,
@@ -107,8 +108,12 @@ pub(super) struct Creds {
 }
 
 impl Creds {
-    pub fn in_group(&self, gid: u32) -> bool {
-        self.egid == gid || self.groups.contains(&gid)
+    fn fs_creds(&self) -> FsCreds {
+        FsCreds {
+            uid: self.euid,
+            gid: self.egid,
+            groups: self.groups.clone(),
+        }
     }
 
     #[allow(dead_code)] // 供后续 VFS 以真实 ID 检查权限。
@@ -128,8 +133,7 @@ impl Creds {
         }
         creds.suid = creds.euid;
         creds.sgid = creds.egid;
-        let readable =
-            syscall::check_access_for_group(meta, creds.euid, creds.in_group(meta.gid), 4).is_ok();
+        let readable = creds.fs_creds().check_access(meta, MAY_READ).is_ok();
         let dumpable = u8::from(creds.euid == creds.uid && creds.egid == creds.gid && readable);
         (creds, dumpable)
     }
@@ -197,6 +201,18 @@ impl SchedEntity for Task {
 }
 
 impl Task {
+    fn fs_creds(&self) -> FsCreds {
+        self.creds.fs_creds()
+    }
+
+    fn real_fs_creds(&self) -> FsCreds {
+        FsCreds {
+            uid: self.creds.uid,
+            gid: self.creds.gid,
+            groups: self.creds.groups.clone(),
+        }
+    }
+
     fn vfs(&self) -> Vfs {
         Vfs::from_namespace(self.mount_ns.clone())
     }
@@ -1473,12 +1489,10 @@ fn load_program(
                 dumpable,
             });
         }
-        syscall::check_access_for_group(
-            &file.info,
-            caller_creds.euid,
-            caller_creds.in_group(file.info.gid),
-            4,
-        )?;
+        caller_creds
+            .fs_creds()
+            .check_access(&file.info, MAY_READ)
+            .map_err(FsError::to_errno)?;
         let end = bytes
             .iter()
             .position(|b| *b == b'\n')

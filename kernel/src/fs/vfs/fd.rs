@@ -13,8 +13,8 @@ use core::sync::atomic::Ordering;
 use spin::Mutex;
 
 use super::{
-    DirEntry, Metadata, Mount, MountAttachment, MountId, MountNamespace, NodeKind, OpenFlags,
-    SeekFrom, SharedVfsCore, parent_inode,
+    DirEntry, FileTime, FsCreds, Metadata, Mount, MountAttachment, MountId, MountNamespace,
+    NodeKind, OpenFlags, SeekFrom, SharedVfsCore, parent_inode,
 };
 use crate::fs::error::FsError;
 
@@ -334,9 +334,13 @@ impl OpenFileDescription {
         self.mount.effective_read_only()
     }
 
-    pub fn set_times(&self, times: [super::FileTime; 2]) -> Result<(), FsError> {
-        self.mount.check_writable()?;
-        self.mount.fs.set_times(self.ino, times)
+    pub fn set_times(&self, times: [FileTime; 2]) -> Result<(), FsError> {
+        self.set_times_as(times, &FsCreds::root())
+    }
+
+    pub fn set_times_as(&self, times: [FileTime; 2], creds: &FsCreds) -> Result<(), FsError> {
+        let _op = self.core.op_lock.lock();
+        self.mount.set_times_as(self.ino, times, creds)
     }
 
     pub fn set_mode(&self, mode: u16) -> Result<(), FsError> {
