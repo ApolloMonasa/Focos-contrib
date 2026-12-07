@@ -447,6 +447,7 @@ pub struct ProcTaskStatus {
     pub uid: [u32; 4],
     pub gid: [u32; 4],
     pub groups: Arc<[u32]>,
+    pub vm_lck_kib: u64,
     pub threads: usize,
 }
 
@@ -465,7 +466,12 @@ impl ProcTaskStatus {
                 write!(text, "{gid} ").unwrap();
             }
         }
-        writeln!(text, "\nThreads:\t{}", self.threads).unwrap();
+        writeln!(
+            text,
+            "\nVmLck:\t{} kB\nThreads:\t{}",
+            self.vm_lck_kib, self.threads
+        )
+        .unwrap();
         text
     }
 
@@ -545,7 +551,7 @@ impl ProcFs {
                 |status| status.render_stat(),
             )),
             PROC_SELF_STATUS_INO => Ok(self.provider.self_status().map_or_else(
-                || "Name:\tfocos\nState:\tR (running)\nTgid:\t1\nPid:\t1\nPPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nGroups:\t \nThreads:\t1\n".into(),
+                || "Name:\tfocos\nState:\tR (running)\nTgid:\t1\nPid:\t1\nPPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nGroups:\t \nVmLck:\t0 kB\nThreads:\t1\n".into(),
                 |status| status.render_status(),
             )),
             ino if (PROC_PID_STAT_BASE + 1..=PROC_PID_STAT_BASE + PROC_PID_LIMIT).contains(&ino) => {
@@ -571,7 +577,7 @@ impl ProcFs {
                     return Err(FsError::NotFound);
                 }
                 Ok(format!(
-                    "Name:\tfocos\nState:\tS (sleeping)\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t1\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nGroups:\t \nThreads:\t1\n"
+                    "Name:\tfocos\nState:\tS (sleeping)\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t1\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nGroups:\t \nVmLck:\t0 kB\nThreads:\t1\n"
                 ))
             }
             _ => Err(FsError::NotFound),
