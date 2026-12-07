@@ -1333,3 +1333,57 @@ fn timestamps_obey_owner_and_write_permissions_and_readonly_mounts_win_over_dac(
     }
     assert_eq!(file.set_times_as(explicit, &other), Err(FsError::ReadOnly));
 }
+
+#[test]
+fn fat32_fixed_ownership_survives_remount() {
+    use crate::block::{ArcBlockDevice, MutexBlockDevice};
+    use crate::fs::vfs::Filesystem;
+
+    let disk = Fat32Fs::format(SparseBlockDevice::new(67_072, 8192)).unwrap();
+    let disk = ArcBlockDevice(Arc::new(MutexBlockDevice::new(disk, false)));
+    let fs = Arc::new(Fat32Filesystem::with_dir_mask(
+        Fat32Fs::mount(disk.clone()).unwrap(),
+        0,
+    ));
+    let vfs = Vfs::new(tmpfs(1));
+    vfs.mkdir("/", "/fat", 0o755).unwrap();
+    vfs.mount("/fat", fs.clone()).unwrap();
+
+    let user = fs_creds(1000, 1000, &[]);
+    let file = vfs
+        .open_as(
+            "/",
+            "/fat/new.txt",
+            OpenFlags::WRONLY | OpenFlags::CREAT,
+            0o644,
+            &user,
+        )
+        .unwrap();
+    vfs.mkdir_as("/", "/fat/subdir", 0o755, &user).unwrap();
+
+    let ino = file.stat().unwrap().ino;
+    assert_eq!(fs.init_owner(ino, 1000, 1000), Ok(()));
+    assert_eq!(fs.set_owner(ino, None, None), Ok(()));
+    assert_eq!(fs.set_owner(ino, Some(0), Some(0)), Ok(()));
+    for (uid, gid) in [(Some(1000), None), (None, Some(1000))] {
+        assert_eq!(fs.set_owner(ino, uid, gid), Err(FsError::NotPermitted));
+    }
+    let check_owners = || {
+        for path in ["/fat/new.txt", "/fat/subdir"] {
+            let stat = vfs.stat("/", path, true).unwrap();
+            assert_eq!((stat.uid, stat.gid), (0, 0));
+        }
+    };
+    check_owners();
+    drop(file);
+    vfs.sync_all().unwrap();
+    vfs.umount("/fat").unwrap();
+    drop(fs);
+
+    let ro = Arc::new(Fat32Filesystem::new(Fat32Fs::mount_readonly(disk).unwrap()));
+    vfs.mount("/fat", ro.clone()).unwrap();
+    check_owners();
+    let ino = vfs.stat("/", "/fat/new.txt", true).unwrap().ino;
+    assert_eq!(ro.set_owner(ino, None, None), Err(FsError::ReadOnly));
+    assert_eq!(ro.init_owner(ino, 1000, 1000), Err(FsError::ReadOnly));
+}

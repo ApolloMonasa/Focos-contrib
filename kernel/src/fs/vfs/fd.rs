@@ -348,9 +348,23 @@ impl OpenFileDescription {
         self.mount.fs.set_mode(self.ino, mode & 0o7777)
     }
 
+    pub fn clear_suid_sgid_if_unprivileged(&self, creds: &FsCreds) -> Result<(), FsError> {
+        self.mount
+            .clear_suid_sgid_if_unprivileged(self.ino, self.kind, creds)
+    }
+
     pub fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), FsError> {
+        self.set_owner_as(uid, gid, &FsCreds::root())
+    }
+
+    pub fn set_owner_as(
+        &self,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        creds: &FsCreds,
+    ) -> Result<(), FsError> {
         self.mount.check_writable()?;
-        self.mount.fs.set_owner(self.ino, uid, gid)
+        self.mount.fs.set_owner_as(self.ino, uid, gid, creds)
     }
 
     pub fn init_owner(&self, uid: u32, gid: u32) -> Result<(), FsError> {

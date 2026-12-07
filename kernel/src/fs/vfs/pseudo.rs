@@ -429,11 +429,13 @@ const PROC_SELF_STAT_INO: u64 = 10;
 const PROC_SELF_STATUS_INO: u64 = 11;
 const PROC_CMDLINE_INO: u64 = 14;
 const PROC_SELF_MOUNTS_INO: u64 = 15;
+const PROC_NGROUPS_MAX_INO: u64 = 16;
 const PROC_PID_DIR_BASE: u64 = 0x10000;
 const PROC_PID_STAT_BASE: u64 = 0x20000;
 const PROC_PID_STATUS_BASE: u64 = 0x30000;
 const PROC_PID_MOUNTS_BASE: u64 = 0x40000;
 const PROC_PID_LIMIT: u64 = 32768;
+const PROC_NGROUPS_LIMIT: usize = 65536;
 
 #[derive(Clone, Debug)]
 pub struct ProcTaskStatus {
@@ -537,6 +539,7 @@ impl ProcFs {
                 Ok("processor\t: 0\nhart\t\t: 0\nisa\t\t: rv64imafdc\nmmu\t\t: sv39\n\n".to_string())
             }
             PROC_PID_MAX_INO => Ok(format!("{PROC_PID_LIMIT}\n")),
+            PROC_NGROUPS_MAX_INO => Ok(format!("{PROC_NGROUPS_LIMIT}\n")),
             PROC_SELF_STAT_INO => Ok(self.provider.self_status().map_or_else(
                 || "1 (focos) R 0 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n".into(),
                 |status| status.render_stat(),
@@ -664,6 +667,7 @@ impl Filesystem for ProcFs {
             }
             (PROC_SYS_INO, "kernel") => PROC_SYS_KERNEL_INO,
             (PROC_SYS_KERNEL_INO, "pid_max") => PROC_PID_MAX_INO,
+            (PROC_SYS_KERNEL_INO, "ngroups_max") => PROC_NGROUPS_MAX_INO,
             (PROC_SELF_INO, "stat") => PROC_SELF_STAT_INO,
             (PROC_SELF_INO, "mounts") => PROC_SELF_MOUNTS_INO,
             (p, "mounts")
@@ -719,6 +723,7 @@ impl Filesystem for ProcFs {
                 entry(PROC_SYS_KERNEL_INO, NodeKind::Directory, "."),
                 entry(PROC_SYS_INO, NodeKind::Directory, ".."),
                 entry(PROC_PID_MAX_INO, NodeKind::RegularFile, "pid_max"),
+                entry(PROC_NGROUPS_MAX_INO, NodeKind::RegularFile, "ngroups_max"),
             ]),
             PROC_SELF_INO => Ok(vec![
                 entry(PROC_SELF_INO, NodeKind::Directory, "."),

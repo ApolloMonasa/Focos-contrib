@@ -1216,8 +1216,45 @@ fn check_vfat_mount() {
     // 兼容 BusyBox mount 默认传入的 MS_SILENT (0x8000)。
     assert_eq!(mount_call(c"/dev/vda2", c"/vfat_mnt", c"vfat", 0x8000), 0);
     assert_eq!(umount_call(c"/vfat_mnt", 0), 0);
-    assert_eq!(mount_call(c"/dev/vda2", c"/vfat_mnt", c"vfat", 0), 0);
+    assert_eq!(
+        syscall(
+            40,
+            [
+                c"/dev/vda2".as_ptr() as usize,
+                c"/vfat_mnt".as_ptr() as usize,
+                c"vfat".as_ptr() as usize,
+                0,
+                c"dmask=000".as_ptr() as usize,
+                0,
+            ],
+        ),
+        0
+    );
     assert_eq!(mount_call(c"/dev/vda2", c"/vfat_other", c"vfat", 0), -16);
+    let child = fork();
+    if child == 0 {
+        assert_eq!(call(149, 1000, 1000, 1000), 0);
+        assert_eq!(call(147, 1000, 1000, 1000), 0);
+        assert_eq!(
+            call(34, CWD, c"/vfat_mnt/userdir".as_ptr() as usize, 0o755),
+            0
+        );
+        let fd = syscall(
+            56,
+            [
+                CWD,
+                c"/vfat_mnt/userdir/new.txt".as_ptr() as usize,
+                0x41,
+                0o644,
+                0,
+                0,
+            ],
+        );
+        assert!(fd >= 0);
+        assert_eq!(call(57, fd as usize, 0, 0), 0);
+        exit(0);
+    }
+    assert_eq!(wait(child), 0);
     let mut stats = [0u64; 15];
     assert_eq!(
         call(
@@ -1246,8 +1283,23 @@ fn check_vfat_mount() {
     );
     assert!(fd >= 0);
     let fd = fd as usize;
-    // 可写 FAT32 不支持属主更新，fchown 应返回 ENOSYS (-38) 而非静默成功。
-    assert_eq!(call(55, fd, 1000, 1000), -38);
+    let chown_at = |uid, gid| {
+        syscall(
+            54,
+            [
+                CWD,
+                c"/vfat_mnt/sub_dir/long_file_name.txt".as_ptr() as usize,
+                uid,
+                gid,
+                0,
+                0,
+            ],
+        )
+    };
+    for (uid, gid, expected) in [(usize::MAX, usize::MAX, 0), (0, 0, 0), (1000, 1000, -1)] {
+        assert_eq!(call(55, fd, uid, gid), expected);
+        assert_eq!(chown_at(uid, gid), expected);
+    }
     let payload = [0x4bu8; 1200];
     assert_eq!(write(fd, &payload), 1200);
     let map = syscall(222, [0, 4096, 3, 1, fd, 0]);
@@ -1294,6 +1346,7 @@ fn check_vfat_mount() {
     assert!(rfd >= 0);
     // 只读 FAT32 上 fchown 优先返回 EROFS (-30)。
     assert_eq!(call(55, rfd as usize, 1000, 1000), -30);
+    assert_eq!(chown_at(usize::MAX, usize::MAX), -30);
     let mut readback = [0u8; 1200];
     assert_eq!(read(rfd as usize, &mut readback), 1200);
     assert_eq!(readback[0], b'V');
@@ -2067,7 +2120,7 @@ fn check_m2_runtime_extras() {
         ],
     );
     assert!(chfd >= 0);
-    // 无执行位 0o4644：fchown(-1, -1) 不清除 S_ISUID；修改属主后应清除 S_ISUID。
+    // 即使保留 UID 和 GID，fchown(-1, -1) 也会清除普通文件的 S_ISUID。
     assert_eq!(call(52, chfd as usize, 0o4644, 0), 0);
     assert_eq!(
         call(55, chfd as usize, u32::MAX as usize, u32::MAX as usize),
@@ -2077,7 +2130,7 @@ fn check_m2_runtime_extras() {
     assert_eq!(call(80, chfd as usize, cst.as_mut_ptr() as usize, 0), 0);
     assert_eq!(
         u32::from_le_bytes(cst[16..20].try_into().unwrap()) & 0o7777,
-        0o4644
+        0o0644
     );
     assert_eq!(call(55, chfd as usize, 700, 701), 0); // fchown(700, 701)
     assert_eq!(call(80, chfd as usize, cst.as_mut_ptr() as usize, 0), 0);

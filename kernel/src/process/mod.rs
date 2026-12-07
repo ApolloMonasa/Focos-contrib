@@ -116,9 +116,8 @@ impl Creds {
         }
     }
 
-    #[allow(dead_code)] // 供后续 VFS 以真实 ID 检查权限。
-    pub fn real_in_group(&self, gid: u32) -> bool {
-        self.gid == gid || self.groups.contains(&gid)
+    fn in_group(&self, gid: u32) -> bool {
+        self.egid == gid || self.groups.contains(&gid)
     }
 
     fn exec_transition(&self, meta: &Metadata, no_new_privs: bool, nosuid: bool) -> (Self, u8) {
@@ -1476,10 +1475,17 @@ fn load_program(
         let bytes = &mut prefix[..len];
         file.read_exact_at(0, bytes)?;
         if !bytes.starts_with(b"#!") {
-            let (memory, context) =
-                Memory::load(fs, &name, &file, &argv, env, stack_limit, caller_creds)?;
             let (creds, dumpable) =
                 caller_creds.exec_transition(&file.info, no_new_privs, file.is_nosuid());
+            let (memory, context) = Memory::load(
+                fs,
+                &name,
+                &file,
+                &argv,
+                env,
+                stack_limit,
+                (caller_creds, &creds),
+            )?;
             return Ok(Program {
                 memory,
                 context,

@@ -314,6 +314,8 @@ impl Scheduler {
                 )?;
                 node.truncate(b as u64).map_err(FsError::to_errno)?;
                 task.files.mappings.truncated(&node, b as u64);
+                node.clear_suid_sgid_if_unprivileged(&task.fs_creds())
+                    .map_err(FsError::to_errno)?;
                 0
             }
             nr::FTRUNCATE => {
@@ -327,6 +329,8 @@ impl Scheduler {
                 let node = fd.node().map_err(|_| EINVAL)?;
                 node.truncate(b as u64).map_err(FsError::to_errno)?;
                 task.files.mappings.truncated(node, b as u64);
+                node.clear_suid_sgid_if_unprivileged(&task.fs_creds())
+                    .map_err(FsError::to_errno)?;
                 0
             }
             nr::FCHMOD => {
@@ -344,7 +348,7 @@ impl Scheduler {
                     if meta.uid != task.creds.euid {
                         return Err(EPERM);
                     }
-                    if meta.gid != task.creds.egid {
+                    if !task.creds.in_group(meta.gid) {
                         mode &= !0o2000;
                     }
                 }
@@ -367,7 +371,7 @@ impl Scheduler {
                     if meta.uid != task.creds.euid {
                         return Err(EPERM);
                     }
-                    if meta.gid != task.creds.egid {
+                    if !task.creds.in_group(meta.gid) {
                         mode &= !0o2000;
                     }
                 }
@@ -396,7 +400,7 @@ impl Scheduler {
                     if meta.uid != task.creds.euid {
                         return Err(EPERM);
                     }
-                    if meta.gid != task.creds.egid {
+                    if !task.creds.in_group(meta.gid) {
                         mode &= !0o2000;
                     }
                 }
@@ -419,7 +423,8 @@ impl Scheduler {
                 let gid = (c as u32 != u32::MAX).then_some(c as u32);
                 let meta = node.stat().map_err(FsError::to_errno)?;
                 check_chown_perm(task, &meta, uid, gid)?;
-                node.set_owner(uid, gid).map_err(FsError::to_errno)?;
+                node.set_owner_as(uid, gid, &task.fs_creds())
+                    .map_err(FsError::to_errno)?;
                 0
             }
             nr::FCHOWNAT => {
@@ -440,7 +445,8 @@ impl Scheduler {
                     }
                     let meta = node.stat().map_err(FsError::to_errno)?;
                     check_chown_perm(task, &meta, uid, gid)?;
-                    node.set_owner(uid, gid).map_err(FsError::to_errno)?;
+                    node.set_owner_as(uid, gid, &task.fs_creds())
+                        .map_err(FsError::to_errno)?;
                 } else {
                     let path = task.path(a, &raw)?;
                     let follow = e & 0x100 == 0;
@@ -554,22 +560,22 @@ impl Scheduler {
                 }
                 let path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
                 let follow = !(number == nr::FACCESSAT2 && d & 0x100 != 0);
-                let info = volume.info_at_as(path.base(), &path.name, follow, &task.fs_creds())?;
-                if c & usize::from(MAY_WRITE) != 0
-                    && !matches!(info.kind, NodeKind::CharDevice | NodeKind::BlockDevice)
-                    && volume
-                        .vfs
-                        .read_only_with_follow_as(path.base(), &path.name, follow, &task.fs_creds())
-                        .map_err(FsError::to_errno)?
-                {
-                    return Err(EROFS);
-                }
                 let use_eff = number == nr::FACCESSAT2 && d & 0x200 != 0;
                 let creds = if use_eff {
                     task.fs_creds()
                 } else {
                     task.real_fs_creds()
                 };
+                let info = volume.info_at_as(path.base(), &path.name, follow, &creds)?;
+                if c & usize::from(MAY_WRITE) != 0
+                    && info.kind.writes_filesystem_data()
+                    && volume
+                        .vfs
+                        .read_only_with_follow_as(path.base(), &path.name, follow, &creds)
+                        .map_err(FsError::to_errno)?
+                {
+                    return Err(EROFS);
+                }
                 creds
                     .check_access(&info, (c & 7) as u8)
                     .map_err(FsError::to_errno)?;
@@ -1944,6 +1950,10 @@ fn pio(
                 Err(_) if done > 0 => return Ok(Action::Return(done)),
                 Err(e) => return Err(e),
             };
+            if write && done == 0 && got != 0 {
+                node.clear_suid_sgid_if_unprivileged(&task.fs_creds())
+                    .map_err(FsError::to_errno)?;
+            }
             done += got;
             offset = offset.saturating_add(got as u64);
             if got < n {
@@ -2015,6 +2025,10 @@ fn io(
                     Err(_) if done > 0 => return Ok(Action::Return(done)),
                     Err(e) => return Err(e),
                 };
+                if write && done == 0 && got != 0 {
+                    node.clear_suid_sgid_if_unprivileged(&task.fs_creds())
+                        .map_err(FsError::to_errno)?;
+                }
                 done += got;
                 if got < n {
                     return Ok(Action::Return(done));
@@ -2544,16 +2558,17 @@ fn mount_fs(
     if source_ptr == 0 || fstype_ptr == 0 {
         return Err(EINVAL);
     }
-    let (source_raw, fstype) = {
+    let (source_raw, fstype, data) = {
         let mem = task.memory.borrow();
         let fstype = mem.string(fstype_ptr, 256)?;
         let source = mem.string(source_ptr, 4096)?;
-        if data_ptr != 0
-            && let Err(err) = mem.string(data_ptr, 4096)
-        {
-            return Err(if err == ENAMETOOLONG { EINVAL } else { err });
-        }
-        (source, fstype)
+        let data = if data_ptr == 0 {
+            alloc::string::String::new()
+        } else {
+            mem.string(data_ptr, 4096)
+                .map_err(|err| if err == ENAMETOOLONG { EINVAL } else { err })?
+        };
+        (source, fstype, data)
     };
     if task.creds.euid != 0 {
         return Err(EPERM);
@@ -2605,9 +2620,24 @@ fn mount_fs(
         nosuid,
         || match fstype.as_str() {
             "vfat" | "fat32" | "msdos" => {
+                let dir_mask = data
+                    .split(',')
+                    .filter_map(|option| option.strip_prefix("dmask="))
+                    .next_back()
+                    .map(|value| {
+                        u16::from_str_radix(value, 8)
+                            .ok()
+                            .filter(|&mask| mask <= 0o777)
+                            .ok_or(EINVAL)
+                    })
+                    .transpose()?;
                 let fat =
                     Fat32Fs::mount_with_clock(ArcBlockDevice(blk), clock, ro).map_err(mount_err)?;
-                Ok(Arc::new(Fat32Filesystem::new(fat)))
+                let fs = match dir_mask {
+                    Some(mask) => Fat32Filesystem::with_dir_mask(fat, mask),
+                    None => Fat32Filesystem::new(fat),
+                };
+                Ok(Arc::new(fs))
             }
             "ext4" => {
                 let ext4 =
@@ -2743,6 +2773,13 @@ fn copy_between_fds(
         } else if written > 0 {
             let _ = src_node.seek(SeekFrom::Start(read_off.saturating_add(written as u64)));
         }
+        if total == 0
+            && written != 0
+            && let Ok(node) = dst.node()
+        {
+            node.clear_suid_sgid_if_unprivileged(&task.fs_creds())
+                .map_err(FsError::to_errno)?;
+        }
         total += written;
         if written < got {
             break;
@@ -2776,7 +2813,7 @@ fn check_chown_perm(
     }
     if let Some(g) = gid
         && g != meta.gid
-        && g != task.creds.egid
+        && !task.creds.in_group(g)
     {
         return Err(EPERM);
     }

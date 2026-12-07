@@ -18,7 +18,7 @@ build:
 
 fmt:
 	cargo fmt --all -- --check
-	rustfmt --edition 2024 --check tests/process/init.rs tests/process/syslog_diff.rs tests/process/sched_diff.rs tests/process/mountns_diff.rs
+	rustfmt --edition 2024 --check tests/process/init.rs tests/process/syslog_diff.rs tests/process/sched_diff.rs tests/process/mountns_diff.rs tests/process/creds_dac_diff.rs
 	rustfmt --edition 2024 --check user/init/main.rs user/runner/main.rs
 
 lint:
@@ -37,6 +37,7 @@ process-smoke: build
 	python3 -B scripts/syslog_diff_smoke.py
 	python3 -B scripts/sched_diff_smoke.py
 	python3 -B scripts/mountns_diff_smoke.py
+	python3 -B scripts/creds_dac_diff_smoke.py
 
 check: fmt lint test smoke process-smoke
 

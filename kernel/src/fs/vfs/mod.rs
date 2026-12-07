@@ -58,6 +58,15 @@ impl FsCreds {
         self.gid == gid || self.groups.contains(&gid)
     }
 
+    pub(crate) fn mode_without_setid(&self, mode: u16, file_gid: u32) -> u16 {
+        let mut mode = mode & !0o4000;
+        if mode & 0o2000 != 0 && (mode & 0o0010 != 0 || (self.uid != 0 && !self.in_group(file_gid)))
+        {
+            mode &= !0o2000;
+        }
+        mode
+    }
+
     pub fn check_access(&self, meta: &Metadata, mask: u8) -> Result<(), FsError> {
         if mask == 0 {
             return Ok(());
@@ -240,7 +249,16 @@ pub trait Filesystem: Send + Sync {
             FsError::Unsupported
         })
     }
-    fn set_owner(&self, _ino: u64, _uid: Option<u32>, _gid: Option<u32>) -> Result<(), FsError> {
+    fn set_owner(&self, ino: u64, uid: Option<u32>, gid: Option<u32>) -> Result<(), FsError> {
+        self.set_owner_as(ino, uid, gid, &FsCreds::root())
+    }
+    fn set_owner_as(
+        &self,
+        _ino: u64,
+        _uid: Option<u32>,
+        _gid: Option<u32>,
+        _creds: &FsCreds,
+    ) -> Result<(), FsError> {
         Err(if self.is_read_only() {
             FsError::ReadOnly
         } else {
@@ -354,6 +372,24 @@ pub struct Mount {
 }
 
 impl Mount {
+    fn clear_suid_sgid_if_unprivileged(
+        &self,
+        ino: u64,
+        kind: NodeKind,
+        creds: &FsCreds,
+    ) -> Result<(), FsError> {
+        if creds.uid == 0 || kind != NodeKind::RegularFile {
+            return Ok(());
+        }
+        let meta = self.fs.stat(ino)?;
+        let mode = creds.mode_without_setid(meta.mode, meta.gid);
+        if mode != meta.mode {
+            self.check_writable()?;
+            self.fs.set_mode(ino, mode & 0o7777)?;
+        }
+        Ok(())
+    }
+
     fn register(self, core: &SharedVfsCore) -> Arc<Self> {
         *core.active_fs_mounts.lock().entry(self.fs_key).or_default() += 1;
         if let Some(dev) = self.backing_dev {
@@ -1738,6 +1774,13 @@ impl Vfs {
             && resolved.meta.kind == NodeKind::RegularFile
         {
             resolved.mount.fs.truncate(resolved.meta.ino, 0)?;
+            if !created {
+                resolved.mount.clear_suid_sgid_if_unprivileged(
+                    resolved.meta.ino,
+                    resolved.meta.kind,
+                    creds,
+                )?;
+            }
         }
 
         Ok(self.finish_open(resolved, flags))
@@ -1924,7 +1967,7 @@ impl Vfs {
         let _op = self.lock_paths([cwd]);
         let node = self.resolve_existing(cwd, path, follow, creds)?;
         node.mount.check_writable()?;
-        node.mount.fs.set_owner(node.meta.ino, uid, gid)
+        node.mount.fs.set_owner_as(node.meta.ino, uid, gid, creds)
     }
 
     pub fn init_owner<'a>(
