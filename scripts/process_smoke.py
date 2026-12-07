@@ -116,6 +116,7 @@ def verify_processes(lines):
                  "user: cross-suite exec PASS", "irq: masked unhandled user interrupt 1",
                  "user: large write PASS", "user: large writev PASS",
                  "user: poll and select PASS", "user: pipe edges PASS", "user: byte argv/envp PASS",
+                 "user: supplementary groups and exec credentials PASS",
                  "user: fork/exec/pipe/wait", "user: fault isolated", "user: process checks passed"):
         if lines.count(line) != 1:
             raise ValueError(f"expected one line {line!r}")

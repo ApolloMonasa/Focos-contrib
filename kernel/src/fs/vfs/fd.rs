@@ -13,8 +13,8 @@ use core::sync::atomic::Ordering;
 use spin::Mutex;
 
 use super::{
-    DirEntry, Metadata, Mount, MountAttachment, MountId, MountNamespace, NodeKind, OpenFlags,
-    SeekFrom, SharedVfsCore, parent_inode,
+    DirEntry, FileTime, FsCreds, Metadata, Mount, MountAttachment, MountId, MountNamespace,
+    NodeKind, OpenFlags, SeekFrom, SharedVfsCore, parent_inode,
 };
 use crate::fs::error::FsError;
 
@@ -322,6 +322,10 @@ impl OpenFileDescription {
         Ok(*off)
     }
 
+    pub fn is_nosuid(&self) -> bool {
+        self.mount.is_nosuid()
+    }
+
     pub fn stats(&self) -> Result<super::FsStats, FsError> {
         self.mount.stats()
     }
@@ -330,9 +334,13 @@ impl OpenFileDescription {
         self.mount.effective_read_only()
     }
 
-    pub fn set_times(&self, times: [super::FileTime; 2]) -> Result<(), FsError> {
-        self.mount.check_writable()?;
-        self.mount.fs.set_times(self.ino, times)
+    pub fn set_times(&self, times: [FileTime; 2]) -> Result<(), FsError> {
+        self.set_times_as(times, &FsCreds::root())
+    }
+
+    pub fn set_times_as(&self, times: [FileTime; 2], creds: &FsCreds) -> Result<(), FsError> {
+        let _op = self.core.op_lock.lock();
+        self.mount.set_times_as(self.ino, times, creds)
     }
 
     pub fn set_mode(&self, mode: u16) -> Result<(), FsError> {
@@ -340,9 +348,23 @@ impl OpenFileDescription {
         self.mount.fs.set_mode(self.ino, mode & 0o7777)
     }
 
+    pub fn clear_suid_sgid_if_unprivileged(&self, creds: &FsCreds) -> Result<(), FsError> {
+        self.mount
+            .clear_suid_sgid_if_unprivileged(self.ino, self.kind, creds)
+    }
+
     pub fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), FsError> {
+        self.set_owner_as(uid, gid, &FsCreds::root())
+    }
+
+    pub fn set_owner_as(
+        &self,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        creds: &FsCreds,
+    ) -> Result<(), FsError> {
         self.mount.check_writable()?;
-        self.mount.fs.set_owner(self.ino, uid, gid)
+        self.mount.fs.set_owner_as(self.ino, uid, gid, creds)
     }
 
     pub fn init_owner(&self, uid: u32, gid: u32) -> Result<(), FsError> {

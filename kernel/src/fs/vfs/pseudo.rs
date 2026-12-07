@@ -5,6 +5,7 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::fmt::Write;
 
 use crate::block::{BLOCK_SIZE, SharedBlockDevice};
 use crate::fs::error::FsError;
@@ -428,17 +429,66 @@ const PROC_SELF_STAT_INO: u64 = 10;
 const PROC_SELF_STATUS_INO: u64 = 11;
 const PROC_CMDLINE_INO: u64 = 14;
 const PROC_SELF_MOUNTS_INO: u64 = 15;
+const PROC_NGROUPS_MAX_INO: u64 = 16;
 const PROC_PID_DIR_BASE: u64 = 0x10000;
 const PROC_PID_STAT_BASE: u64 = 0x20000;
 const PROC_PID_STATUS_BASE: u64 = 0x30000;
 const PROC_PID_MOUNTS_BASE: u64 = 0x40000;
 const PROC_PID_LIMIT: u64 = 32768;
+const PROC_NGROUPS_LIMIT: usize = 65536;
+
+#[derive(Clone, Debug)]
+pub struct ProcTaskStatus {
+    pub name: String,
+    pub state: &'static str,
+    pub tgid: u64,
+    pub pid: u64,
+    pub ppid: u64,
+    pub uid: [u32; 4],
+    pub gid: [u32; 4],
+    pub groups: Arc<[u32]>,
+    pub threads: usize,
+}
+
+impl ProcTaskStatus {
+    fn render_status(&self) -> String {
+        let [u0, u1, u2, u3] = self.uid;
+        let [g0, g1, g2, g3] = self.gid;
+        let mut text = format!(
+            "Name:\t{}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t{u0}\t{u1}\t{u2}\t{u3}\nGid:\t{g0}\t{g1}\t{g2}\t{g3}\nGroups:\t",
+            self.name, self.state, self.tgid, self.pid, self.ppid,
+        );
+        if self.groups.is_empty() {
+            text.push(' ');
+        } else {
+            for gid in self.groups.iter() {
+                write!(text, "{gid} ").unwrap();
+            }
+        }
+        writeln!(text, "\nThreads:\t{}", self.threads).unwrap();
+        text
+    }
+
+    fn render_stat(&self) -> String {
+        let state = self.state.split_ascii_whitespace().next().unwrap_or("S");
+        format!(
+            "{} ({}) {state} {} {} {} 0 -1 0 0 0 0 0 0 0 0 0 20 0 {} 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
+            self.tgid, self.name, self.ppid, self.tgid, self.tgid, self.threads,
+        )
+    }
+}
 
 /// `/proc` 动态状态提供方，返回真实的内核运行时状态。
 pub trait ProcStateProvider: Send + Sync {
     /// 返回 `/proc/mounts` 的实时挂载表文本。
     fn mounts_text(&self) -> String;
     fn pid_mounts_text(&self, _pid: u64) -> Option<String> {
+        None
+    }
+    fn self_status(&self) -> Option<ProcTaskStatus> {
+        None
+    }
+    fn pid_status(&self, _pid: u64) -> Option<ProcTaskStatus> {
         None
     }
     fn cmdline(&self) -> String {
@@ -489,16 +539,20 @@ impl ProcFs {
                 Ok("processor\t: 0\nhart\t\t: 0\nisa\t\t: rv64imafdc\nmmu\t\t: sv39\n\n".to_string())
             }
             PROC_PID_MAX_INO => Ok(format!("{PROC_PID_LIMIT}\n")),
-            PROC_SELF_STAT_INO => Ok(
-                "1 (focos) R 0 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n"
-                    .to_string(),
-            ),
-            PROC_SELF_STATUS_INO => Ok(
-                "Name:\tfocos\nState:\tR (running)\nTgid:\t1\nPid:\t1\nPPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t1\n"
-                    .to_string(),
-            ),
+            PROC_NGROUPS_MAX_INO => Ok(format!("{PROC_NGROUPS_LIMIT}\n")),
+            PROC_SELF_STAT_INO => Ok(self.provider.self_status().map_or_else(
+                || "1 (focos) R 0 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n".into(),
+                |status| status.render_stat(),
+            )),
+            PROC_SELF_STATUS_INO => Ok(self.provider.self_status().map_or_else(
+                || "Name:\tfocos\nState:\tR (running)\nTgid:\t1\nPid:\t1\nPPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nGroups:\t \nThreads:\t1\n".into(),
+                |status| status.render_status(),
+            )),
             ino if (PROC_PID_STAT_BASE + 1..=PROC_PID_STAT_BASE + PROC_PID_LIMIT).contains(&ino) => {
                 let pid = ino - PROC_PID_STAT_BASE;
+                if let Some(status) = self.provider.pid_status(pid) {
+                    return Ok(status.render_stat());
+                }
                 if !self.provider.pid_exists(pid) {
                     return Err(FsError::NotFound);
                 }
@@ -510,11 +564,14 @@ impl ProcFs {
                 .contains(&ino) =>
             {
                 let pid = ino - PROC_PID_STATUS_BASE;
+                if let Some(status) = self.provider.pid_status(pid) {
+                    return Ok(status.render_status());
+                }
                 if !self.provider.pid_exists(pid) {
                     return Err(FsError::NotFound);
                 }
                 Ok(format!(
-                    "Name:\tfocos\nState:\tS (sleeping)\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t1\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t1\n"
+                    "Name:\tfocos\nState:\tS (sleeping)\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t1\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nGroups:\t \nThreads:\t1\n"
                 ))
             }
             _ => Err(FsError::NotFound),
@@ -610,6 +667,7 @@ impl Filesystem for ProcFs {
             }
             (PROC_SYS_INO, "kernel") => PROC_SYS_KERNEL_INO,
             (PROC_SYS_KERNEL_INO, "pid_max") => PROC_PID_MAX_INO,
+            (PROC_SYS_KERNEL_INO, "ngroups_max") => PROC_NGROUPS_MAX_INO,
             (PROC_SELF_INO, "stat") => PROC_SELF_STAT_INO,
             (PROC_SELF_INO, "mounts") => PROC_SELF_MOUNTS_INO,
             (p, "mounts")
@@ -665,6 +723,7 @@ impl Filesystem for ProcFs {
                 entry(PROC_SYS_KERNEL_INO, NodeKind::Directory, "."),
                 entry(PROC_SYS_INO, NodeKind::Directory, ".."),
                 entry(PROC_PID_MAX_INO, NodeKind::RegularFile, "pid_max"),
+                entry(PROC_NGROUPS_MAX_INO, NodeKind::RegularFile, "ngroups_max"),
             ]),
             PROC_SELF_INO => Ok(vec![
                 entry(PROC_SELF_INO, NodeKind::Directory, "."),

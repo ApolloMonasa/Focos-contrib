@@ -399,6 +399,7 @@ impl<D: BlockDevice> Fat32Fs<D> {
             free_inodes: 0,
             id: dev_id,
             read_only: self.read_only,
+            nosuid: false,
         }
     }
 

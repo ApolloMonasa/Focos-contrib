@@ -473,6 +473,7 @@ impl Memory {
         argv: &[Vec<u8>],
         env: &[Vec<u8>],
         stack_limit: usize,
+        (caller_creds, exec_creds): (&super::Creds, &super::Creds),
     ) -> Result<(Self, UserContext)> {
         if stack_limit == 0 || stack_limit > STACK_CAPACITY {
             return Err(E2BIG);
@@ -507,7 +508,7 @@ impl Memory {
         space.heap_base = image.end;
         space.brk = image.end;
         let (entry, loader_base) = if let Some(path) = image.interpreter {
-            let loader = fs.executable(&path)?;
+            let loader = fs.executable_at(crate::fs::PathBase::Root, &path, caller_creds)?;
             let ld = space.map_elf(&loader, true)?;
             if ld.interpreter.is_some() {
                 return Err(ENOEXEC);
@@ -562,19 +563,19 @@ impl Memory {
             9,
             image.entry,
             11,
-            0,
+            exec_creds.uid as usize,
             12,
-            0,
+            exec_creds.euid as usize,
             13,
-            0,
+            exec_creds.gid as usize,
             14,
-            0,
+            exec_creds.egid as usize,
             16,
             crate::hal::USER_HWCAP,
             17,
             100,
             23,
-            0,
+            usize::from(exec_creds.euid != exec_creds.uid || exec_creds.egid != exec_creds.gid),
             31,
             execfn,
             0,

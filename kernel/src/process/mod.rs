@@ -14,7 +14,10 @@ mod signal;
 mod syscall;
 
 use crate::{
-    fs::{FsError, MountNamespace, NodeKind, OpenFileDescription, OpenFlags, PathBase, Vfs},
+    fs::{
+        FsCreds, FsError, MAY_READ, Metadata, MountNamespace, NodeKind, OpenFileDescription,
+        OpenFlags, PathBase, Vfs,
+    },
     hal::{self, Timer, UserContext, UserEvent, UserSignalAction},
     mm,
     sched::{RunQueue, SCHED_DEADLINE, SCHED_FIFO, SCHED_NORMAL, SchedEntity, SchedRank},
@@ -93,14 +96,46 @@ struct FsContext {
     umask: usize,
 }
 
-#[derive(Clone, Copy, Default)]
-struct Creds {
-    uid: u32,
-    euid: u32,
-    suid: u32,
-    gid: u32,
-    egid: u32,
-    sgid: u32,
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Creds {
+    pub uid: u32,
+    pub euid: u32,
+    pub suid: u32,
+    pub gid: u32,
+    pub egid: u32,
+    pub sgid: u32,
+    pub groups: Arc<[u32]>,
+}
+
+impl Creds {
+    fn fs_creds(&self) -> FsCreds {
+        FsCreds {
+            uid: self.euid,
+            gid: self.egid,
+            groups: self.groups.clone(),
+        }
+    }
+
+    fn in_group(&self, gid: u32) -> bool {
+        self.egid == gid || self.groups.contains(&gid)
+    }
+
+    fn exec_transition(&self, meta: &Metadata, no_new_privs: bool, nosuid: bool) -> (Self, u8) {
+        let mut creds = self.clone();
+        if !no_new_privs && !nosuid {
+            if meta.mode & 0o4000 != 0 {
+                creds.euid = meta.uid;
+            }
+            if meta.mode & 0o2010 == 0o2010 {
+                creds.egid = meta.gid;
+            }
+        }
+        creds.suid = creds.euid;
+        creds.sgid = creds.egid;
+        let readable = creds.fs_creds().check_access(meta, MAY_READ).is_ok();
+        let dumpable = u8::from(creds.euid == creds.uid && creds.egid == creds.gid && readable);
+        (creds, dumpable)
+    }
 }
 
 #[derive(Default)]
@@ -165,6 +200,18 @@ impl SchedEntity for Task {
 }
 
 impl Task {
+    fn fs_creds(&self) -> FsCreds {
+        self.creds.fs_creds()
+    }
+
+    fn real_fs_creds(&self) -> FsCreds {
+        FsCreds {
+            uid: self.creds.uid,
+            gid: self.creds.gid,
+            groups: self.creds.groups.clone(),
+        }
+    }
+
     fn vfs(&self) -> Vfs {
         Vfs::from_namespace(self.mount_ns.clone())
     }
@@ -256,13 +303,6 @@ impl Task {
         name.to_string()
     }
 
-    fn is_proc_exe(&self, path: &str) -> bool {
-        path.strip_prefix("/proc/")
-            .and_then(|rest| rest.strip_suffix("/exe"))
-            .and_then(|pid_s| pid_s.parse::<usize>().ok())
-            == Some(self.tgid)
-    }
-
     fn finish(&mut self, value: isize) {
         self.context.set_result(value);
         self.context.finish_syscall();
@@ -282,6 +322,22 @@ impl TaskPath {
 
     fn proc_name(&self) -> &str {
         self.proc_path.as_deref().unwrap_or(&self.name)
+    }
+
+    fn proc_exe_tgid(&self) -> Option<usize> {
+        self.proc_name()
+            .strip_prefix("/proc/")?
+            .strip_suffix("/exe")?
+            .parse()
+            .ok()
+    }
+
+    fn proc_fd(&self) -> Option<(usize, usize)> {
+        let (pid, fd) = self
+            .proc_name()
+            .strip_prefix("/proc/")?
+            .split_once("/fd/")?;
+        Some((pid.parse().ok()?, fd.parse().ok()?))
     }
 
     fn absolute(name: String) -> Self {
@@ -418,6 +474,35 @@ impl ChildWait {
 impl Scheduler {
     fn live(&self) -> impl Iterator<Item = &Task> {
         self.ready.iter().chain(self.blocked.iter().map(|(t, _)| t))
+    }
+
+    fn check_proc_ptrace_read<'a>(
+        &'a self,
+        caller: &'a Task,
+        target_tgid: usize,
+    ) -> Result<&'a Task> {
+        if target_tgid == caller.tgid {
+            return Ok(caller);
+        }
+        let target = self.live().find(|t| t.tgid == target_tgid).ok_or(ENOENT)?;
+        let Creds {
+            uid,
+            euid,
+            suid,
+            gid,
+            egid,
+            sgid,
+            ..
+        } = target.creds;
+        if caller.creds.euid == 0
+            || (target.dumpable == 1
+                && [uid, euid, suid] == [caller.creds.euid; 3]
+                && [gid, egid, sgid] == [caller.creds.egid; 3])
+        {
+            Ok(target)
+        } else {
+            Err(EACCES)
+        }
     }
 
     fn flush_parent_notices(&mut self, running: Option<&Task>) -> bool {
@@ -579,6 +664,11 @@ impl Scheduler {
                     Wait::Vfork(_) => false,
                 }
             };
+            if stopped {
+                runtime::set_task_state(&self.blocked[i].0, runtime::STOPPED);
+            } else if !ready {
+                runtime::set_task_state(&self.blocked[i].0, runtime::SLEEPING);
+            }
             if ready {
                 let (task, _) = self.blocked.remove(i);
                 self.enqueue_woken(task);
@@ -592,6 +682,7 @@ impl Scheduler {
 
     fn enqueue_woken(&mut self, mut task: Task) {
         task.rr_ticks = self.timer.slice();
+        runtime::set_task_state(&task, runtime::RUNNING);
         self.ready.push_back(task);
     }
 
@@ -708,9 +799,6 @@ impl Scheduler {
             task.files.shm.on_fork(&memory.borrow());
         }
         self.next_pid = next;
-        if !thread {
-            runtime::register_tgid(pid);
-        }
         let mount_ns = if new_mount_ns {
             task.mount_ns.clone_namespace()
         } else {
@@ -725,12 +813,12 @@ impl Scheduler {
             }
             Rc::new(RefCell::new(ctx))
         };
-        self.ready.push_back(Task {
+        let child = Task {
             pid,
             tgid: if thread { task.tgid } else { pid },
             parent: if thread { task.parent } else { task.tgid },
             group: task.group,
-            creds: task.creds,
+            creds: task.creds.clone(),
             did_exec: thread && task.did_exec,
             exit_signal: if thread {
                 task.exit_signal
@@ -791,7 +879,13 @@ impl Scheduler {
             no_new_privs: task.no_new_privs,
             usage: Usage::default(),
             children_usage: Usage::default(),
-        });
+        };
+        if thread {
+            runtime::add_thread(task.tgid);
+        } else {
+            runtime::register_task(&child);
+        }
+        self.ready.push_back(child);
         if vf {
             Ok(Action::Block(Wait::Vfork(pid)))
         } else {
@@ -1024,9 +1118,28 @@ impl Scheduler {
         if Rc::strong_count(&task.memory) == 1 {
             task.files.shm.detach_all(&mut task.memory.borrow_mut());
         }
+        let peer = |t: &&Task| t.tgid == task.tgid;
+        let survivor = self
+            .ready
+            .iter()
+            .find(peer)
+            .map(|t| (t, runtime::RUNNING))
+            .or_else(|| {
+                self.blocked.iter().map(|(t, _)| t).find(peer).map(|t| {
+                    let state = if t.group_signals.borrow().stopped {
+                        runtime::STOPPED
+                    } else {
+                        runtime::SLEEPING
+                    };
+                    (t, state)
+                })
+            });
+        if let Some((survivor, state)) = survivor {
+            runtime::remove_thread(&task, survivor, state);
+        }
         drop(task.memory);
         let _ = task.files.mappings.reap();
-        if self.live().any(|t| t.tgid == task.tgid) {
+        if survivor.is_some() {
             return None;
         }
         task.files.locks.release_pid(task.tgid);
@@ -1046,6 +1159,7 @@ impl Scheduler {
         {
             if child.parent == task.tgid {
                 child.parent = 1;
+                runtime::reparent(child.tgid, 1);
                 child.exit_signal = SIGCHLD;
                 if child.pdeathsig > 0 {
                     let _ =
@@ -1062,6 +1176,7 @@ impl Scheduler {
                     runtime::unregister_tgid(z.pid);
                     return false;
                 }
+                runtime::reparent(z.pid, 1);
             }
             true
         });
@@ -1083,6 +1198,7 @@ impl Scheduler {
         let dead = task.dead_threads.borrow();
         let mut total_usage = dead.usage;
         total_usage.accumulate(dead.children);
+        runtime::mark_zombie(task.tgid);
         self.zombies.push(Zombie {
             pid: task.tgid,
             parent: task.parent,
@@ -1145,6 +1261,7 @@ impl Scheduler {
                 }
                 self.flush_parent_notices(Some(&task));
                 if task.group_signals.borrow().stopped {
+                    runtime::set_task_state(&task, runtime::STOPPED);
                     self.blocked.push((task, Wait::Stopped));
                     break;
                 }
@@ -1244,10 +1361,9 @@ impl Scheduler {
                     }
                     UserEvent::Syscall { number, args } => {
                         let (r0, w0) = task.vfs().io_sectors();
-                        let result =
-                            runtime::with_mount_namespace(task.tgid, task.mount_ns.clone(), || {
-                                self.syscall(&mut task, number, args)
-                            });
+                        let result = runtime::with_current_task(&mut task, |task| {
+                            self.syscall(task, number, args)
+                        });
                         let (r1, w1) = task.vfs().io_sectors();
                         task.usage.input_blocks = task
                             .usage
@@ -1295,6 +1411,7 @@ impl Scheduler {
                                 if let Wait::Vfork(pid) = wait {
                                     task.finish(pid as isize);
                                 }
+                                runtime::set_task_state(&task, runtime::SLEEPING);
                                 self.blocked.push((task, wait));
                                 break;
                             }
@@ -1328,35 +1445,64 @@ struct Program {
     memory: Memory,
     context: UserContext,
     exe_path: String,
+    comm: [u8; 16],
+    creds: Creds,
+    dumpable: u8,
+}
+
+fn executable_comm(path: &str) -> [u8; 16] {
+    let mut comm = [0; 16];
+    let name = path.rsplit('/').next().unwrap_or(path).as_bytes();
+    let len = name.len().min(comm.len() - 1);
+    comm[..len].copy_from_slice(&name[..len]);
+    comm
 }
 
 fn load_program(
     fs: &BootVolume,
-    mut base: PathBase<'_>,
-    path: &str,
+    (mut executable_fs, mut base, path): (&BootVolume, PathBase<'_>, &str),
     mut argv: Vec<Vec<u8>>,
     env: &[Vec<u8>],
     stack_limit: usize,
+    (caller_creds, no_new_privs): (&Creds, bool),
 ) -> Result<Program> {
+    let comm = executable_comm(path);
     let mut name = path.to_string();
     for _ in 0..4 {
-        let file = fs.executable_at(base, &name)?;
+        let file = executable_fs.executable_at(base, &name, caller_creds)?;
         let mut prefix = [0u8; 256];
-        let len = file.size.min(prefix.len() as u64) as usize;
+        let len = file.info.size.min(prefix.len() as u64) as usize;
         let bytes = &mut prefix[..len];
         file.read_exact_at(0, bytes)?;
         if !bytes.starts_with(b"#!") {
-            let (memory, context) = Memory::load(fs, &name, &file, &argv, env, stack_limit)?;
+            let (creds, dumpable) =
+                caller_creds.exec_transition(&file.info, no_new_privs, file.is_nosuid());
+            let (memory, context) = Memory::load(
+                fs,
+                &name,
+                &file,
+                &argv,
+                env,
+                stack_limit,
+                (caller_creds, &creds),
+            )?;
             return Ok(Program {
                 memory,
                 context,
                 exe_path: file.path_hint().to_string(),
+                comm,
+                creds,
+                dumpable,
             });
         }
+        caller_creds
+            .fs_creds()
+            .check_access(&file.info, MAY_READ)
+            .map_err(FsError::to_errno)?;
         let end = bytes
             .iter()
             .position(|b| *b == b'\n')
-            .or_else(|| (file.size <= 256).then_some(len))
+            .or_else(|| (file.info.size <= 256).then_some(len))
             .ok_or(ENOEXEC)?;
         let line = bytes[2..end].trim_ascii();
         let split = line
@@ -1376,6 +1522,7 @@ fn load_program(
         args.extend(argv.into_iter().skip(1));
         name = interp.to_string();
         base = PathBase::Root;
+        executable_fs = fs;
         argv = args;
     }
     Err(40)
@@ -1405,13 +1552,16 @@ pub unsafe fn run(
         mut memory,
         context,
         exe_path,
+        comm,
+        creds,
+        dumpable,
     } = load_program(
         &volume,
-        PathBase::Root,
-        program,
+        (&volume, PathBase::Root, program),
         argv.into_iter().map(String::into_bytes).collect(),
         &env,
         memory::STACK_CAPACITY,
+        (&Creds::default(), false),
     )?;
     let init_stack_limit = Rc::new(Cell::new([memory::STACK_CAPACITY; 2]));
     memory.set_stack_limit(init_stack_limit.clone());
@@ -1420,7 +1570,6 @@ pub unsafe fn run(
     let cwd = volume.open(cwd, OpenFlags::DIRECTORY, 0)?;
     drop(volume);
     runtime::clear_tgids();
-    runtime::register_tgid(1);
     let mut sched = Scheduler {
         timer: Timer::start(frequency),
         ready: RunQueue::new(),
@@ -1430,12 +1579,12 @@ pub unsafe fn run(
         preemptions: 0,
         trace,
     };
-    sched.ready.push_back(Task {
+    let init = Task {
         pid: 1,
         tgid: 1,
         parent: 0,
         group: 1,
-        creds: Creds::default(),
+        creds,
         did_exec: true,
         exit_signal: SIGCHLD,
         files: files.clone(),
@@ -1467,14 +1616,16 @@ pub unsafe fn run(
         sched_deadline_params: [0; 3],
         sched_reset_on_fork: false,
         rr_ticks: sched.timer.slice(),
-        comm: *b"focos\0\0\0\0\0\0\0\0\0\0\0",
+        comm,
         exe_path,
         pdeathsig: 0,
-        dumpable: 1,
+        dumpable,
         no_new_privs: false,
         usage: Usage::default(),
         children_usage: Usage::default(),
-    });
+    };
+    runtime::register_task(&init);
+    sched.ready.push_back(init);
     let result = sched.run();
     sched.timer.stop();
     let reaped_bg = sched.ready.len() + sched.blocked.len();

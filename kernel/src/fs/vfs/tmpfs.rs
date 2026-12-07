@@ -8,7 +8,7 @@ use spin::Mutex;
 
 use crate::fs::error::FsError;
 use crate::fs::ext4::FsClock;
-use crate::fs::vfs::{DirEntry, FileTime, Filesystem, FsStats, Metadata, NodeKind};
+use crate::fs::vfs::{DirEntry, FileTime, Filesystem, FsCreds, FsStats, Metadata, NodeKind};
 
 const PAGE_BYTES: usize = 4096;
 const ROOT_INO: u64 = 1;
@@ -273,6 +273,7 @@ impl Filesystem for TmpFs {
             free_inodes: (MAX_INODES as u64).saturating_sub(inner.nodes.len() as u64),
             id: inner.dev,
             read_only: self.read_only,
+            nosuid: false,
         })
     }
 
@@ -309,14 +310,25 @@ impl Filesystem for TmpFs {
         Ok(())
     }
 
-    fn set_owner(&self, ino: u64, uid: Option<u32>, gid: Option<u32>) -> Result<(), FsError> {
+    fn set_owner_as(
+        &self,
+        ino: u64,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        creds: &FsCreds,
+    ) -> Result<(), FsError> {
         if self.read_only {
             return Err(FsError::ReadOnly);
         }
         let mut inner = self.inner.lock();
         let now = inner.now_sec();
         let node = inner.node_mut(ino)?;
-        if uid.is_none() && gid.is_none() {
+        let mode = if node.kind() == NodeKind::RegularFile {
+            creds.mode_without_setid(node.mode, node.gid)
+        } else {
+            node.mode
+        };
+        if uid.is_none() && gid.is_none() && mode == node.mode {
             return Ok(());
         }
         if let Some(u) = uid {
@@ -325,14 +337,7 @@ impl Filesystem for TmpFs {
         if let Some(g) = gid {
             node.gid = g;
         }
-        // Linux chown(2): 修改普通文件属主/属组时始终清除 S_ISUID；
-        // 仅当存在组执行位（S_IXGRP）时才清除 S_ISGID。
-        if node.kind() == NodeKind::RegularFile {
-            node.mode &= !0o4000;
-            if node.mode & 0o010 != 0 {
-                node.mode &= !0o2000;
-            }
-        }
+        node.mode = mode;
         node.ctime = now;
         Ok(())
     }
@@ -855,13 +860,22 @@ mod tests {
         let fs = TmpFs::with_clock(50, FsClock::new(|| (CLOCK_SEC.load(Ordering::SeqCst), 0)));
         let root = fs.root_inode();
 
-        // 无执行位的 S_ISUID（0o4644）：(-1, -1) 不改 ctime/mode，chown 后清 S_ISUID。
-        let f = fs.create_file(root, "f", 0o4644).unwrap();
-        assert_eq!(f.ctime, 100);
+        let f = fs.create_file(root, "f", 0o0644).unwrap();
+        let suid = fs.create_file(root, "suid", 0o4644).unwrap();
+        let setid = fs.create_file(root, "setid", 0o6755).unwrap();
         CLOCK_SEC.store(200, Ordering::SeqCst);
-        fs.set_owner(f.ino, None, None).unwrap();
-        let st0 = fs.stat(f.ino).unwrap();
-        assert_eq!((st0.mode & 0o7777, st0.ctime), (0o4644, 100));
+        for (ino, expected_mode, expected_ctime) in [
+            (f.ino, 0o0644, 100),
+            (suid.ino, 0o0644, 200),
+            (setid.ino, 0o0755, 200),
+        ] {
+            fs.set_owner(ino, None, None).unwrap();
+            let stat = fs.stat(ino).unwrap();
+            assert_eq!(
+                (stat.mode & 0o7777, stat.uid, stat.gid, stat.ctime),
+                (expected_mode, 0, 0, expected_ctime),
+            );
+        }
 
         fs.set_owner(f.ino, Some(500), Some(501)).unwrap();
         let st1 = fs.stat(f.ino).unwrap();
@@ -870,7 +884,7 @@ mod tests {
             (0o0644, 500, 501, 200)
         );
 
-        // S_ISGID 仅在含组执行位（0o010）时清除。
+        // root 修改属主时，按组执行位决定是否清除 S_ISGID。
         fs.set_mode(f.ino, 0o2644).unwrap();
         fs.set_owner(f.ino, Some(500), Some(502)).unwrap();
         assert_eq!(fs.stat(f.ino).unwrap().mode & 0o7777, 0o2644);

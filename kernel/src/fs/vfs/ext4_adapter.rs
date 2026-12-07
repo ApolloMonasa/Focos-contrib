@@ -8,7 +8,7 @@ use spin::Mutex;
 use crate::block::BlockDevice;
 use crate::fs::error::FsError;
 use crate::fs::ext4::{Ext4Fs, Ext4NodeKind, Ext4Stat};
-use crate::fs::vfs::{DirEntry, Filesystem, Metadata, NodeKind};
+use crate::fs::vfs::{DirEntry, Filesystem, FsCreds, Metadata, NodeKind};
 
 /// 为每个独立挂载的 Ext4 实例分配唯一设备号（避开 DevFs=2 / ProcFs=3）。
 static NEXT_EXT4_DEV_ID: AtomicU64 = AtomicU64::new(10);
@@ -84,8 +84,16 @@ impl<D: BlockDevice + Send + 'static> Filesystem for Ext4Filesystem<D> {
         self.inner.lock().set_mode(ino_u32(ino)?, mode)
     }
 
-    fn set_owner(&self, ino: u64, uid: Option<u32>, gid: Option<u32>) -> Result<(), FsError> {
-        self.inner.lock().set_owner(ino_u32(ino)?, uid, gid)
+    fn set_owner_as(
+        &self,
+        ino: u64,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        creds: &FsCreds,
+    ) -> Result<(), FsError> {
+        self.inner
+            .lock()
+            .set_owner_as(ino_u32(ino)?, uid, gid, creds)
     }
 
     fn init_owner(&self, ino: u64, uid: u32, gid: u32) -> Result<(), FsError> {

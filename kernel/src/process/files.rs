@@ -1,6 +1,8 @@
 //! 进程和 ELF 加载器共用同一 VFS。
-use super::{error::*, filemap::FileMappings, shm::ShmTable};
-use crate::fs::{FsError, Metadata, NodeKind, OpenFileDescription, OpenFlags, PathBase, Vfs};
+use super::{Creds, error::*, filemap::FileMappings, shm::ShmTable};
+use crate::fs::{
+    FsCreds, FsError, Metadata, NodeKind, OpenFileDescription, OpenFlags, PathBase, Vfs,
+};
 use alloc::{collections::BTreeMap, rc::Rc, sync::Arc, vec::Vec};
 use core::cell::RefCell;
 
@@ -152,22 +154,15 @@ impl BootVolume {
         }
     }
 
-    pub(super) fn info(&self, path: &str) -> Result<Metadata> {
-        self.info_at(PathBase::Root, path, true)
-    }
-
-    pub(super) fn info_at(&self, base: PathBase<'_>, path: &str, follow: bool) -> Result<Metadata> {
-        self.vfs.stat(base, path, follow).map_err(FsError::to_errno)
-    }
-
-    pub(super) fn read_only_with_follow(
+    pub(super) fn info_at_as(
         &self,
         base: PathBase<'_>,
         path: &str,
         follow: bool,
-    ) -> Result<bool> {
+        creds: &FsCreds,
+    ) -> Result<Metadata> {
         self.vfs
-            .read_only_with_follow(base, path, follow)
+            .stat_as(base, path, follow, creds)
             .map_err(FsError::to_errno)
     }
 
@@ -177,19 +172,20 @@ impl BootVolume {
         flags: OpenFlags,
         mode: u16,
     ) -> Result<Arc<OpenFileDescription>> {
-        self.open_at(PathBase::Root, path, flags, mode)
+        self.open_at_as(PathBase::Root, path, flags, mode, &FsCreds::root())
     }
 
-    pub(super) fn open_at(
+    pub(super) fn open_at_as(
         &self,
         base: PathBase<'_>,
         path: &str,
         flags: OpenFlags,
         mode: u16,
+        creds: &FsCreds,
     ) -> Result<Arc<OpenFileDescription>> {
         let node = self
             .vfs
-            .open(base, path, flags, mode)
+            .open_as(base, path, flags, mode, creds)
             .map_err(FsError::to_errno)?;
         if node.kind() == NodeKind::RegularFile
             && node.flags().contains(OpenFlags::TRUNC)
@@ -200,19 +196,20 @@ impl BootVolume {
         Ok(node)
     }
 
-    pub(super) fn executable(&self, path: &str) -> Result<Executable> {
-        self.executable_at(PathBase::Root, path)
-    }
-
-    pub(super) fn executable_at(&self, base: PathBase<'_>, path: &str) -> Result<Executable> {
-        let node = self.open_at(base, path, OpenFlags::RDONLY, 0)?;
+    pub(super) fn executable_at(
+        &self,
+        base: PathBase<'_>,
+        path: &str,
+        creds: &Creds,
+    ) -> Result<Executable> {
+        let node = self
+            .vfs
+            .open_exec_as(base, path, &creds.fs_creds())
+            .map_err(FsError::to_errno)?;
         let info = node.stat().map_err(FsError::to_errno)?;
-        if info.kind != NodeKind::RegularFile || info.mode & 0o111 == 0 {
-            return Err(EACCES);
-        }
         Ok(Executable {
             node,
-            size: info.size,
+            info,
             mappings: self.files.mappings.clone(),
         })
     }
@@ -221,11 +218,15 @@ impl BootVolume {
 /// 装载期间保持 inode 打开。定位读取不改变描述符偏移，并能看到尚未同步的共享页。
 pub(super) struct Executable {
     node: Arc<OpenFileDescription>,
-    pub size: u64,
+    pub info: Metadata,
     mappings: Rc<FileMappings>,
 }
 
 impl Executable {
+    pub fn is_nosuid(&self) -> bool {
+        self.node.is_nosuid()
+    }
+
     pub fn path_hint(&self) -> &str {
         self.node.path_hint()
     }
@@ -233,7 +234,7 @@ impl Executable {
     pub fn check_range(&self, offset: u64, size: usize) -> Result<()> {
         offset
             .checked_add(size as u64)
-            .filter(|end| *end <= self.size)
+            .filter(|end| *end <= self.info.size)
             .map(|_| ())
             .ok_or(ENOEXEC)
     }

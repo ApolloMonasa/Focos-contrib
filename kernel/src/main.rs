@@ -18,7 +18,7 @@ use focos_kernel::block::{
 use focos_kernel::drivers::virtio_blk::VirtIOBlock;
 use focos_kernel::fs::{
     DevFs, Ext4Filesystem, Ext4Fs, Fat32Fs, FsClock, FsError, MountNamespace, NullConsole,
-    OpenFlags, ProcFs, ProcStateProvider, TmpFs, Vfs, unpack_newc_cpio,
+    OpenFlags, ProcFs, ProcStateProvider, ProcTaskStatus, TmpFs, Vfs, unpack_newc_cpio,
 };
 use focos_kernel::process;
 use focos_kernel::{hal, mm, platform};
@@ -97,6 +97,14 @@ impl ProcStateProvider for KernelProcProvider {
     fn pid_mounts_text(&self, pid: u64) -> Option<String> {
         process::runtime::current_mount_namespace(Some(pid))
             .map(|ns| Vfs::from_namespace(ns).mounts_text())
+    }
+
+    fn self_status(&self) -> Option<ProcTaskStatus> {
+        process::runtime::task_status(None)
+    }
+
+    fn pid_status(&self, pid: u64) -> Option<ProcTaskStatus> {
+        process::runtime::task_status(Some(pid))
     }
 
     fn cmdline(&self) -> String {

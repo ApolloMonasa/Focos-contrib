@@ -13,6 +13,7 @@ pub enum FsError {
     NotEmpty,
     InvalidInput,
     PermissionDenied,
+    NotPermitted,
     ReadOnly,
     NoSpace,
     NoMemory,
@@ -38,6 +39,7 @@ impl FsError {
     /// 转换为标准 Linux 正数 errno 编码（系统调用返回时取负值）。
     pub const fn to_errno(self) -> isize {
         match self {
+            Self::NotPermitted => 1,      // EPERM
             Self::NotFound => 2,          // ENOENT
             Self::Io => 5,                // EIO
             Self::BadFd => 9,             // EBADF

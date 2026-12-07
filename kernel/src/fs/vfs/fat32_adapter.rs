@@ -8,39 +8,50 @@ use spin::Mutex;
 use crate::block::BlockDevice;
 use crate::fs::error::FsError;
 use crate::fs::fat32::{Fat32Fs, Fat32Stat};
-use crate::fs::vfs::{DirEntry, FileTime, Filesystem, FsStats, Metadata};
+use crate::fs::vfs::{DirEntry, FileTime, Filesystem, FsCreds, FsStats, Metadata, NodeKind};
 
 static NEXT_FAT_DEV_ID: AtomicU64 = AtomicU64::new(100);
 
 /// 线程安全封装的可读写/只读 FAT32 VFS 后端。
 pub struct Fat32Filesystem<D: BlockDevice + Send + 'static> {
     dev_id: u64,
+    dir_mask: u16,
     inner: Mutex<Fat32Fs<D>>,
 }
 
 impl<D: BlockDevice + Send + 'static> Fat32Filesystem<D> {
     pub fn new(fs: Fat32Fs<D>) -> Self {
+        Self::with_dir_mask(fs, 0o022)
+    }
+
+    pub(crate) fn with_dir_mask(fs: Fat32Fs<D>, dir_mask: u16) -> Self {
         Self {
             dev_id: NEXT_FAT_DEV_ID.fetch_add(1, Ordering::Relaxed),
+            dir_mask,
             inner: Mutex::new(fs),
         }
     }
-}
 
-fn map_stat(dev_id: u64, st: Fat32Stat) -> Metadata {
-    Metadata {
-        dev: dev_id,
-        ino: st.ino,
-        kind: st.kind,
-        mode: st.mode,
-        uid: 0,
-        gid: 0,
-        nlink: st.nlink,
-        size: st.size,
-        blocks: st.blocks,
-        atime: i64::from(st.atime),
-        mtime: i64::from(st.mtime),
-        ctime: i64::from(st.ctime),
+    fn map_stat(&self, st: Fat32Stat) -> Metadata {
+        let mode = if st.kind == NodeKind::Directory {
+            (st.mode & !0o777) | (0o777 & !self.dir_mask)
+        } else {
+            st.mode
+        };
+        Metadata {
+            dev: self.dev_id,
+            ino: st.ino,
+            kind: st.kind,
+            mode,
+            uid: 0,
+            gid: 0,
+            nlink: st.nlink,
+            size: st.size,
+            blocks: st.blocks,
+            atime: i64::from(st.atime),
+            mtime: i64::from(st.mtime),
+            ctime: i64::from(st.ctime),
+        }
     }
 }
 
@@ -66,18 +77,47 @@ impl<D: BlockDevice + Send + 'static> Filesystem for Fat32Filesystem<D> {
         self.inner.lock().set_times(ino, times)
     }
 
+    fn set_owner_as(
+        &self,
+        ino: u64,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        _creds: &FsCreds,
+    ) -> Result<(), FsError> {
+        let fs = self.inner.lock();
+        if fs.is_read_only() {
+            return Err(FsError::ReadOnly);
+        }
+        fs.stat(ino)?;
+        // FAT32 的属主是挂载默认值，目录项没有 UID/GID 字段。
+        if uid.is_none_or(|u| u == 0) && gid.is_none_or(|g| g == 0) {
+            Ok(())
+        } else {
+            Err(FsError::NotPermitted)
+        }
+    }
+
+    fn init_owner(&self, ino: u64, _uid: u32, _gid: u32) -> Result<(), FsError> {
+        let fs = self.inner.lock();
+        if fs.is_read_only() {
+            return Err(FsError::ReadOnly);
+        }
+        fs.stat(ino)?;
+        Ok(())
+    }
+
     fn root_inode(&self) -> u64 {
         self.inner.lock().root_inode()
     }
 
     fn stat(&self, ino: u64) -> Result<Metadata, FsError> {
         let st = self.inner.lock().stat(ino)?;
-        Ok(map_stat(self.dev_id, st))
+        Ok(self.map_stat(st))
     }
 
     fn lookup(&self, parent: u64, name: &str) -> Result<Option<Metadata>, FsError> {
         let found = self.inner.lock().lookup(parent, name)?;
-        Ok(found.map(|st| map_stat(self.dev_id, st)))
+        Ok(found.map(|st| self.map_stat(st)))
     }
 
     fn read_dir(&self, dir_ino: u64) -> Result<Vec<DirEntry>, FsError> {
@@ -113,12 +153,12 @@ impl<D: BlockDevice + Send + 'static> Filesystem for Fat32Filesystem<D> {
 
     fn create_file(&self, parent: u64, name: &str, mode: u16) -> Result<Metadata, FsError> {
         let st = self.inner.lock().create_file(parent, name, mode)?;
-        Ok(map_stat(self.dev_id, st))
+        Ok(self.map_stat(st))
     }
 
     fn create_dir(&self, parent: u64, name: &str, mode: u16) -> Result<Metadata, FsError> {
         let st = self.inner.lock().create_dir(parent, name, mode)?;
-        Ok(map_stat(self.dev_id, st))
+        Ok(self.map_stat(st))
     }
 
     fn create_symlink(
