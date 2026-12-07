@@ -1387,3 +1387,137 @@ fn fat32_fixed_ownership_survives_remount() {
     assert_eq!(ro.set_owner(ino, None, None), Err(FsError::ReadOnly));
     assert_eq!(ro.init_owner(ino, 1000, 1000), Err(FsError::ReadOnly));
 }
+
+#[test]
+fn non_bind_remount_to_read_only_syncs_backend_and_preserves_flags_on_error() {
+    use crate::fs::vfs::{DirEntry, Filesystem, FsStats, Metadata, TmpFs};
+    use alloc::string::String;
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct SyncSpyFs {
+        inner: TmpFs,
+        syncs: AtomicUsize,
+        fail_sync: AtomicBool,
+    }
+
+    impl Filesystem for SyncSpyFs {
+        fn name(&self) -> &'static str {
+            self.inner.name()
+        }
+        fn root_inode(&self) -> u64 {
+            self.inner.root_inode()
+        }
+        fn stat(&self, ino: u64) -> Result<Metadata, FsError> {
+            self.inner.stat(ino)
+        }
+        fn lookup(&self, dir_ino: u64, name: &str) -> Result<Option<Metadata>, FsError> {
+            self.inner.lookup(dir_ino, name)
+        }
+        fn read_dir(&self, dir_ino: u64) -> Result<Vec<DirEntry>, FsError> {
+            self.inner.read_dir(dir_ino)
+        }
+        fn read_at(&self, ino: u64, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+            self.inner.read_at(ino, offset, buf)
+        }
+        fn write_at(&self, ino: u64, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+            self.inner.write_at(ino, offset, data)
+        }
+        fn truncate(&self, ino: u64, size: u64) -> Result<(), FsError> {
+            self.inner.truncate(ino, size)
+        }
+        fn create_file(&self, dir_ino: u64, name: &str, mode: u16) -> Result<Metadata, FsError> {
+            self.inner.create_file(dir_ino, name, mode)
+        }
+        fn create_dir(&self, dir_ino: u64, name: &str, mode: u16) -> Result<Metadata, FsError> {
+            self.inner.create_dir(dir_ino, name, mode)
+        }
+        fn create_symlink(
+            &self,
+            dir_ino: u64,
+            name: &str,
+            target: &str,
+        ) -> Result<Metadata, FsError> {
+            self.inner.create_symlink(dir_ino, name, target)
+        }
+        fn read_symlink(&self, ino: u64) -> Result<String, FsError> {
+            self.inner.read_symlink(ino)
+        }
+        fn hard_link(&self, target: u64, parent: u64, name: &str) -> Result<Metadata, FsError> {
+            self.inner.hard_link(target, parent, name)
+        }
+        fn unlink(&self, dir_ino: u64, name: &str) -> Result<(u64, bool), FsError> {
+            self.inner.unlink(dir_ino, name)
+        }
+        fn rmdir(&self, dir_ino: u64, name: &str) -> Result<(u64, bool), FsError> {
+            self.inner.rmdir(dir_ino, name)
+        }
+        fn reap_unlinked(&self, ino: u64) -> Result<(), FsError> {
+            self.inner.reap_unlinked(ino)
+        }
+        fn rename(
+            &self,
+            old_dir: u64,
+            old_name: &str,
+            new_dir: u64,
+            new_name: &str,
+        ) -> Result<Option<(u64, bool)>, FsError> {
+            self.inner.rename(old_dir, old_name, new_dir, new_name)
+        }
+        fn sync(&self) -> Result<(), FsError> {
+            self.syncs.fetch_add(1, Ordering::SeqCst);
+            if self.fail_sync.load(Ordering::SeqCst) {
+                Err(FsError::Io)
+            } else {
+                Ok(())
+            }
+        }
+        fn stats(&self) -> Result<FsStats, FsError> {
+            self.inner.stats()
+        }
+    }
+
+    let root = FsCreds::root();
+    let fs = Arc::new(SyncSpyFs {
+        inner: TmpFs::with_clock(77, Default::default()),
+        syncs: AtomicUsize::new(0),
+        fail_sync: AtomicBool::new(true),
+    });
+    let vfs = Vfs::new(tmpfs(1));
+    for path in ["/mnt", "/bind"] {
+        vfs.mkdir("/", path, 0o755).unwrap();
+    }
+    vfs.mount("/mnt", fs.clone()).unwrap();
+    vfs.bind_mount("/", "/mnt", "/bind", false).unwrap();
+
+    // MS_REMOUNT | MS_BIND 切只读不触发后端 sync，也不影响原挂载点。
+    vfs.remount_mount_flags_with_nosuid_as("/", "/bind", true, true, &root)
+        .unwrap();
+    assert_eq!(fs.syncs.load(Ordering::SeqCst), 0);
+    assert!(vfs.stats("/", "/bind").unwrap().read_only);
+    assert!(!vfs.stats("/", "/mnt").unwrap().read_only);
+
+    // 非绑定 MS_REMOUNT 从 rw 切 ro 前执行 sync；失败时保持原挂载标志不变。
+    assert_eq!(
+        vfs.remount_mount_as("/", "/mnt", true, true, &root),
+        Err(FsError::Io)
+    );
+    assert_eq!(fs.syncs.load(Ordering::SeqCst), 1);
+    let mnt_stats = vfs.stats("/", "/mnt").unwrap();
+    assert!(!mnt_stats.read_only);
+    assert!(!mnt_stats.nosuid);
+
+    // sync 成功后切换为 ro,nosuid；已在 ro 状态重复重挂载或切回 rw 不再额外触发切只读 sync。
+    fs.fail_sync.store(false, Ordering::SeqCst);
+    vfs.remount_mount_as("/", "/mnt", true, true, &root)
+        .unwrap();
+    assert_eq!(fs.syncs.load(Ordering::SeqCst), 2);
+    let mnt_stats = vfs.stats("/", "/mnt").unwrap();
+    assert!(mnt_stats.read_only);
+    assert!(mnt_stats.nosuid);
+
+    vfs.remount_mount_as("/", "/mnt", true, false, &root)
+        .unwrap();
+    vfs.remount_mount_as("/", "/mnt", false, false, &root)
+        .unwrap();
+    assert_eq!(fs.syncs.load(Ordering::SeqCst), 2);
+}

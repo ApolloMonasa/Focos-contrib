@@ -1588,10 +1588,22 @@ impl Scheduler {
                     PathBase::Root,
                     &path,
                     open_flags,
-                    0o600,
+                    0o777,
                     &FsCreds::root(),
                 )?;
                 let _ = volume.vfs.unlink(PathBase::Root, &path);
+                if let Err(err) = task
+                    .fds
+                    .get(fd)
+                    .and_then(|file| file.node().cloned())
+                    .and_then(|node| {
+                        node.init_owner(task.creds.euid, task.creds.egid)
+                            .map_err(FsError::to_errno)
+                    })
+                {
+                    let _ = task.fds.close(fd);
+                    return Err(err);
+                }
                 fd
             }
             nr::SENDFILE => copy_between_fds(task, b, a, c, 0, d, false)?,
@@ -2543,6 +2555,9 @@ fn mount_fs(
                     flags & MS_REC != 0,
                     &creds,
                 )
+            }
+            MS_REMOUNT => {
+                vfs.remount_mount_as(target.base(), &target.name, want_ro, nosuid, &creds)
             }
             _ => vfs.remount_mount_flags_with_nosuid_as(
                 target.base(),

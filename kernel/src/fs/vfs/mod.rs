@@ -1414,7 +1414,7 @@ impl Vfs {
         read_only: bool,
         creds: &FsCreds,
     ) -> Result<(), FsError> {
-        self.remount_mount_flags_inner(cwd, target, read_only, None, creds)
+        self.remount_mount_flags_inner(cwd, target, read_only, None, false, creds)
     }
 
     pub fn remount_mount_flags_with_nosuid<'a>(
@@ -1435,7 +1435,18 @@ impl Vfs {
         nosuid: bool,
         creds: &FsCreds,
     ) -> Result<(), FsError> {
-        self.remount_mount_flags_inner(cwd, target, read_only, Some(nosuid), creds)
+        self.remount_mount_flags_inner(cwd, target, read_only, Some(nosuid), false, creds)
+    }
+
+    pub fn remount_mount_as<'a>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        target: &str,
+        read_only: bool,
+        nosuid: bool,
+        creds: &FsCreds,
+    ) -> Result<(), FsError> {
+        self.remount_mount_flags_inner(cwd, target, read_only, Some(nosuid), true, creds)
     }
 
     fn remount_mount_flags_inner<'a>(
@@ -1444,6 +1455,7 @@ impl Vfs {
         target: &str,
         read_only: bool,
         nosuid: Option<bool>,
+        sync_on_ro: bool,
         creds: &FsCreds,
     ) -> Result<(), FsError> {
         let cwd = cwd.into();
@@ -1458,11 +1470,14 @@ impl Vfs {
         if !read_only && node.mount.fs.is_read_only() {
             return Err(FsError::ReadOnly);
         }
-        if read_only
-            && !node.mount.effective_read_only()
-            && node.mount.writable_files.load(Ordering::Relaxed) != 0
-        {
-            return Err(FsError::Busy);
+        let was_read_only = node.mount.effective_read_only();
+        if read_only && !was_read_only {
+            if node.mount.writable_files.load(Ordering::Relaxed) != 0 {
+                return Err(FsError::Busy);
+            }
+            if sync_on_ro {
+                node.mount.fs.sync()?;
+            }
         }
         node.mount.read_only.store(read_only, Ordering::Relaxed);
         if let Some(nosuid) = nosuid {

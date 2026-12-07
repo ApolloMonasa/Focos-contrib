@@ -21,6 +21,7 @@ PROCESS_CASES = {
     "setgroups_root_validation_and_sort": 0,
     "getgroups_validation_and_dups": 4,
     "proc_status_empty_and_populated_creds": 0,
+    "memfd_create_unpriv_owner_and_dac": 0,
     "exec_suid_updates_euid_suid_preserves_ruid_groups": 0,
     "exec_sgid_with_ixgrp_updates_egid_sgid": 0,
     "exec_sgid_without_ixgrp_ignored": 0,

@@ -49,6 +49,8 @@ const NR_EXIT: usize = 93;
 const NR_EXIT_GROUP: usize = 94;
 const NR_FCHMOD: usize = 52;
 const NR_FCHOWNAT: usize = 54;
+const NR_FSTAT: usize = 80;
+const NR_MEMFD_CREATE: usize = 279;
 const NR_MKDIRAT: usize = 34;
 const NR_MOUNT: usize = 40;
 const NR_NEWFSTATAT: usize = 79;
@@ -403,6 +405,40 @@ fn check_groups() {
     });
     case("proc_status_empty_and_populated_creds", 0);
     setgroups(&[]);
+
+    as_user(USER, &[GROUP as u32], || {
+        sc(NR_UMASK, 0o077, 0, 0, 0, 0, 0);
+        let fd = ok(sc(
+            NR_MEMFD_CREATE,
+            c"mfd-cred".as_ptr() as usize,
+            1,
+            0,
+            0,
+            0,
+            0,
+        ));
+        let mut st = Stat::default();
+        assert_eq!(sc(NR_FSTAT, fd, (&raw mut st) as usize, 0, 0, 0, 0), 0);
+        assert_eq!(st.mode & 0o7777, 0o777);
+        assert_eq!((st.uid, st.gid), (USER as u32, USER as u32));
+        assert_eq!(sc(NR_FCHMOD, fd, 0o640, 0, 0, 0, 0), 0);
+        assert_eq!(sc(NR_FCHOWN, fd, ID_KEEP, GROUP, 0, 0, 0), 0);
+        assert_eq!(sc(NR_FCHOWN, fd, ID_KEEP, OTHER, 0, 0, 0), -1);
+        let explicit = [
+            Timespec { sec: 123, nsec: 0 },
+            Timespec { sec: 456, nsec: 0 },
+        ];
+        assert_eq!(
+            sc(NR_UTIMENSAT, fd, 0, explicit.as_ptr() as usize, 0, 0, 0),
+            0
+        );
+        assert_eq!(sc(NR_FSTAT, fd, (&raw mut st) as usize, 0, 0, 0, 0), 0);
+        assert_eq!(st.mode & 0o7777, 0o640);
+        assert_eq!((st.uid, st.gid), (USER as u32, GROUP as u32));
+        assert_eq!((st.atime.sec, st.mtime.sec), (123, 456));
+        assert_eq!(close(fd), 0);
+    });
+    case("memfd_create_unpriv_owner_and_dac", 0);
 }
 
 fn proc_path(buf: &mut PathBuffer, pid: isize, entry: &str) {
