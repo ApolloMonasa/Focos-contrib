@@ -828,3 +828,90 @@ fn read_only_devfs_bind_allows_device_io_but_rejects_metadata_changes() {
         assert_eq!(vfs.unlink("/", path), Err(FsError::ReadOnly));
     }
 }
+
+#[test]
+fn nosuid_flags_follow_mounts_and_change_only_on_the_remounted_view() {
+    let vfs = Vfs::new(tmpfs(1));
+    for path in ["/source", "/bind"] {
+        vfs.mkdir("/", path, 0o755).unwrap();
+    }
+    vfs.mount_existing_with_flags("/", "/source", None, false, true, || Ok(tmpfs(2)))
+        .unwrap();
+    vfs.bind_mount("/", "/source", "/bind", false).unwrap();
+    let child = vfs.clone_namespace();
+    let bound = vfs.open("/", "/bind", OpenFlags::PATH, 0).unwrap();
+    assert!(bound.is_nosuid());
+    assert!(bound.stats().unwrap().nosuid);
+    assert!(vfs.mounts_text().contains(" /bind tmpfs rw,nosuid 0 0\n"));
+
+    vfs.remount_mount_flags("/", "/bind", true).unwrap();
+    assert!(vfs.mounts_text().contains(" /bind tmpfs ro,nosuid 0 0\n"));
+    vfs.remount_mount_flags_with_nosuid("/", "/bind", true, false)
+        .unwrap();
+    assert!(!bound.is_nosuid());
+    let stats = bound.stats().unwrap();
+    assert!(stats.read_only);
+    assert!(!stats.nosuid);
+    assert!(vfs.mounts_text().contains(" /bind tmpfs ro 0 0\n"));
+    assert!(vfs.mounts_text().contains(" /source tmpfs rw,nosuid 0 0\n"));
+    assert!(child.mounts_text().contains(" /bind tmpfs rw,nosuid 0 0\n"));
+}
+
+#[test]
+fn proc_formats_task_status_and_stat() {
+    use super::{ProcFs, ProcStateProvider, ProcTaskStatus};
+    use alloc::string::String;
+
+    struct Provider;
+
+    impl ProcStateProvider for Provider {
+        fn mounts_text(&self) -> String {
+            String::new()
+        }
+
+        fn memory_kib(&self) -> (u64, u64) {
+            (0, 0)
+        }
+
+        fn self_status(&self) -> Option<ProcTaskStatus> {
+            self.pid_status(42)
+        }
+
+        fn pid_exists(&self, pid: u64) -> bool {
+            matches!(pid, 42 | 43)
+        }
+
+        fn pid_status(&self, pid: u64) -> Option<ProcTaskStatus> {
+            (pid == 42).then(|| ProcTaskStatus {
+                name: "worker".into(),
+                state: "S (sleeping)",
+                tgid: pid,
+                pid,
+                ppid: 3,
+                uid: [10, 11, 12, 11],
+                gid: [20, 21, 22, 21],
+                groups: Arc::from([100, 200, 200]),
+                threads: 2,
+            })
+        }
+    }
+
+    let vfs = Vfs::new(tmpfs(1));
+    vfs.mount("/proc", Arc::new(ProcFs::new(Arc::new(Provider))))
+        .unwrap();
+    let read = |path| {
+        let file = vfs.open("/", path, OpenFlags::RDONLY, 0).unwrap();
+        let mut text = [0; 256];
+        let len = file.read(&mut text).unwrap();
+        String::from_utf8(text[..len].to_vec()).unwrap()
+    };
+    let expected = concat!(
+        "Name:\tworker\nState:\tS (sleeping)\nTgid:\t42\nPid:\t42\nPPid:\t3\n",
+        "Uid:\t10\t11\t12\t11\nGid:\t20\t21\t22\t21\nGroups:\t100 200 200 \nThreads:\t2\n",
+    );
+    assert_eq!(read("/proc/self/status"), expected);
+    assert_eq!(read("/proc/42/status"), expected);
+    assert!(read("/proc/43/status").contains("\nGroups:\t \n"));
+    assert!(read("/proc/self/stat").starts_with("42 (worker) S 3 "));
+    assert!(read("/proc/42/stat").starts_with("42 (worker) S 3 "));
+}

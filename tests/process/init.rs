@@ -535,6 +535,141 @@ fn exec_check(path: &core::ffi::CStr, arg: &core::ffi::CStr, expected: i32) {
     assert_eq!(wait(child), expected << 8);
 }
 
+fn check_exec_credentials() {
+    const CWD: usize = (-100isize) as usize;
+    const INVALID: usize = 0xdead_beef;
+    const MOUNT: &core::ffi::CStr = c"/tmp/exec-creds";
+    const ELF: &core::ffi::CStr = c"/tmp/exec-creds/image";
+    let dir = MOUNT.as_ptr() as usize;
+    assert_eq!(call(97, 0x20000, 0, 0), 0); // CLONE_NEWNS
+    assert_eq!(call(34, CWD, dir, 0o755), 0);
+    assert_eq!(
+        syscall(
+            40,
+            [
+                c"none".as_ptr() as usize,
+                dir,
+                c"tmpfs".as_ptr() as usize,
+                0,
+                0,
+                0
+            ]
+        ),
+        0
+    );
+    let input = call(56, CWD, c"/init".as_ptr() as usize, 0);
+    let output = syscall(56, [CWD, ELF.as_ptr() as usize, 0xc1, 0o700, 0, 0]);
+    assert!(input >= 0 && output >= 0);
+    let mut bytes = [0; 4096];
+    loop {
+        let n = read(input as usize, &mut bytes);
+        assert!(n >= 0);
+        if n == 0 {
+            break;
+        }
+        assert_eq!(write(output as usize, &bytes[..n as usize]), n);
+    }
+    assert_eq!(call(55, output as usize, 0, 200), 0); // fchown
+    assert_eq!(call(52, output as usize, 0o6750, 0), 0); // fchmod
+    assert_eq!(call(57, output as usize, 0, 0), 0);
+    assert_eq!(call(57, input as usize, 0, 0), 0);
+
+    assert_eq!(call(159, 0, INVALID, 0), 0);
+    assert_eq!(call(158, 1, INVALID, 0), 0);
+    assert_eq!(call(159, usize::MAX, INVALID, 0), -22);
+    assert_eq!(call(159, 1, INVALID, 0), -14);
+    let groups = [300u32, 100, 300, 200];
+    assert_eq!(call(159, 4, groups.as_ptr() as usize, 0), 0);
+    assert_eq!(call(159, 1, [u32::MAX].as_ptr() as usize, 0), -22);
+    assert_eq!(call(158, 0, INVALID, 0), 4);
+    assert_eq!(call(158, 3, INVALID, 0), -22);
+    assert_eq!(call(158, 4, INVALID, 0), -14);
+    assert_eq!(call(158, usize::MAX, INVALID, 0), -22);
+
+    for (no_new_privs, nosuid) in [(false, false), (true, false), (false, true)] {
+        let mount_flags = 0x20 | if nosuid { 2 } else { 0 }; // MS_REMOUNT | MS_NOSUID
+        assert_eq!(syscall(40, [0, dir, 0, mount_flags, 0, 0]), 0);
+        let mut stats = [0u64; 15];
+        assert_eq!(call(43, dir, stats.as_mut_ptr() as usize, 0), 0);
+        assert_eq!(stats[10], 0x20 | (u64::from(nosuid) << 1));
+        let pid = fork();
+        if pid == 0 {
+            assert_eq!(call(144, 1000, 0, 0), 0); // setgid
+            assert_eq!(call(146, 1000, 0, 0), 0); // setuid
+            assert_eq!(call(167, 3, 0, 0), 0);
+            for size in [0, 70000, usize::MAX] {
+                assert_eq!(call(159, size, INVALID, 0), -1);
+            }
+            if no_new_privs {
+                assert_eq!(call(167, 38, 1, 0), 0);
+            }
+            assert_eq!(call(167, 4, 1, 0), 0);
+            assert_eq!(call(221, c"/no-exec-image".as_ptr() as usize, 0, 0), -2);
+            assert_eq!(call(221, c"/broken".as_ptr() as usize, 0, 0), -8);
+            assert_eq!(call(167, 3, 0, 0), 1);
+            assert_eq!(call(175, 0, 0, 0), 1000);
+            exec_with_arg(
+                ELF,
+                if no_new_privs || nosuid {
+                    c"creds-plain"
+                } else {
+                    c"creds-setid"
+                },
+            );
+        }
+        assert_eq!(wait(pid), 0);
+    }
+    assert_eq!(call(39, dir, 0, 0), 0); // umount2
+    assert_eq!(call(35, CWD, dir, 0x200), 0);
+}
+
+fn check_exec_credential_result(elevated: bool) -> ! {
+    const CWD: usize = (-100isize) as usize;
+    let mut groups = [0u32; 4];
+    assert_eq!(call(158, groups.len(), groups.as_mut_ptr() as usize, 0), 4);
+    assert_eq!(groups, [100, 200, 300, 300]);
+    assert_eq!(call(174, 0, 0, 0), 1000);
+    assert_eq!(call(176, 0, 0, 0), 1000);
+    assert_eq!(call(175, 0, 0, 0), if elevated { 0 } else { 1000 });
+    assert_eq!(call(177, 0, 0, 0), if elevated { 200 } else { 1000 });
+    assert_eq!(call(167, 3, 0, 0), isize::from(!elevated));
+
+    let fd = call(56, CWD, c"/proc/self/status".as_ptr() as usize, 0);
+    assert!(fd >= 0);
+    let mut text = [0; 256];
+    let len = read(fd as usize, &mut text);
+    assert!(len > 0);
+    let text = core::str::from_utf8(&text[..len as usize]).unwrap();
+    assert!(text.starts_with("Name:\timage\n"));
+    assert!(text.contains("\nGroups:\t100 200 300 300 \n"));
+    let exe = c"/proc/1/exe".as_ptr() as usize;
+    let mut link = [0; 16];
+    let link_len = syscall(78, [CWD, exe, link.as_mut_ptr() as usize, link.len(), 0, 0]);
+    let other = call(56, CWD, exe, 0);
+    let mut stat = [0u8; 128];
+    let stat_result = syscall(79, [CWD, exe, stat.as_mut_ptr() as usize, 0, 0, 0]);
+    if elevated {
+        assert!(text.contains("\nUid:\t1000\t0\t0\t0\nGid:\t1000\t200\t200\t200\n"));
+        assert_eq!(link_len, 5);
+        assert_eq!(&link[..5], b"/init");
+        assert!(other >= 0);
+        assert_eq!(stat_result, 0);
+    } else {
+        assert!(text.contains("\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\n"));
+        assert_eq!((link_len, other, stat_result), (-13, -13, -13));
+        assert_eq!(call(221, exe, 0, 0), -13);
+    }
+    let mounts = call(56, CWD, c"/proc/1/mounts".as_ptr() as usize, 0);
+    assert!(mounts >= 0);
+    let mut mount_text = [0; 1024];
+    let n = read(mounts as usize, &mut mount_text);
+    assert!(n > 0);
+    let mounts = core::str::from_utf8(&mount_text[..n as usize]).unwrap();
+    assert!(mounts.contains(" /tmp tmpfs rw "));
+    assert!(!mounts.contains(" /tmp/exec-creds "));
+    exit(0);
+}
+
 fn bind_suite_and_exec(lib: &core::ffi::CStr, app: &core::ffi::CStr) {
     const CLONE_NEWNS: usize = 0x0002_0000;
     const MS_BIND: usize = 4096;
@@ -2690,6 +2825,8 @@ extern "C" fn start(stack: *const usize) -> ! {
                 }
                 exit(40);
             }
+            b"creds-setid" => check_exec_credential_result(true),
+            b"creds-plain" => check_exec_credential_result(false),
             b"cleanup" => check_group_cleanup(),
             b"deadlock" => {
                 let mut fds = [0i32; 2];
@@ -2775,6 +2912,10 @@ extern "C" fn start(stack: *const usize) -> ! {
         probe(b"user: pipe edges", check_pipe_edges),
         probe(b"user: poll and select", check_poll),
         probe(b"user: byte argv/envp", check_byte_exec),
+        probe(
+            b"user: supplementary groups and exec credentials",
+            check_exec_credentials,
+        ),
     ];
     assert!(checks.into_iter().all(|ok| ok));
     check_pipe_writev();

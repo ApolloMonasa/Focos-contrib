@@ -23,7 +23,7 @@ use crate::fs::ext4::FsClock;
 pub use ext4_adapter::Ext4Filesystem;
 pub use fat32_adapter::Fat32Filesystem;
 pub use fd::{FdTable, OpenFileDescription};
-pub use pseudo::{ConsoleIo, DevFs, NullConsole, ProcFs, ProcStateProvider};
+pub use pseudo::{ConsoleIo, DevFs, NullConsole, ProcFs, ProcStateProvider, ProcTaskStatus};
 pub use tmpfs::TmpFs;
 
 const MAX_SYMLINK_DEPTH: usize = 40;
@@ -82,6 +82,7 @@ pub struct FsStats {
     pub free_inodes: u64,
     pub id: u64,
     pub read_only: bool,
+    pub nosuid: bool,
 }
 
 impl FsStats {
@@ -278,6 +279,7 @@ pub struct Mount {
     pub(crate) root_ino: u64,
     pub(crate) root_kind: NodeKind,
     read_only: AtomicBool,
+    nosuid: AtomicBool,
     writable_files: AtomicUsize,
     pins_root: bool,
     pub(crate) backing_dev: Option<usize>,
@@ -337,6 +339,7 @@ impl Mount {
             root_ino: self.root_ino,
             root_kind: self.root_kind,
             read_only: AtomicBool::new(self.read_only.load(Ordering::Relaxed)),
+            nosuid: AtomicBool::new(self.is_nosuid()),
             writable_files: AtomicUsize::new(0),
             pins_root: self.pins_root,
             backing_dev,
@@ -356,6 +359,10 @@ impl Mount {
             .then_some(ns)
     }
 
+    pub fn is_nosuid(&self) -> bool {
+        self.nosuid.load(Ordering::Relaxed)
+    }
+
     pub fn effective_read_only(&self) -> bool {
         self.read_only.load(Ordering::Relaxed) || self.fs.is_read_only()
     }
@@ -371,6 +378,7 @@ impl Mount {
     fn stats(&self) -> Result<FsStats, FsError> {
         let mut stats = self.fs.stats()?;
         stats.read_only |= self.effective_read_only();
+        stats.nosuid |= self.is_nosuid();
         Ok(stats)
     }
 }
@@ -841,7 +849,7 @@ impl Vfs {
                 root_fs,
                 (MountAttachment::Root, None),
                 backing_dev.map(|dev| Arc::as_ptr(dev) as *const () as usize),
-                false,
+                (false, false),
                 "/".into(),
             );
             MountNamespace {
@@ -886,16 +894,18 @@ impl Vfs {
         fs: Arc<dyn Filesystem>,
         location: (MountAttachment, Option<u64>),
         backing_dev: Option<usize>,
-        read_only: bool,
+        flags: (bool, bool),
         mount_point_hint: String,
     ) -> Arc<Mount> {
         let (attachment, attachment_parent_ino) = location;
+        let (read_only, nosuid) = flags;
         Mount {
             id: core.next_mount_id(),
             fs_key: fs_instance_key(&fs),
             root_ino: fs.root_inode(),
             root_kind: NodeKind::Directory,
             read_only: AtomicBool::new(read_only),
+            nosuid: AtomicBool::new(nosuid),
             writable_files: AtomicUsize::new(0),
             pins_root: false,
             fs,
@@ -961,7 +971,7 @@ impl Vfs {
             fs,
             location,
             None,
-            false,
+            (false, false),
             hint,
         );
         self.ns.mounts.write().push(mount);
@@ -1011,6 +1021,21 @@ impl Vfs {
     where
         F: FnOnce() -> Result<Arc<dyn Filesystem>, isize>,
     {
+        self.mount_existing_with_flags(cwd, target, backing_dev, read_only, false, build_fs)
+    }
+
+    pub fn mount_existing_with_flags<'a, F>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        target: &str,
+        backing_dev: Option<usize>,
+        read_only: bool,
+        nosuid: bool,
+        build_fs: F,
+    ) -> Result<(), isize>
+    where
+        F: FnOnce() -> Result<Arc<dyn Filesystem>, isize>,
+    {
         let cwd = cwd.into();
         let _op = self.lock_paths([cwd]);
         let target_node = self
@@ -1052,7 +1077,7 @@ impl Vfs {
                 None,
             ),
             backing_dev,
-            read_only,
+            (read_only, nosuid),
             target_node.abs_path,
         );
         self.ns.mounts.write().push(mount);
@@ -1111,6 +1136,7 @@ impl Vfs {
             root_ino: src.meta.ino,
             root_kind: src.meta.kind,
             read_only: AtomicBool::new(src.mount.read_only.load(Ordering::Relaxed)),
+            nosuid: AtomicBool::new(src.mount.is_nosuid()),
             writable_files: AtomicUsize::new(0),
             pins_root: true,
             backing_dev: None,
@@ -1168,6 +1194,26 @@ impl Vfs {
         target: &str,
         read_only: bool,
     ) -> Result<(), FsError> {
+        self.remount_mount_flags_inner(cwd, target, read_only, None)
+    }
+
+    pub fn remount_mount_flags_with_nosuid<'a>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        target: &str,
+        read_only: bool,
+        nosuid: bool,
+    ) -> Result<(), FsError> {
+        self.remount_mount_flags_inner(cwd, target, read_only, Some(nosuid))
+    }
+
+    fn remount_mount_flags_inner<'a>(
+        &self,
+        cwd: impl Into<PathBase<'a>>,
+        target: &str,
+        read_only: bool,
+        nosuid: Option<bool>,
+    ) -> Result<(), FsError> {
         let cwd = cwd.into();
         let _op = self.lock_paths([cwd]);
         let node = self.resolve_existing(cwd, target, true)?;
@@ -1187,6 +1233,9 @@ impl Vfs {
             return Err(FsError::Busy);
         }
         node.mount.read_only.store(read_only, Ordering::Relaxed);
+        if let Some(nosuid) = nosuid {
+            node.mount.nosuid.store(nosuid, Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -1337,8 +1386,9 @@ impl Vfs {
         for m in mounts.iter() {
             let fs_name = m.fs.name();
             let opts = if m.effective_read_only() { "ro" } else { "rw" };
+            let nosuid = if m.is_nosuid() { ",nosuid" } else { "" };
             out.push_str(&format!(
-                "{fs_name} {} {fs_name} {opts} 0 0\n",
+                "{fs_name} {} {fs_name} {opts}{nosuid} 0 0\n",
                 m.mount_point_hint
             ));
         }

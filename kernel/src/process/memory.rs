@@ -473,6 +473,7 @@ impl Memory {
         argv: &[Vec<u8>],
         env: &[Vec<u8>],
         stack_limit: usize,
+        creds: &super::Creds,
     ) -> Result<(Self, UserContext)> {
         if stack_limit == 0 || stack_limit > STACK_CAPACITY {
             return Err(E2BIG);
@@ -507,7 +508,7 @@ impl Memory {
         space.heap_base = image.end;
         space.brk = image.end;
         let (entry, loader_base) = if let Some(path) = image.interpreter {
-            let loader = fs.executable(&path)?;
+            let loader = fs.executable_at(crate::fs::PathBase::Root, &path, creds)?;
             let ld = space.map_elf(&loader, true)?;
             if ld.interpreter.is_some() {
                 return Err(ENOEXEC);

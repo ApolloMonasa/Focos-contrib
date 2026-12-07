@@ -1,6 +1,7 @@
 //! ELF 启动随机数、时钟与活跃进程表。平台未提供种子或 RTC 时向调用者报告缺失。
-use crate::fs::MountNamespace;
-use alloc::{collections::BTreeSet, sync::Arc};
+use super::Task;
+use crate::fs::{MountNamespace, ProcTaskStatus};
+use alloc::{collections::BTreeMap, string::String, sync::Arc};
 use rand_chacha::{
     ChaCha20Rng,
     rand_core::{RngCore, SeedableRng},
@@ -9,50 +10,162 @@ use spin::{Mutex, Once};
 
 static ENTROPY: Mutex<Option<ChaCha20Rng>> = Mutex::new(None);
 static WALL_CLOCK: Once<(u64, u64, u64)> = Once::new();
-static ACTIVE_TGIDS: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
+pub(super) const RUNNING: &str = "R (running)";
+pub(super) const SLEEPING: &str = "S (sleeping)";
+pub(super) const STOPPED: &str = "T (stopped)";
 
-static SYSCALL_MOUNT_NS: Mutex<Option<(usize, Arc<MountNamespace>)>> = Mutex::new(None);
+struct ProcSnapshot {
+    status: ProcTaskStatus,
+    mount_ns: Option<Arc<MountNamespace>>,
+}
 
-/// 单核调度器在每次系统调用（含重试）期间提供调用任务的挂载视图。
-pub(super) fn with_mount_namespace<T>(
-    tgid: usize,
-    ns: Arc<MountNamespace>,
-    run: impl FnOnce() -> T,
-) -> T {
+impl ProcSnapshot {
+    fn new(task: &Task, state: &'static str, threads: usize) -> Self {
+        let creds = &task.creds;
+        let name = task.comm.split(|&c| c == 0).next().unwrap_or_default();
+        Self {
+            status: ProcTaskStatus {
+                name: String::from_utf8_lossy(name).into_owned(),
+                state,
+                tgid: task.tgid as u64,
+                pid: task.pid as u64,
+                ppid: task.parent as u64,
+                uid: [creds.uid, creds.euid, creds.suid, creds.euid],
+                gid: [creds.gid, creds.egid, creds.sgid, creds.egid],
+                groups: creds.groups.clone(),
+                threads,
+            },
+            mount_ns: Some(task.mount_ns.clone()),
+        }
+    }
+}
+
+static PROC_TASKS: Mutex<BTreeMap<u64, ProcSnapshot>> = Mutex::new(BTreeMap::new());
+static CURRENT_PROC: Mutex<Option<(u64, Option<ProcSnapshot>)>> = Mutex::new(None);
+
+/// 调度器在系统调用期间提供当前线程的视图。进程表平时保留组长（或仍存活的组员）。
+pub(super) fn with_current_task<T>(task: &mut Task, run: impl FnOnce(&mut Task) -> T) -> T {
     struct Scope;
     impl Drop for Scope {
         fn drop(&mut self) {
-            let current = SYSCALL_MOUNT_NS.lock().take();
+            let current = CURRENT_PROC.lock().take();
             drop(current);
         }
     }
 
-    *SYSCALL_MOUNT_NS.lock() = Some((tgid, ns));
+    let tgid = task.tgid as u64;
+    let snapshot = PROC_TASKS.lock().get(&tgid).and_then(|entry| {
+        (entry.status.pid != task.pid as u64)
+            .then(|| ProcSnapshot::new(task, RUNNING, entry.status.threads))
+    });
+    *CURRENT_PROC.lock() = Some((tgid, snapshot));
     let _scope = Scope;
-    run()
+    run(task)
+}
+
+fn query<T>(pid: Option<u64>, read: impl FnOnce(&ProcSnapshot) -> T) -> Option<T> {
+    let current = CURRENT_PROC.lock();
+    let pid = pid.or_else(|| current.as_ref().map(|(tgid, _)| *tgid))?;
+    if let Some((tgid, Some(snapshot))) = current.as_ref()
+        && *tgid == pid
+    {
+        return Some(read(snapshot));
+    }
+    PROC_TASKS.lock().get(&pid).map(read)
 }
 
 pub fn current_mount_namespace(pid: Option<u64>) -> Option<Arc<MountNamespace>> {
-    let current = SYSCALL_MOUNT_NS.lock();
-    let (tgid, ns) = current.as_ref()?;
-    pid.is_none_or(|pid| pid == *tgid as u64)
-        .then(|| ns.clone())
+    query(pid, |entry| entry.mount_ns.clone()).flatten()
 }
 
-pub fn register_tgid(tgid: usize) {
-    ACTIVE_TGIDS.lock().insert(tgid);
+pub fn task_status(pid: Option<u64>) -> Option<ProcTaskStatus> {
+    query(pid, |entry| entry.status.clone())
 }
 
-pub fn unregister_tgid(tgid: usize) {
-    ACTIVE_TGIDS.lock().remove(&tgid);
+pub(super) fn register_task(task: &Task) {
+    let old = PROC_TASKS
+        .lock()
+        .insert(task.tgid as u64, ProcSnapshot::new(task, RUNNING, 1));
+    drop(old);
 }
 
-pub fn clear_tgids() {
-    ACTIVE_TGIDS.lock().clear();
+pub(super) fn refresh_task(task: &Task) {
+    let old = {
+        let mut tasks = PROC_TASKS.lock();
+        let Some(entry) = tasks.get_mut(&(task.tgid as u64)) else {
+            return;
+        };
+        if entry.status.pid != task.pid as u64 {
+            return;
+        }
+        let snapshot = ProcSnapshot::new(task, entry.status.state, entry.status.threads);
+        core::mem::replace(entry, snapshot)
+    };
+    drop(old);
+}
+
+pub(super) fn set_task_state(task: &Task, state: &'static str) {
+    if let Some(entry) = PROC_TASKS.lock().get_mut(&(task.tgid as u64))
+        && entry.status.pid == task.pid as u64
+    {
+        entry.status.state = state;
+    }
+}
+
+pub(super) fn add_thread(tgid: usize) {
+    if let Some(entry) = PROC_TASKS.lock().get_mut(&(tgid as u64)) {
+        entry.status.threads += 1;
+    }
+}
+
+pub(super) fn remove_thread(exiting: &Task, survivor: &Task, state: &'static str) {
+    let old = {
+        let mut tasks = PROC_TASKS.lock();
+        let Some(entry) = tasks.get_mut(&(exiting.tgid as u64)) else {
+            return;
+        };
+        entry.status.threads -= 1;
+        if entry.status.pid != exiting.pid as u64 {
+            return;
+        }
+        let snapshot = ProcSnapshot::new(survivor, state, entry.status.threads);
+        core::mem::replace(entry, snapshot)
+    };
+    drop(old);
+}
+
+pub(super) fn reparent(tgid: usize, ppid: usize) {
+    if let Some(entry) = PROC_TASKS.lock().get_mut(&(tgid as u64)) {
+        entry.status.ppid = ppid as u64;
+    }
+}
+
+pub(super) fn mark_zombie(tgid: usize) {
+    let ns = {
+        let mut tasks = PROC_TASKS.lock();
+        let Some(entry) = tasks.get_mut(&(tgid as u64)) else {
+            return;
+        };
+        entry.status.pid = tgid as u64;
+        entry.status.state = "Z (zombie)";
+        entry.status.threads = 1;
+        entry.mount_ns.take()
+    };
+    drop(ns);
+}
+
+pub(super) fn unregister_tgid(tgid: usize) {
+    let old = PROC_TASKS.lock().remove(&(tgid as u64));
+    drop(old);
+}
+
+pub(super) fn clear_tgids() {
+    let map = core::mem::take(&mut *PROC_TASKS.lock());
+    drop(map);
 }
 
 pub fn tgid_exists(tgid: usize) -> bool {
-    ACTIVE_TGIDS.lock().contains(&tgid)
+    PROC_TASKS.lock().contains_key(&(tgid as u64))
 }
 
 pub fn init(seed: Option<[u8; 32]>, realtime: Option<(u64, u64)>, frequency: u64) {

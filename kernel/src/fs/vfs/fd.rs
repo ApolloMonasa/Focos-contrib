@@ -322,6 +322,10 @@ impl OpenFileDescription {
         Ok(*off)
     }
 
+    pub fn is_nosuid(&self) -> bool {
+        self.mount.is_nosuid()
+    }
+
     pub fn stats(&self) -> Result<super::FsStats, FsError> {
         self.mount.stats()
     }

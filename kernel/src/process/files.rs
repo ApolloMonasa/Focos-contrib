@@ -1,5 +1,5 @@
 //! 进程和 ELF 加载器共用同一 VFS。
-use super::{error::*, filemap::FileMappings, shm::ShmTable};
+use super::{Creds, error::*, filemap::FileMappings, shm::ShmTable};
 use crate::fs::{FsError, Metadata, NodeKind, OpenFileDescription, OpenFlags, PathBase, Vfs};
 use alloc::{collections::BTreeMap, rc::Rc, sync::Arc, vec::Vec};
 use core::cell::RefCell;
@@ -200,19 +200,21 @@ impl BootVolume {
         Ok(node)
     }
 
-    pub(super) fn executable(&self, path: &str) -> Result<Executable> {
-        self.executable_at(PathBase::Root, path)
-    }
-
-    pub(super) fn executable_at(&self, base: PathBase<'_>, path: &str) -> Result<Executable> {
+    pub(super) fn executable_at(
+        &self,
+        base: PathBase<'_>,
+        path: &str,
+        creds: &Creds,
+    ) -> Result<Executable> {
         let node = self.open_at(base, path, OpenFlags::RDONLY, 0)?;
         let info = node.stat().map_err(FsError::to_errno)?;
-        if info.kind != NodeKind::RegularFile || info.mode & 0o111 == 0 {
+        if info.kind != NodeKind::RegularFile {
             return Err(EACCES);
         }
+        super::syscall::check_access_for_group(&info, creds.euid, creds.in_group(info.gid), 1)?;
         Ok(Executable {
             node,
-            size: info.size,
+            info,
             mappings: self.files.mappings.clone(),
         })
     }
@@ -221,11 +223,15 @@ impl BootVolume {
 /// 装载期间保持 inode 打开。定位读取不改变描述符偏移，并能看到尚未同步的共享页。
 pub(super) struct Executable {
     node: Arc<OpenFileDescription>,
-    pub size: u64,
+    pub info: Metadata,
     mappings: Rc<FileMappings>,
 }
 
 impl Executable {
+    pub fn is_nosuid(&self) -> bool {
+        self.node.is_nosuid()
+    }
+
     pub fn path_hint(&self) -> &str {
         self.node.path_hint()
     }
@@ -233,7 +239,7 @@ impl Executable {
     pub fn check_range(&self, offset: u64, size: usize) -> Result<()> {
         offset
             .checked_add(size as u64)
-            .filter(|end| *end <= self.size)
+            .filter(|end| *end <= self.info.size)
             .map(|_| ())
             .ok_or(ENOEXEC)
     }

@@ -346,6 +346,7 @@ impl<D: BlockDevice> Ext4Fs<D> {
             free_inodes: u64::from(stats.free_inodes),
             id,
             read_only: self.read_only,
+            nosuid: false,
         }
     }
 

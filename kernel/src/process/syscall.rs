@@ -4,7 +4,7 @@ use super::{
     abi::{self, nr},
     error::*,
     fd::{NONBLOCK, OpenFile, PIPE_BUF},
-    load_program,
+    load_program, runtime,
 };
 use crate::block::ArcBlockDevice;
 use crate::fs::{
@@ -34,6 +34,7 @@ impl Scheduler {
     ) -> Result<Action> {
         let [a, b, c, d, e, _] = args;
         let volume = task.volume();
+        let old_ids = (task.creds.euid, task.creds.egid);
         let result = match number {
             nr::GETCWD => {
                 // getcwd
@@ -193,17 +194,17 @@ impl Scheduler {
                         .map_err(FsError::to_errno)?
                 } else {
                     let path = task.path(a, &raw)?;
-                    if task.is_proc_exe(path.proc_name()) {
-                        task.exe_path.clone()
-                    } else if let Some(fd_str) = path
-                        .proc_name()
-                        .strip_prefix("/proc/")
-                        .and_then(|rest| rest.split_once("/fd/"))
-                        .filter(|(pid_s, _)| pid_s.parse::<usize>().ok() == Some(task.tgid))
-                        .map(|(_, f)| f)
-                        && let Ok(fd_num) = fd_str.parse::<usize>()
-                    {
-                        task.fds.get(fd_num)?.path().ok_or(ENOENT)?.into()
+                    if let Some(tgid) = path.proc_exe_tgid() {
+                        self.check_proc_ptrace_read(task, tgid)?.exe_path.clone()
+                    } else if let Some((tgid, fd)) = path.proc_fd() {
+                        let target = self.check_proc_ptrace_read(task, tgid)?;
+                        target
+                            .fds
+                            .get(fd)
+                            .map_err(|_| ENOENT)?
+                            .path()
+                            .ok_or(ENOENT)?
+                            .into()
                     } else {
                         volume
                             .vfs
@@ -285,7 +286,7 @@ impl Scheduler {
                     stats.id,
                     255,
                     stats.block_size,
-                    0x20 | u64::from(stats.read_only),
+                    0x20 | u64::from(stats.read_only) | (u64::from(stats.nosuid) << 1),
                     0,
                     0,
                     0,
@@ -572,9 +573,13 @@ impl Scheduler {
             }
             nr::OPENAT => {
                 let mut path = task.path(a, &task.memory.borrow().string(b, 4096)?)?;
-                if task.is_proc_exe(path.proc_name()) {
-                    path = TaskPath::absolute(task.exe_path.clone());
-                }
+                let volume = if let Some(tgid) = path.proc_exe_tgid() {
+                    let target = self.check_proc_ptrace_read(task, tgid)?;
+                    path = TaskPath::absolute(target.exe_path.clone());
+                    target.volume()
+                } else {
+                    volume
+                };
                 let creating = c & 0x40 != 0
                     && c & super::fd::O_PATH == 0
                     && (task.creds.euid != 0 || task.creds.egid != 0)
@@ -1283,20 +1288,54 @@ impl Scheduler {
                 0
             }
             nr::GETGROUPS => {
-                if (a as i32) < 0 {
+                let size = a as i32;
+                if size < 0 {
                     return Err(EINVAL);
                 }
-                0
+                let len = task.creds.groups.len();
+                if size == 0 {
+                    return Ok(Action::Return(len));
+                }
+                if (size as usize) < len {
+                    return Err(EINVAL);
+                }
+                if len != 0 {
+                    let mut bytes = Vec::new();
+                    bytes.try_reserve_exact(len * 4).map_err(|_| ENOMEM)?;
+                    bytes.extend(task.creds.groups.iter().flat_map(|gid| gid.to_le_bytes()));
+                    task.memory.borrow().write(b, &bytes)?;
+                }
+                len
             }
             nr::SETGROUPS => {
+                if task.creds.euid != 0 {
+                    return Err(EPERM);
+                }
                 if a > 65536 {
                     return Err(EINVAL);
                 }
+                let mut groups = Vec::new();
                 if a != 0 {
-                    task.memory.borrow().check(b, a * 4, false)?;
+                    let mem = task.memory.borrow();
+                    mem.check(b, a * 4, false)?;
+                    groups.try_reserve_exact(a).map_err(|_| ENOMEM)?;
+                    let mut bytes = [0; 256];
+                    for offset in (0..a).step_by(bytes.len() / 4) {
+                        let len = ((a - offset) * 4).min(bytes.len());
+                        mem.read(b + offset * 4, &mut bytes[..len])?;
+                        for &value in bytes[..len].as_chunks::<4>().0 {
+                            let gid = u32::from_le_bytes(value);
+                            if gid == u32::MAX {
+                                return Err(EINVAL);
+                            }
+                            groups.push(gid);
+                        }
+                    }
+                    groups.sort_unstable();
                 }
+                task.creds.groups = Arc::from(groups);
                 0
-            } // 启动进程与子进程使用同一组 root UID/GID。
+            }
             nr::SHMGET => task.files.shm.shmget(a as i32, b, c, task.tgid)?,
             nr::SHMAT => {
                 task.files
@@ -1392,9 +1431,13 @@ impl Scheduler {
             nr::EXECVE => {
                 let mem = task.memory.borrow();
                 let mut path = task.path((-100isize) as usize, &mem.string(a, 4096)?)?;
-                if task.is_proc_exe(path.proc_name()) {
-                    path = TaskPath::absolute(task.exe_path.clone());
-                }
+                let target_volume = if let Some(tgid) = path.proc_exe_tgid() {
+                    let target = self.check_proc_ptrace_read(task, tgid)?;
+                    path = TaskPath::absolute(target.exe_path.clone());
+                    Some(target.volume())
+                } else {
+                    None
+                };
                 let mut budget = 0;
                 let mut argv = mem.strings(b, &mut budget)?;
                 let env = mem.strings(c, &mut budget)?;
@@ -1403,17 +1446,17 @@ impl Scheduler {
                 if argv.is_empty() {
                     argv.push(Vec::new());
                 }
-                if task.creds.euid != 0 {
-                    let meta = volume.info_at(path.base(), &path.name, true)?;
-                    check_access(&meta, task.creds.euid, task.creds.egid, 1)?;
-                }
                 let mut program = load_program(
                     &volume,
-                    path.base(),
-                    &path.name,
+                    (
+                        target_volume.as_ref().unwrap_or(&volume),
+                        path.base(),
+                        &path.name,
+                    ),
                     argv,
                     &env,
                     task.stack_limit.get()[0],
+                    (&task.creds, task.no_new_privs),
                 )?;
                 program.memory.set_stack_limit(task.stack_limit.clone());
                 self.end_peers(task.tgid);
@@ -1428,6 +1471,10 @@ impl Scheduler {
                 let _ = task.files.mappings.reap();
                 task.context = program.context;
                 task.exe_path = program.exe_path;
+                task.comm = program.comm;
+                task.creds = program.creds;
+                task.dumpable = program.dumpable;
+                runtime::register_task(task);
                 task.clear_tid = 0;
                 task.did_exec = true;
                 // Linux execve(2) 在替换映像并合并线程组时统一将进程退出信号重置为 SIGCHLD。
@@ -1580,6 +1627,22 @@ impl Scheduler {
             }
             _ => return Err(ENOSYS),
         };
+        match number {
+            nr::SETUID
+            | nr::SETGID
+            | nr::SETREUID
+            | nr::SETREGID
+            | nr::SETRESUID
+            | nr::SETRESGID => {
+                if old_ids != (task.creds.euid, task.creds.egid) {
+                    task.dumpable = 0;
+                }
+                runtime::refresh_task(task);
+            }
+            nr::SETGROUPS | nr::UNSHARE => runtime::refresh_task(task),
+            nr::PRCTL if a == 15 => runtime::refresh_task(task),
+            _ => {}
+        }
         Ok(Action::Return(result))
     }
 
@@ -1603,24 +1666,25 @@ impl Scheduler {
         }
         let path = task.path(dirfd, &name)?;
         let volume = task.volume();
-        if task.is_proc_exe(path.proc_name()) {
+        if let Some(tgid) = path.proc_exe_tgid() {
+            let target = self.check_proc_ptrace_read(task, tgid)?;
             return if flags & NOFOLLOW != 0 {
                 Ok(Metadata {
                     dev: 3,
-                    ino: 0x40000 + task.tgid as u64,
+                    ino: 0x40000 + target.tgid as u64,
                     kind: NodeKind::Symlink,
                     mode: 0o120777,
-                    uid: task.creds.uid,
-                    gid: task.creds.gid,
+                    uid: target.creds.uid,
+                    gid: target.creds.gid,
                     nlink: 1,
-                    size: task.exe_path.len() as u64,
+                    size: target.exe_path.len() as u64,
                     blocks: 0,
                     atime: 0,
                     mtime: 0,
                     ctime: 0,
                 })
             } else {
-                volume.info(&task.exe_path)
+                target.volume().info(&target.exe_path)
             };
         }
         volume.info_at(path.base(), &path.name, flags & NOFOLLOW == 0)
@@ -2349,6 +2413,7 @@ fn mount_fs(
     data_ptr: usize,
 ) -> Result<()> {
     const MS_RDONLY: usize = 1;
+    const MS_NOSUID: usize = 2;
     const MS_REMOUNT: usize = 0x20;
     const MS_BIND: usize = 0x1000;
     const MS_REC: usize = 0x4000;
@@ -2362,13 +2427,17 @@ fn mount_fs(
         flags
     };
     const REMOUNT_BIND: usize = MS_REMOUNT | MS_BIND;
-    let operation = flags & (MS_PRIVATE | REMOUNT_BIND);
+    let operation = if flags & MS_PRIVATE != 0 {
+        MS_PRIVATE
+    } else if flags & MS_REMOUNT != 0 {
+        flags & REMOUNT_BIND
+    } else {
+        flags & MS_BIND
+    };
     let allowed = match operation {
         MS_PRIVATE => MS_PRIVATE | MS_REC | MS_SILENT,
-        MS_BIND => MS_BIND | MS_REC | MS_SILENT | MS_RDONLY,
-        REMOUNT_BIND => REMOUNT_BIND | MS_RDONLY | MS_REC | MS_SILENT,
-        0 => MS_RDONLY | MS_SILENT,
-        _ => return Err(EINVAL),
+        0 => MS_RDONLY | MS_NOSUID | MS_SILENT,
+        _ => operation | MS_RDONLY | MS_NOSUID | MS_REC | MS_SILENT,
     };
     if flags & !allowed != 0 {
         return Err(EINVAL);
@@ -2382,6 +2451,8 @@ fn mount_fs(
     }
 
     let vfs = task.vfs();
+    let want_ro = flags & MS_RDONLY != 0;
+    let nosuid = flags & MS_NOSUID != 0;
     if operation != 0 {
         if task.creds.euid != 0 {
             return Err(EPERM);
@@ -2406,7 +2477,7 @@ fn mount_fs(
                 };
                 vfs.bind_mount(base, &source.name, &target.name, flags & MS_REC != 0)
             }
-            _ => vfs.remount_mount_flags(target.base(), &target.name, flags & MS_RDONLY != 0),
+            _ => vfs.remount_mount_flags_with_nosuid(target.base(), &target.name, want_ro, nosuid),
         }
         .map_err(FsError::to_errno);
     }
@@ -2443,16 +2514,19 @@ fn mount_fs(
         static NEXT_TMPFS_DEV: core::sync::atomic::AtomicU64 =
             core::sync::atomic::AtomicU64::new(20);
         let dev = NEXT_TMPFS_DEV.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        let ro = flags & MS_RDONLY != 0;
-        return vfs.mount_existing_with_read_only(target.base(), &target.name, None, ro, || {
-            Ok(Arc::new(TmpFs::with_clock(dev, clock)))
-        });
+        return vfs.mount_existing_with_flags(
+            target.base(),
+            &target.name,
+            None,
+            want_ro,
+            nosuid,
+            || Ok(Arc::new(TmpFs::with_clock(dev, clock))),
+        );
     }
     let source = task.path(-100isize as usize, &source_raw)?;
     let blk = vfs
         .open_block_device(source.base(), &source.name)
         .map_err(FsError::to_errno)?;
-    let want_ro = flags & MS_RDONLY != 0;
     if !want_ro && blk.read_only() {
         return Err(EROFS);
     }
@@ -2463,8 +2537,13 @@ fn mount_fs(
         FsError::Corrupted | FsError::InvalidInput | FsError::Unsupported => EINVAL,
         other => other.to_errno(),
     };
-    vfs.mount_existing_with_read_only(target.base(), &target.name, Some(dev_key), want_ro, || {
-        match fstype.as_str() {
+    vfs.mount_existing_with_flags(
+        target.base(),
+        &target.name,
+        Some(dev_key),
+        want_ro,
+        nosuid,
+        || match fstype.as_str() {
             "vfat" | "fat32" | "msdos" => {
                 let fat =
                     Fat32Fs::mount_with_clock(ArcBlockDevice(blk), clock, ro).map_err(mount_err)?;
@@ -2476,8 +2555,8 @@ fn mount_fs(
                 Ok(Arc::new(Ext4Filesystem::new(ext4)))
             }
             _ => Err(ENODEV),
-        }
-    })
+        },
+    )
 }
 
 /// 将 Unix 秒数转为 Linux `struct rtc_time`（9 * i32 = 36 字节，UTC）。
@@ -2618,6 +2697,15 @@ fn copy_between_fds(
 }
 
 fn check_access(meta: &Metadata, uid: u32, gid: u32, mode: usize) -> Result<()> {
+    check_access_for_group(meta, uid, gid == meta.gid, mode)
+}
+
+pub(super) fn check_access_for_group(
+    meta: &Metadata,
+    uid: u32,
+    in_group: bool,
+    mode: usize,
+) -> Result<()> {
     if mode == 0 {
         return Ok(());
     }
@@ -2629,7 +2717,7 @@ fn check_access(meta: &Metadata, uid: u32, gid: u32, mode: usize) -> Result<()> 
     }
     let shift = if uid == meta.uid {
         6
-    } else if gid == meta.gid {
+    } else if in_group {
         3
     } else {
         0

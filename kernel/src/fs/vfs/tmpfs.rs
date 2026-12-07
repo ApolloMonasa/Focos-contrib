@@ -273,6 +273,7 @@ impl Filesystem for TmpFs {
             free_inodes: (MAX_INODES as u64).saturating_sub(inner.nodes.len() as u64),
             id: inner.dev,
             read_only: self.read_only,
+            nosuid: false,
         })
     }
 

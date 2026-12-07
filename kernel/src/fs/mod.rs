@@ -13,5 +13,6 @@ pub use fat32::{Fat32DirEntry, Fat32Fs, Fat32Stat};
 pub use vfs::{
     ConsoleIo, DevFs, DirEntry, Ext4Filesystem, Fat32Filesystem, FdTable, FileTime, Filesystem,
     FsStats, Metadata, Mount, MountId, MountNamespace, NodeKind, NullConsole, OpenFileDescription,
-    OpenFlags, PathBase, ProcFs, ProcStateProvider, SeekFrom, SharedVfsCore, TmpFs, Vfs,
+    OpenFlags, PathBase, ProcFs, ProcStateProvider, ProcTaskStatus, SeekFrom, SharedVfsCore, TmpFs,
+    Vfs,
 };
