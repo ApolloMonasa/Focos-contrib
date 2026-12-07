@@ -516,7 +516,10 @@ fn rebind_cwd_moves_busy_ref_to_cloned_namespace() {
     parent.mount("/mnt", backend).unwrap();
     let cwd = parent.open("/", "/mnt", OpenFlags::DIRECTORY, 0).unwrap();
     let child = parent.clone_namespace();
-    assert_eq!(cwd.directory_path(child.namespace()).unwrap(), "/");
+    assert_eq!(
+        cwd.directory_path(child.namespace()).unwrap(),
+        "(unreachable)/mnt"
+    );
     let child_cwd = child.namespace().rebind_cwd(parent.namespace(), &cwd);
     assert_eq!(child_cwd.directory_path(child.namespace()).unwrap(), "/mnt");
     assert_ne!(cwd.mount_identity().0, child_cwd.mount_identity().0);
@@ -724,4 +727,104 @@ fn last_ext4_bind_reaps_unlinked_root_and_releases_device() {
     assert!(fs.unmount().is_err(), "Ext4 已完成最终卸载");
     vfs.mount_existing_with("/", "/other", Some(7), || Ok(tmpfs(3)))
         .unwrap();
+}
+
+#[test]
+fn old_namespace_dirfds_keep_mount_identity_after_unmount() {
+    let origin = Vfs::new(tmpfs(1));
+    for path in ["/mnt", "/sibling"] {
+        origin.mkdir("/", path, 0o755).unwrap();
+    }
+    origin.mount("/mnt", tmpfs(2)).unwrap();
+    origin.mount("/sibling", tmpfs(3)).unwrap();
+    origin.mkdir("/sibling", "marker", 0o755).unwrap();
+    origin.mkdir("/mnt", "sub", 0o755).unwrap();
+    origin
+        .symlink("/mnt", "/sibling/marker", "absolute")
+        .unwrap();
+
+    let dir = origin.open("/", "/mnt", OpenFlags::DIRECTORY, 0).unwrap();
+    let sub = origin
+        .open("/", "/mnt/sub", OpenFlags::PATH | OpenFlags::DIRECTORY, 0)
+        .unwrap();
+    let child = origin.clone_namespace();
+    child
+        .open(&dir, "a", OpenFlags::CREAT | OpenFlags::WRONLY, 0o644)
+        .unwrap();
+    assert_eq!(child.stat("/", "/a", true), Err(FsError::NotFound));
+    assert_eq!(
+        child.rename_at(&dir, "a", "/", "/mnt/a2", false),
+        Err(FsError::CrossDevice)
+    );
+    child.rename_at(&dir, "a", &sub, "a2", false).unwrap();
+    assert_eq!(
+        sub.directory_path(child.namespace()).unwrap(),
+        "(unreachable)/mnt/sub"
+    );
+    assert_eq!(
+        child.remount_mount_flags(&dir, ".", true),
+        Err(FsError::InvalidInput)
+    );
+
+    child.umount("/mnt").unwrap();
+    child.umount("/sibling").unwrap();
+    assert!(child.open(&sub, "a2", OpenFlags::RDONLY, 0).is_ok());
+    child.unlink(&sub, "a2").unwrap();
+    assert_eq!(origin.stat("/mnt/sub", "a2", true), Err(FsError::NotFound));
+    assert!(child.stat(&dir, "../sibling/marker", true).is_ok());
+    assert_eq!(child.stat(&dir, "absolute", true), Err(FsError::NotFound));
+
+    drop(origin);
+    assert_eq!(
+        dir.directory_path(child.namespace()).unwrap(),
+        "(unreachable)/"
+    );
+    assert_eq!(
+        sub.directory_path(child.namespace()).unwrap(),
+        "(unreachable)/sub"
+    );
+    assert_eq!(
+        child.stat(&dir, "../sibling/marker", true),
+        Err(FsError::NotFound)
+    );
+    child.mkdir(&sub, "../still_here", 0o755).unwrap();
+    assert!(child.stat(&dir, "still_here", true).is_ok());
+}
+
+#[test]
+fn dirfd_starts_below_an_overmount() {
+    let vfs = Vfs::new(tmpfs(1));
+    vfs.mkdir("/", "/mnt", 0o755).unwrap();
+    vfs.mkdir("/mnt", "under", 0o755).unwrap();
+    let dir = vfs.open("/", "/mnt", OpenFlags::DIRECTORY, 0).unwrap();
+    vfs.mount("/mnt", tmpfs(2)).unwrap();
+    vfs.mkdir("/mnt", "over", 0o755).unwrap();
+    assert!(vfs.stat(&dir, "under", true).is_ok());
+    assert_eq!(vfs.stat(&dir, "over", true), Err(FsError::NotFound));
+    assert!(vfs.stat(&dir, "/mnt/over", true).is_ok());
+}
+
+#[test]
+fn read_only_devfs_bind_allows_device_io_but_rejects_metadata_changes() {
+    use super::FileTime;
+    let vfs = Vfs::new(tmpfs(1));
+    vfs.mount("/dev", Arc::new(DevFs::new(Arc::new(NullConsole))))
+        .unwrap();
+    vfs.mkdir("/", "/ro_dev", 0o755).unwrap();
+    vfs.bind_mount("/", "/dev", "/ro_dev", false).unwrap();
+    vfs.remount_mount_flags("/", "/ro_dev", true).unwrap();
+
+    for path in ["/ro_dev/null", "/ro_dev/console"] {
+        let writer = vfs.open("/", path, OpenFlags::WRONLY, 0).unwrap();
+        assert_eq!(writer.write(b"abc"), Ok(3));
+        let node = vfs
+            .open("/", path, OpenFlags::RDWR | OpenFlags::TRUNC, 0)
+            .unwrap();
+        assert_eq!(node.write_at(0, b"abc"), Ok(3));
+        assert_eq!(node.set_mode(0o600), Err(FsError::ReadOnly));
+        assert_eq!(node.set_owner(Some(1), None), Err(FsError::ReadOnly));
+        assert_eq!(node.set_times([FileTime::Now; 2]), Err(FsError::ReadOnly));
+        assert_eq!(node.truncate(0), Err(FsError::ReadOnly));
+        assert_eq!(vfs.unlink("/", path), Err(FsError::ReadOnly));
+    }
 }

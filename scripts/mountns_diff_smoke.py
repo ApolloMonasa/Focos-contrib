@@ -54,6 +54,10 @@ EXPECTED = {
     "direct_exec_mode_0644_eacces": -13,
     "explicit_sh_bash_shebang_ok": 0,
     "explicit_sh_mode_0644_ok": 0,
+    "cross_ns_dirfd_isolates_root_and_survives_umount": 1,
+    "orphan_ns_dirfd_detaches_dotdot_and_getcwd": 1,
+    "overmounted_dirfd_keeps_underlying_mount_view": 1,
+    "ro_bind_chardev_open_write_ok_metadata_erofs": 1,
 }
 
 DONE = "MOUNTNS_DIFF_DONE"
@@ -871,7 +875,8 @@ def run(args):
         "result": "FAIL",
         "contract_scope": (
             f"{len(EXPECTED)} defined MountNamespace, MS_BIND (directory and single-file), "
-            "historical-fd lifetime, unshare/clone errno precedence, and script-invocation "
+            "historical-fd lifetime, anchored dirfd lookup, read-only device I/O, "
+            "unshare/clone errno precedence, and script-invocation "
             "contract cases on a single RISC-V hart (-smp 1); FocOS PR 1 intentionally "
             "restricts propagation to private mounts (MS_SHARED/MS_SLAVE/MS_UNBINDABLE -> -EINVAL) "
             "and uses euid==0 privilege checks without user/PID/net namespaces or CAP_SYS_ADMIN/LSM"
@@ -901,7 +906,7 @@ def run(args):
         with tempfile.TemporaryDirectory(prefix="focos-mountns-") as temp:
             work = Path(temp)
             root = work / "root"
-            for sub in ("work", "proc", "bin", "suite_probe/basic"):
+            for sub in ("work", "proc", "dev", "bin", "suite_probe/basic"):
                 (root / sub).mkdir(parents=True)
             init = root / "init"
             build_user("mountns_diff.rs", init, "-Crelocation-model=static", "-Clink-arg=-Ttext=0x20000")

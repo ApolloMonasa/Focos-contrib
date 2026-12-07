@@ -1,7 +1,7 @@
 //! 进程和 ELF 加载器共用同一 VFS。
 use super::{error::*, filemap::FileMappings, shm::ShmTable};
-use crate::fs::{FsError, Metadata, NodeKind, OpenFileDescription, OpenFlags, Vfs};
-use alloc::{collections::BTreeMap, rc::Rc, string::String, sync::Arc, vec::Vec};
+use crate::fs::{FsError, Metadata, NodeKind, OpenFileDescription, OpenFlags, PathBase, Vfs};
+use alloc::{collections::BTreeMap, rc::Rc, sync::Arc, vec::Vec};
 use core::cell::RefCell;
 
 #[derive(Clone, Copy)]
@@ -153,37 +153,59 @@ impl BootVolume {
     }
 
     pub(super) fn info(&self, path: &str) -> Result<Metadata> {
-        self.vfs.stat("/", path, true).map_err(FsError::to_errno)
+        self.info_at(PathBase::Root, path, true)
     }
-    pub(super) fn read_only_with_follow(&self, path: &str, follow: bool) -> Result<bool> {
+
+    pub(super) fn info_at(&self, base: PathBase<'_>, path: &str, follow: bool) -> Result<Metadata> {
+        self.vfs.stat(base, path, follow).map_err(FsError::to_errno)
+    }
+
+    pub(super) fn read_only_with_follow(
+        &self,
+        base: PathBase<'_>,
+        path: &str,
+        follow: bool,
+    ) -> Result<bool> {
         self.vfs
-            .read_only_with_follow(path, follow)
+            .read_only_with_follow(base, path, follow)
             .map_err(FsError::to_errno)
     }
-    pub(super) fn symlink_info(&self, path: &str) -> Result<Metadata> {
-        self.vfs.stat("/", path, false).map_err(FsError::to_errno)
-    }
-    pub(super) fn canonical(&self, path: &str) -> Result<String> {
-        self.vfs.canonical("/", path).map_err(FsError::to_errno)
-    }
+
     pub(super) fn open(
         &self,
         path: &str,
         flags: OpenFlags,
         mode: u16,
     ) -> Result<Arc<OpenFileDescription>> {
+        self.open_at(PathBase::Root, path, flags, mode)
+    }
+
+    pub(super) fn open_at(
+        &self,
+        base: PathBase<'_>,
+        path: &str,
+        flags: OpenFlags,
+        mode: u16,
+    ) -> Result<Arc<OpenFileDescription>> {
         let node = self
             .vfs
-            .open("/", path, flags, mode)
+            .open(base, path, flags, mode)
             .map_err(FsError::to_errno)?;
-        if flags.contains(OpenFlags::TRUNC) && flags.intersects(OpenFlags::WRONLY | OpenFlags::RDWR)
+        if node.kind() == NodeKind::RegularFile
+            && node.flags().contains(OpenFlags::TRUNC)
+            && node.writable()
         {
             self.files.mappings.truncated(&node, 0);
         }
         Ok(node)
     }
+
     pub(super) fn executable(&self, path: &str) -> Result<Executable> {
-        let node = self.open(path, OpenFlags::RDONLY, 0)?;
+        self.executable_at(PathBase::Root, path)
+    }
+
+    pub(super) fn executable_at(&self, base: PathBase<'_>, path: &str) -> Result<Executable> {
+        let node = self.open_at(base, path, OpenFlags::RDONLY, 0)?;
         let info = node.stat().map_err(FsError::to_errno)?;
         if info.kind != NodeKind::RegularFile || info.mode & 0o111 == 0 {
             return Err(EACCES);
@@ -204,6 +226,10 @@ pub(super) struct Executable {
 }
 
 impl Executable {
+    pub fn path_hint(&self) -> &str {
+        self.node.path_hint()
+    }
+
     pub fn check_range(&self, offset: u64, size: usize) -> Result<()> {
         offset
             .checked_add(size as u64)
