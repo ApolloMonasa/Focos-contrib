@@ -14,6 +14,9 @@ const O_WRONLY: usize = 1;
 const O_RDWR: usize = 2;
 const O_CREAT: usize = 0o100;
 const O_TRUNC: usize = 0o1000;
+const O_NOFOLLOW: usize = 0o400000;
+const O_DIRECTORY: usize = 0o200000;
+const O_PATH: usize = 0o10000000;
 const O_CLOEXEC: usize = 0o2000000;
 
 const MS_RDONLY: usize = 1;
@@ -34,16 +37,23 @@ const MAP_SHARED: usize = 1;
 const NR_GETCWD: usize = 17;
 const NR_DUP3: usize = 24;
 const NR_MKDIRAT: usize = 34;
+const NR_UNLINKAT: usize = 35;
+const NR_LINKAT: usize = 37;
 const NR_SYMLINKAT: usize = 36;
 const NR_UMOUNT2: usize = 39;
 const NR_MOUNT: usize = 40;
+const NR_FACCESSAT: usize = 48;
 const NR_CHDIR: usize = 49;
+const NR_FCHDIR: usize = 50;
+const NR_FCHMOD: usize = 52;
+const NR_FCHOWNAT: usize = 54;
 const NR_OPENAT: usize = 56;
 const NR_CLOSE: usize = 57;
 const NR_READ: usize = 63;
 const NR_WRITE: usize = 64;
 const NR_PREAD64: usize = 67;
 const NR_PWRITE64: usize = 68;
+const NR_READLINKAT: usize = 78;
 const NR_NEWFSTATAT: usize = 79;
 const NR_EXIT: usize = 93;
 const NR_EXIT_GROUP: usize = 94;
@@ -55,6 +65,7 @@ const NR_CLONE: usize = 220;
 const NR_EXECVE: usize = 221;
 const NR_MMAP: usize = 222;
 const NR_WAIT4: usize = 260;
+const NR_RENAMEAT2: usize = 276;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -146,15 +157,11 @@ fn case(name: &str, value: isize) {
 }
 
 fn openat(path: &CStr, flags: usize, mode: usize) -> isize {
-    sc(
-        NR_OPENAT,
-        AT_FDCWD,
-        path.as_ptr() as usize,
-        flags,
-        mode,
-        0,
-        0,
-    )
+    open_from(AT_FDCWD, path, flags, mode)
+}
+
+fn open_from(dir: usize, path: &CStr, flags: usize, mode: usize) -> isize {
+    sc(NR_OPENAT, dir, path.as_ptr() as usize, flags, mode, 0, 0)
 }
 
 fn close(fd: usize) -> isize {
@@ -319,6 +326,13 @@ fn prepare_environment() {
         let fd = openat(c"/proc/mounts", O_RDONLY | O_CLOEXEC, 0);
         assert!(fd >= 0);
         assert_eq!(close(fd as usize), 0);
+    }
+    let dev_null = openat(c"/dev/null", O_RDONLY | O_CLOEXEC, 0);
+    if dev_null == -2 {
+        assert_eq!(mount(Some(c"devtmpfs"), c"/dev", Some(c"devtmpfs"), 0), 0);
+    } else {
+        assert!(dev_null >= 0);
+        assert_eq!(close(dev_null as usize), 0);
     }
     let _ = mount(None, c"/", None, MS_PRIVATE | MS_REC);
     assert_eq!(mount(Some(c"tmpfs"), c"/work", Some(c"tmpfs"), 0), 0);
@@ -884,6 +898,222 @@ fn check_lifetime_exec_and_reclaim() {
     );
 }
 
+fn open_dir(path: &CStr, flags: usize) -> usize {
+    let fd = openat(path, O_DIRECTORY | flags, 0);
+    assert!(fd >= 0, "open directory {path:?}: {fd}");
+    fd as usize
+}
+
+fn assert_cwd(expected: &CStr) {
+    let mut buf = [0u8; 128];
+    let len = sc(NR_GETCWD, buf.as_mut_ptr() as usize, buf.len(), 0, 0, 0, 0);
+    assert_eq!(len, expected.to_bytes_with_nul().len() as isize);
+    assert_eq!(&buf[..len as usize], expected.to_bytes_with_nul());
+}
+
+fn rename_at(old_dir: usize, from: &CStr, new_dir: usize, to: &CStr) -> isize {
+    sc(
+        NR_RENAMEAT2,
+        old_dir,
+        from.as_ptr() as usize,
+        new_dir,
+        to.as_ptr() as usize,
+        0,
+        0,
+    )
+}
+
+fn unlink_at(dir: usize, path: &CStr) -> isize {
+    sc(NR_UNLINKAT, dir, path.as_ptr() as usize, 0, 0, 0, 0)
+}
+
+fn check_cross_namespace_dirfds() {
+    let mnt = c"/work/cross_mnt";
+    assert_eq!(mkdir(mnt, 0o755), 0);
+    assert_eq!(mount(Some(c"tmpfs"), mnt, Some(c"tmpfs"), 0), 0);
+    assert_eq!(mkdir(c"/work/cross_mnt/sub", 0o755), 0);
+    write_file(c"/work/cross_marker", b"parent", 0o644);
+    assert_eq!(symlink(c"target", c"/work/cross_mnt/sub/link"), 0);
+    let pid = clone_child(SIGCHLD);
+    if pid == 0 {
+        let dir = open_dir(mnt, O_RDONLY);
+        let sub = open_dir(c"/work/cross_mnt/sub", O_RDONLY);
+        let path_dir = open_dir(c"/work/cross_mnt/sub", O_PATH);
+        let link = open_from(
+            path_dir,
+            c"link",
+            O_PATH | O_NOFOLLOW | O_RDWR | O_CREAT | O_TRUNC,
+            0,
+        );
+        assert!(link >= 0);
+        let link = link as usize;
+        assert_eq!(sc(NR_UNSHARE, CLONE_NEWNS, 0, 0, 0, 0, 0), 0);
+
+        let fd = open_from(dir, c"dirfd_a", O_CREAT | O_RDWR, 0o644);
+        assert!(fd >= 0);
+        assert_eq!(close(fd as usize), 0);
+        assert_eq!(openat(c"/dirfd_a", O_RDONLY, 0), -2);
+        assert_eq!(
+            rename_at(dir, c"dirfd_a", AT_FDCWD, c"/work/cross_mnt/a2"),
+            -18
+        );
+        assert_eq!(rename_at(dir, c"dirfd_a", sub, c"a2"), 0);
+        assert_eq!(
+            sc(
+                NR_LINKAT,
+                sub,
+                c"a2".as_ptr() as usize,
+                AT_FDCWD,
+                c"/work/cross_mnt/alias".as_ptr() as usize,
+                0,
+                0
+            ),
+            -18
+        );
+        assert_eq!(
+            sc(
+                NR_LINKAT,
+                sub,
+                c"a2".as_ptr() as usize,
+                dir,
+                c"alias".as_ptr() as usize,
+                0,
+                0
+            ),
+            0
+        );
+        assert_eq!(unlink_at(dir, c"alias"), 0);
+        assert_eq!(rename_at(sub, c"link", sub, c"renamed"), 0);
+        assert_eq!(umount2(mnt, 0), 0);
+        let fd = open_from(path_dir, c"a2", O_RDONLY, 0);
+        assert!(fd >= 0);
+        assert_eq!(close(fd as usize), 0);
+        assert_eq!(unlink_at(path_dir, c"a2"), 0);
+        assert_eq!(open_from(sub, c"a2", O_RDONLY, 0), -2);
+        let mut target = [0u8; 6];
+        assert_eq!(
+            sc(
+                NR_READLINKAT,
+                link,
+                c"".as_ptr() as usize,
+                target.as_mut_ptr() as usize,
+                target.len(),
+                0,
+                0
+            ),
+            6
+        );
+        assert_eq!(&target, b"target");
+        assert_eq!(
+            sc(
+                NR_FCHOWNAT,
+                link,
+                c"".as_ptr() as usize,
+                123,
+                456,
+                0x1000,
+                0
+            ),
+            0
+        );
+        let mut stat = Stat::default();
+        assert_eq!(
+            sc(
+                NR_NEWFSTATAT,
+                sub,
+                c"renamed".as_ptr() as usize,
+                &mut stat as *mut Stat as usize,
+                AT_SYMLINK_NOFOLLOW,
+                0,
+                0
+            ),
+            0
+        );
+        assert_eq!((stat.uid, stat.gid), (123, 456));
+        assert_eq!(close(link), 0);
+
+        let fd = open_from(dir, c"../cross_marker", O_RDONLY, 0);
+        assert!(fd >= 0);
+        assert_eq!(close(fd as usize), 0);
+        assert_eq!(sc(NR_FCHDIR, path_dir, 0, 0, 0, 0, 0), 0);
+        assert_cwd(c"(unreachable)/work/cross_mnt/sub");
+        exit(0);
+    }
+    assert_eq!(reap_code(pid), 0);
+    case("cross_ns_dirfd_isolates_root_and_survives_umount", 1);
+    assert_eq!(umount2(mnt, 0), 0);
+
+    let pid = clone_child(SIGCHLD);
+    if pid == 0 {
+        assert_eq!(sc(NR_UNSHARE, CLONE_NEWNS, 0, 0, 0, 0, 0), 0);
+        assert_eq!(mount(Some(c"tmpfs"), mnt, Some(c"tmpfs"), 0), 0);
+        let orphan = open_dir(mnt, O_PATH);
+        assert_eq!(sc(NR_UNSHARE, CLONE_NEWNS, 0, 0, 0, 0, 0), 0);
+        assert_eq!(umount2(mnt, 0), 0);
+        let fd = open_from(orphan, c"in_orphan", O_CREAT | O_RDWR, 0o644);
+        assert!(fd >= 0);
+        assert_eq!(close(fd as usize), 0);
+        assert_eq!(open_from(orphan, c"../cross_marker", O_RDONLY, 0), -2);
+        assert_eq!(sc(NR_FCHDIR, orphan, 0, 0, 0, 0, 0), 0);
+        assert_cwd(c"(unreachable)/");
+        exit(0);
+    }
+    assert_eq!(reap_code(pid), 0);
+    case("orphan_ns_dirfd_detaches_dotdot_and_getcwd", 1);
+}
+
+fn check_overmount_and_read_only_devices() {
+    let mnt = c"/work/over_mount";
+    assert_eq!(mkdir(mnt, 0o755), 0);
+    write_file(c"/work/over_mount/under", b"under", 0o644);
+    let dir = open_dir(mnt, O_RDONLY);
+    assert_eq!(mount(Some(c"tmpfs"), mnt, Some(c"tmpfs"), 0), 0);
+    write_file(c"/work/over_mount/over", b"over", 0o644);
+    let fd = open_from(dir, c"under", O_RDONLY, 0);
+    assert!(fd >= 0);
+    assert_eq!(close(fd as usize), 0);
+    assert_eq!(open_from(dir, c"over", O_RDONLY, 0), -2);
+    assert_eq!(close(dir), 0);
+    assert_eq!(umount2(mnt, 0), 0);
+    case("overmounted_dirfd_keeps_underlying_mount_view", 1);
+
+    let dev = c"/work/ro_dev";
+    let null = c"/work/ro_dev/null";
+    assert_eq!(mkdir(dev, 0o755), 0);
+    assert_eq!(mount(Some(c"/dev"), dev, None, MS_BIND), 0);
+    assert_eq!(mount(None, dev, None, MS_REMOUNT | MS_BIND | MS_RDONLY), 0);
+    let fd = openat(null, O_WRONLY, 0);
+    assert!(fd >= 0);
+    assert_eq!(
+        sc(NR_WRITE, fd as usize, b"abc".as_ptr() as usize, 3, 0, 0, 0),
+        3
+    );
+    assert_eq!(close(fd as usize), 0);
+    let fd = openat(null, O_RDWR | O_TRUNC, 0);
+    assert!(fd >= 0);
+    assert_eq!(
+        sc(
+            NR_PWRITE64,
+            fd as usize,
+            b"abc".as_ptr() as usize,
+            3,
+            0,
+            0,
+            0
+        ),
+        3
+    );
+    assert_eq!(
+        sc(NR_FACCESSAT, AT_FDCWD, null.as_ptr() as usize, 2, 0, 0, 0),
+        0
+    );
+    assert_eq!(sc(NR_FCHMOD, fd as usize, 0o600, 0, 0, 0, 0), -30);
+    assert_eq!(unlink_at(AT_FDCWD, null), -30);
+    assert_eq!(close(fd as usize), 0);
+    assert_eq!(umount2(dev, 0), 0);
+    case("ro_bind_chardev_open_write_ok_metadata_erofs", 1);
+}
+
 fn check_script_invocation_contract() {
     case(
         "stat_bin_bash_enoent",
@@ -972,6 +1202,8 @@ extern "C" fn main_entry(sp: *const usize) -> ! {
     check_bind_semantics_and_symlinks();
     check_lifetime_exec_and_reclaim();
     check_script_invocation_contract();
+    check_cross_namespace_dirfds();
+    check_overmount_and_read_only_devices();
     writeln!(Serial, "MOUNTNS_DIFF_DONE").unwrap();
     exit(0);
 }

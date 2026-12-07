@@ -1,6 +1,8 @@
 //! fork/dup 共享打开文件描述，最后一个管道端关闭后唤醒读写者。
 use super::{BootVolume, error::*};
-use crate::fs::{FdTable, FsError, Metadata, NodeKind, OpenFileDescription, OpenFlags, SeekFrom};
+use crate::fs::{
+    FdTable, FsError, Metadata, NodeKind, OpenFileDescription, OpenFlags, PathBase, SeekFrom,
+};
 use alloc::{collections::VecDeque, rc::Rc, sync::Arc};
 use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -10,6 +12,7 @@ static NEXT_PIPE: AtomicU64 = AtomicU64::new(1);
 
 pub const CLOEXEC: usize = 0x80000;
 pub const NONBLOCK: usize = 0x800;
+pub(super) const O_PATH: usize = 0x200000;
 pub(super) const FD_LIMIT: usize = 1024;
 pub const PIPE_BUF: usize = 4096;
 
@@ -22,10 +25,7 @@ struct Pipe {
 
 enum Kind {
     Node(Arc<OpenFileDescription>),
-    PathOnly {
-        path: alloc::string::String,
-        meta: Metadata,
-    },
+    PathOnly(Arc<OpenFileDescription>),
     ReadPipe(Rc<RefCell<Pipe>>),
     WritePipe(Rc<RefCell<Pipe>>),
     SocketPair {
@@ -36,7 +36,6 @@ enum Kind {
 
 pub struct OpenFile {
     kind: Kind,
-    path: Option<alloc::string::String>,
     mode: u16,
     flags: Cell<usize>,
 }
@@ -60,25 +59,22 @@ impl OpenFile {
         match &self.kind {
             Kind::Node(f) => f.readable(),
             Kind::ReadPipe(_) | Kind::SocketPair { .. } => true,
-            Kind::WritePipe(_) | Kind::PathOnly { .. } => false,
+            Kind::WritePipe(_) | Kind::PathOnly(_) => false,
         }
     }
     pub fn can_write(&self) -> bool {
         match &self.kind {
             Kind::Node(f) => f.writable(),
             Kind::WritePipe(_) | Kind::SocketPair { .. } => true,
-            Kind::ReadPipe(_) | Kind::PathOnly { .. } => false,
+            Kind::ReadPipe(_) | Kind::PathOnly(_) => false,
         }
     }
     pub fn is_path_only(&self) -> bool {
-        matches!(self.kind, Kind::PathOnly { .. })
+        matches!(self.kind, Kind::PathOnly(_))
     }
 
     pub fn path(&self) -> Option<&str> {
-        match &self.kind {
-            Kind::PathOnly { path, .. } => Some(path.as_str()),
-            _ => self.path.as_deref(),
-        }
+        self.any_node().ok().map(|node| node.path_hint())
     }
     pub fn is_console_input(&self) -> bool {
         matches!(&self.kind, Kind::Node(f) if f.readable() && f.console_io().is_some())
@@ -124,27 +120,13 @@ impl OpenFile {
                     | (if t.bytes.len() < PIPE_BUF { write } else { 0 })
                     | (if t.reader { 0 } else { ERR })
             }
-            Kind::PathOnly { .. } => 0,
+            Kind::PathOnly(_) => 0,
         };
         available & (requested | HUP | ERR)
     }
     fn new(kind: Kind, mode: u16, flags: usize) -> Rc<Self> {
         Rc::new(Self {
             kind,
-            path: None,
-            mode,
-            flags: Cell::new(flags),
-        })
-    }
-    fn with_path(
-        kind: Kind,
-        path: Option<alloc::string::String>,
-        mode: u16,
-        flags: usize,
-    ) -> Rc<Self> {
-        Rc::new(Self {
-            kind,
-            path,
             mode,
             flags: Cell::new(flags),
         })
@@ -226,14 +208,21 @@ impl OpenFile {
     pub fn node(&self) -> Result<&Arc<OpenFileDescription>> {
         match &self.kind {
             Kind::Node(f) => Ok(f),
+            Kind::PathOnly(_) => Err(EBADF),
             _ => Err(ENODEV),
         }
     }
+    pub fn any_node(&self) -> Result<&Arc<OpenFileDescription>> {
+        match &self.kind {
+            Kind::Node(f) | Kind::PathOnly(f) => Ok(f),
+            _ => Err(ENOTDIR),
+        }
+    }
+
     pub fn fs_stats(&self) -> Result<crate::fs::FsStats> {
         use crate::fs::FsStats;
         match &self.kind {
-            Kind::Node(f) => f.stats().map_err(FsError::to_errno),
-            Kind::PathOnly { .. } => Err(EBADF),
+            Kind::Node(f) | Kind::PathOnly(f) => f.stats().map_err(FsError::to_errno),
             Kind::ReadPipe(_) | Kind::WritePipe(_) => Ok(FsStats::pseudo(0x50495045, 4, false)),
             Kind::SocketPair { .. } => Ok(FsStats::pseudo(0x534f434b, 7, false)),
         }
@@ -241,8 +230,7 @@ impl OpenFile {
 
     pub fn metadata(&self) -> Result<Metadata> {
         let (dev, ino, kind) = match &self.kind {
-            Kind::Node(f) => return f.stat().map_err(FsError::to_errno),
-            Kind::PathOnly { meta, .. } => return Ok(*meta),
+            Kind::Node(f) | Kind::PathOnly(f) => return f.stat().map_err(FsError::to_errno),
             Kind::ReadPipe(p) | Kind::WritePipe(p) => (4, p.borrow().ino, NodeKind::Fifo),
             Kind::SocketPair { rx, .. } => (7, rx.borrow().ino, NodeKind::Socket),
         };
@@ -287,8 +275,8 @@ impl Fds {
             table: Rc::new(RefCell::new(FdTable::new())),
             nofile: Rc::new(Cell::new([FD_LIMIT, FD_LIMIT])),
         };
-        fds.open(fs, "/dev/console", 0, 0)?;
-        let out = fds.open(fs, "/dev/console", 1, 0)?;
+        fds.open(fs, PathBase::Root, "/dev/console", 0, 0)?;
+        let out = fds.open(fs, PathBase::Root, "/dev/console", 1, 0)?;
         fds.dup_from(out, 2, false)?;
         Ok(fds)
     }
@@ -471,6 +459,7 @@ impl Fds {
     pub fn open(
         &mut self,
         fs: &BootVolume,
+        base: PathBase<'_>,
         path: &str,
         flags: usize,
         mode: usize,
@@ -480,12 +469,6 @@ impl Fds {
             .borrow()
             .free_from(0, self.soft_limit())
             .ok_or(EMFILE)?;
-        let mut options = match flags & 3 {
-            0 => OpenFlags::RDONLY,
-            1 => OpenFlags::WRONLY,
-            2 => OpenFlags::RDWR,
-            _ => return Err(EINVAL),
-        };
         const CREAT: usize = 0x40;
         const EXCL: usize = 0x80;
         const TRUNC: usize = 0x200;
@@ -493,7 +476,6 @@ impl Fds {
         const NOFOLLOW: usize = 0x20000;
         const LARGEFILE: usize = 0x8000;
         const NOCTTY: usize = 0x100;
-        const O_PATH: usize = 0x200000;
         if flags
             & !(3
                 | CREAT
@@ -511,28 +493,17 @@ impl Fds {
         {
             return Err(EOPNOTSUPP);
         }
-        if flags & O_PATH != 0 {
-            let meta = if flags & NOFOLLOW != 0 {
-                fs.symlink_info(path)?
-            } else {
-                fs.info(path)?
-            };
-            if flags & DIRECTORY != 0 && meta.kind != NodeKind::Directory {
-                return Err(ENOTDIR);
+        let path_only = flags & O_PATH != 0;
+        let mut options = if path_only {
+            OpenFlags::PATH
+        } else {
+            match flags & 3 {
+                0 => OpenFlags::RDONLY,
+                1 => OpenFlags::WRONLY,
+                2 => OpenFlags::RDWR,
+                _ => return Err(EINVAL),
             }
-            let canon = if flags & NOFOLLOW != 0 {
-                alloc::string::ToString::to_string(path)
-            } else {
-                fs.canonical(path)
-                    .unwrap_or_else(|_| alloc::string::ToString::to_string(path))
-            };
-            self.table.borrow_mut().install(
-                fd,
-                OpenFile::new(Kind::PathOnly { path: canon, meta }, meta.mode, O_PATH),
-                flags & CLOEXEC != 0,
-            );
-            return Ok(fd);
-        }
+        };
         for (bit, opt) in [
             (CREAT, OpenFlags::CREAT),
             (EXCL, OpenFlags::EXCL),
@@ -545,14 +516,21 @@ impl Fds {
                 options |= opt;
             }
         }
-        let node = fs.open(path, options, mode as u16 & 0o7777)?;
-        let canon = fs.canonical(path).ok();
-        let keep = flags & !(CREAT | EXCL | TRUNC | CLOEXEC | NOCTTY);
-        self.table.borrow_mut().install(
-            fd,
-            OpenFile::with_path(Kind::Node(node), canon, 0, keep),
-            flags & CLOEXEC != 0,
-        );
+        let node = fs.open_at(base, path, options, mode as u16 & 0o7777)?;
+        let (kind, keep) = if path_only {
+            (
+                Kind::PathOnly(node),
+                flags & (O_PATH | DIRECTORY | NOFOLLOW),
+            )
+        } else {
+            (
+                Kind::Node(node),
+                flags & !(CREAT | EXCL | TRUNC | CLOEXEC | NOCTTY),
+            )
+        };
+        self.table
+            .borrow_mut()
+            .install(fd, OpenFile::new(kind, 0, keep), flags & CLOEXEC != 0);
         Ok(fd)
     }
 }

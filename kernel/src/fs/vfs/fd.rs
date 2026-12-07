@@ -7,7 +7,7 @@
 
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 use spin::Mutex;
@@ -32,11 +32,7 @@ impl MountNamespace {
             && let Some(id) = ids.get(&cwd.mount.id)
             && let Ok(mount) = self.mount_by_id(*id)
         {
-            let mut rebound = cwd.rebind_mount(mount);
-            Arc::get_mut(&mut rebound)
-                .expect("new description")
-                .namespace = self.weak_self.clone();
-            return rebound;
+            return cwd.rebind_mount(mount);
         }
         cwd.clone()
     }
@@ -50,7 +46,6 @@ pub struct OpenFileDescription {
     flags: OpenFlags,
     offset: Mutex<u64>,
     path_hint: String,
-    namespace: Weak<MountNamespace>,
     // 历史 fd 让核心活到 mount 完成注销和 inode 回收。
     pub(super) core: Arc<SharedVfsCore>,
 }
@@ -62,9 +57,10 @@ impl OpenFileDescription {
         kind: NodeKind,
         flags: OpenFlags,
         path_hint: String,
-        ns: &Arc<MountNamespace>,
+        core: &Arc<SharedVfsCore>,
     ) -> Self {
-        if flags.intersects(OpenFlags::WRONLY | OpenFlags::RDWR)
+        if !flags.contains(OpenFlags::PATH)
+            && flags.intersects(OpenFlags::WRONLY | OpenFlags::RDWR)
             && matches!(kind, NodeKind::RegularFile | NodeKind::Symlink)
         {
             mount.writable_files.fetch_add(1, Ordering::Relaxed);
@@ -76,8 +72,7 @@ impl OpenFileDescription {
             flags,
             offset: Mutex::new(0),
             path_hint,
-            namespace: Arc::downgrade(ns),
-            core: ns.core().clone(),
+            core: core.clone(),
         }
     }
 
@@ -102,17 +97,32 @@ impl OpenFileDescription {
             flags: self.flags,
             offset: Mutex::new(self.offset()),
             path_hint: self.path_hint.clone(),
-            namespace: Weak::new(),
             core: self.core.clone(),
         })
     }
 
     /// 打开的目录被重命名后，从 inode 沿挂载拓扑重建路径。
     pub fn directory_path(&self, ns: &MountNamespace) -> Result<String, FsError> {
+        let _origin = self.mount.namespace.upgrade();
+        let _op = self.core.op_lock.lock();
+        let path = self.directory_path_locked(ns)?;
+        if self.belongs_to(ns) {
+            Ok(path)
+        } else {
+            Ok(alloc::format!("(unreachable){path}"))
+        }
+    }
+
+    fn directory_path_locked(&self, ns: &MountNamespace) -> Result<String, FsError> {
         if self.kind != NodeKind::Directory {
             return Err(FsError::NotADirectory);
         }
-        let _op = self.core.op_lock.lock();
+        let origin = self.mount.active_namespace();
+        let ns = if self.belongs_to(ns) {
+            Some(ns)
+        } else {
+            origin.as_deref()
+        };
         let mut mount = self.mount.clone();
         let mut ino = self.ino;
         let mut components = Vec::new();
@@ -125,7 +135,6 @@ impl OpenFileDescription {
             components.push(name);
             Ok(())
         };
-        let in_namespace = self.belongs_to(ns);
         let mut hints = self.path_hint.rsplit('/').filter(|name| !name.is_empty());
         loop {
             while ino != mount.root_ino {
@@ -152,9 +161,7 @@ impl OpenFileDescription {
                 push(name)?;
                 ino = parent;
             }
-            if !in_namespace {
-                break;
-            }
+            let Some(ns) = ns else { break };
             match &mount.attachment {
                 MountAttachment::Root => break,
                 MountAttachment::HostNode {
@@ -187,13 +194,26 @@ impl OpenFileDescription {
         Ok(path)
     }
 
-    fn belongs_to(&self, ns: &MountNamespace) -> bool {
-        Arc::ptr_eq(&self.core, ns.core())
-            && ns
-                .mounts
-                .read()
-                .iter()
-                .any(|mount| mount.id == self.mount.id)
+    pub fn belongs_to(&self, ns: &MountNamespace) -> bool {
+        Arc::ptr_eq(&self.core, ns.core()) && ns.contains_mount(self.mount.id)
+    }
+
+    // 路径提示用于显示。目录已删除时，仍可从打开的 inode 开始查找。
+    pub(super) fn path_hint_in(&self, ns: &MountNamespace) -> String {
+        self.directory_path_locked(ns)
+            .unwrap_or_else(|_| self.path_hint.clone())
+    }
+
+    /// 打开时的路径，只供报告和显示使用。
+    pub fn path_hint(&self) -> &str {
+        &self.path_hint
+    }
+
+    pub fn readlink(&self) -> Result<String, FsError> {
+        if self.kind != NodeKind::Symlink {
+            return Err(FsError::InvalidInput);
+        }
+        self.mount.fs.read_symlink(self.ino)
     }
 
     /// 定位读写供文件映射使用，保持文件描述符共享偏移不变。
@@ -208,7 +228,9 @@ impl OpenFileDescription {
         if !self.writable() {
             return Err(FsError::BadFd);
         }
-        self.mount.check_writable()?;
+        if self.kind.writes_filesystem_data() {
+            self.mount.check_writable()?;
+        }
         self.mount.fs.write_at(self.ino, offset, data)
     }
 
@@ -233,11 +255,13 @@ impl OpenFileDescription {
     }
 
     pub(crate) fn readable(&self) -> bool {
-        !self.flags.contains(OpenFlags::WRONLY) || self.flags.contains(OpenFlags::RDWR)
+        !self.flags.contains(OpenFlags::PATH)
+            && (!self.flags.contains(OpenFlags::WRONLY) || self.flags.contains(OpenFlags::RDWR))
     }
 
     pub(crate) fn writable(&self) -> bool {
-        self.flags.contains(OpenFlags::WRONLY) || self.flags.contains(OpenFlags::RDWR)
+        !self.flags.contains(OpenFlags::PATH)
+            && self.flags.intersects(OpenFlags::WRONLY | OpenFlags::RDWR)
     }
 
     pub fn read(&self, buf: &mut [u8]) -> Result<usize, FsError> {
@@ -264,7 +288,9 @@ impl OpenFileDescription {
         if self.kind == NodeKind::Directory {
             return Err(FsError::IsADirectory);
         }
-        self.mount.check_writable()?;
+        if self.kind.writes_filesystem_data() {
+            self.mount.check_writable()?;
+        }
         let mut off = self.offset.lock();
         if append && self.kind == NodeKind::RegularFile {
             let (new_end, n) = self.mount.fs.append_at(self.ino, data)?;
@@ -329,7 +355,7 @@ impl OpenFileDescription {
     }
 
     pub fn read_dir(&self) -> Result<Vec<DirEntry>, FsError> {
-        self.read_dir_with_namespace(self.namespace.upgrade().as_deref())
+        self.read_dir_with_namespace(self.mount.active_namespace().as_deref())
     }
 
     pub fn read_dir_in(&self, ns: &MountNamespace) -> Result<Vec<DirEntry>, FsError> {
@@ -354,10 +380,10 @@ impl OpenFileDescription {
     }
 
     pub fn truncate(&self, size: u64) -> Result<(), FsError> {
+        self.mount.check_writable()?;
         if self.kind != NodeKind::RegularFile || !self.writable() {
             return Err(FsError::InvalidInput);
         }
-        self.mount.check_writable()?;
         self.mount.fs.truncate(self.ino, size)
     }
 

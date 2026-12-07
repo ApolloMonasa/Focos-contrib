@@ -14,7 +14,7 @@ mod signal;
 mod syscall;
 
 use crate::{
-    fs::{FsError, MountNamespace, OpenFileDescription, OpenFlags, Vfs},
+    fs::{FsError, MountNamespace, NodeKind, OpenFileDescription, OpenFlags, PathBase, Vfs},
     hal::{self, Timer, UserContext, UserEvent, UserSignalAction},
     mm,
     sched::{RunQueue, SCHED_DEADLINE, SCHED_FIFO, SCHED_NORMAL, SchedEntity, SchedRank},
@@ -194,44 +194,66 @@ impl Task {
         action.handler == 1 || action.flags & abi::SA_NOCLDWAIT != 0
     }
 
-    fn path(&self, dirfd: usize, path: &str) -> Result<String> {
-        if path.is_empty() {
+    fn path(&self, dirfd: usize, raw: &str) -> Result<TaskPath> {
+        if raw.is_empty() {
             return Err(ENOENT);
         }
-        if path.split('/').any(|part| part.len() > 255) {
+        if raw.split('/').any(|part| part.len() > 255) {
             return Err(ENAMETOOLONG);
         }
-        let full = if path.starts_with('/') {
-            path.to_string()
+        let dir = if raw.starts_with('/') {
+            None
+        } else if dirfd as i32 == -100 {
+            Some(self.fs_context.borrow().cwd.clone())
         } else {
-            let base = if dirfd as i32 == -100 {
-                self.fs_context
-                    .borrow()
-                    .cwd
-                    .directory_path(&self.mount_ns)
-                    .map_err(FsError::to_errno)?
-            } else {
-                let file = self.fds.get(dirfd as u32 as usize)?;
-                if let Ok(node) = file.node() {
-                    node.directory_path(&self.mount_ns)
-                        .map_err(FsError::to_errno)?
-                } else if file.metadata()?.kind == crate::fs::NodeKind::Directory {
-                    file.path().ok_or(ENOTDIR)?.to_string()
-                } else {
-                    return Err(ENOTDIR);
-                }
-            };
-            format!("{}/{}", base.trim_end_matches('/'), path)
+            let file = self.fds.get(dirfd as u32 as usize)?;
+            let node = file.any_node()?;
+            if node.kind() != NodeKind::Directory {
+                return Err(ENOTDIR);
+            }
+            Some(node.clone())
         };
-        if full == "/proc/self" {
-            return Ok(format!("/proc/{}", self.tgid));
+
+        let mut name = raw.to_string();
+        let mut proc_path = None;
+        if let Some(dir) = &dir {
+            if dir.belongs_to(&self.mount_ns)
+                && let Ok(path) = dir.directory_path(&self.mount_ns)
+            {
+                if path == "/proc" {
+                    name = self.rewrite_proc_self(raw);
+                } else if path == "/"
+                    && let Some(rest) = raw.strip_prefix("proc/")
+                {
+                    name = format!("proc/{}", self.rewrite_proc_self(rest));
+                }
+                if path == "/proc"
+                    || path.starts_with("/proc/")
+                    || (path == "/" && raw.starts_with("proc/"))
+                {
+                    proc_path = Some(format!("{}/{name}", path.trim_end_matches('/')));
+                }
+            }
+        } else if let Some(rest) = raw.strip_prefix("/proc/") {
+            name = format!("/proc/{}", self.rewrite_proc_self(rest));
         }
-        if let Some(rest) = full.strip_prefix("/proc/self/")
+        Ok(TaskPath {
+            dir,
+            name,
+            proc_path,
+        })
+    }
+
+    fn rewrite_proc_self(&self, name: &str) -> String {
+        if name == "self" {
+            return self.tgid.to_string();
+        }
+        if let Some(rest) = name.strip_prefix("self/")
             && rest != "mounts"
         {
-            return Ok(format!("/proc/{}/{rest}", self.tgid));
+            return format!("{}/{rest}", self.tgid);
         }
-        Ok(full)
+        name.to_string()
     }
 
     fn is_proc_exe(&self, path: &str) -> bool {
@@ -244,6 +266,30 @@ impl Task {
     fn finish(&mut self, value: isize) {
         self.context.set_result(value);
         self.context.finish_syscall();
+    }
+}
+
+struct TaskPath {
+    dir: Option<Arc<OpenFileDescription>>,
+    name: String,
+    proc_path: Option<String>,
+}
+
+impl TaskPath {
+    fn base(&self) -> PathBase<'_> {
+        self.dir.as_ref().map_or(PathBase::Root, PathBase::Dir)
+    }
+
+    fn proc_name(&self) -> &str {
+        self.proc_path.as_deref().unwrap_or(&self.name)
+    }
+
+    fn absolute(name: String) -> Self {
+        Self {
+            dir: None,
+            name,
+            proc_path: None,
+        }
     }
 }
 
@@ -1286,6 +1332,7 @@ struct Program {
 
 fn load_program(
     fs: &BootVolume,
+    mut base: PathBase<'_>,
     path: &str,
     mut argv: Vec<Vec<u8>>,
     env: &[Vec<u8>],
@@ -1293,8 +1340,7 @@ fn load_program(
 ) -> Result<Program> {
     let mut name = path.to_string();
     for _ in 0..4 {
-        let canonical = fs.canonical(&name)?;
-        let file = fs.executable(&canonical)?;
+        let file = fs.executable_at(base, &name)?;
         let mut prefix = [0u8; 256];
         let len = file.size.min(prefix.len() as u64) as usize;
         let bytes = &mut prefix[..len];
@@ -1304,7 +1350,7 @@ fn load_program(
             return Ok(Program {
                 memory,
                 context,
-                exe_path: canonical,
+                exe_path: file.path_hint().to_string(),
             });
         }
         let end = bytes
@@ -1329,6 +1375,7 @@ fn load_program(
         args.push(name.into_bytes());
         args.extend(argv.into_iter().skip(1));
         name = interp.to_string();
+        base = PathBase::Root;
         argv = args;
     }
     Err(40)
@@ -1360,6 +1407,7 @@ pub unsafe fn run(
         exe_path,
     } = load_program(
         &volume,
+        PathBase::Root,
         program,
         argv.into_iter().map(String::into_bytes).collect(),
         &env,
