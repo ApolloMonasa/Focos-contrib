@@ -7,7 +7,7 @@ use alloc::{
     vec::Vec,
 };
 
-use crate::block::{BlockDeviceTelemetry, SharedBlockDevice};
+use crate::block::{BlockDeviceTelemetry, CacheConfigError, SharedBlockDevice};
 
 use super::{DirEntry, Filesystem, FsError, FsStats, Metadata, NodeKind};
 
@@ -266,7 +266,12 @@ impl Filesystem for SysFs {
                 if input.is_empty() || !input.bytes().all(|byte| byte.is_ascii_digit()) {
                     return Err(FsError::InvalidInput);
                 }
-                dev.configure_cache(input.parse().map_err(|_| FsError::InvalidInput)?)?;
+                let capacity = input.parse().map_err(|_| FsError::InvalidInput)?;
+                dev.configure_cache(capacity).map_err(|error| match error {
+                    CacheConfigError::InvalidCapacity => FsError::InvalidInput,
+                    CacheConfigError::NoMemory => FsError::NoMemory,
+                    CacheConfigError::Unsupported => FsError::Unsupported,
+                })?;
             }
             3 => match input {
                 "cold" | "1" => dev.reset_telemetry(true)?,
@@ -343,7 +348,7 @@ mod tests {
     use super::*;
     use crate::block::{
         BLOCK_SIZE, BlockError, CachedBlockDevice, CountingBlockDevice, MutexBlockDevice,
-        PartitionBlockDevice, ReadOnlySharedBlockDevice, SparseBlockDevice,
+        PartitionBlockDevice, ReadOnlySharedBlockDevice, SparseBlockDevice, fail_slab_allocation,
     };
     use crate::fs::{OpenFlags, TmpFs, Vfs};
 
@@ -416,10 +421,6 @@ mod tests {
         assert_eq!(control.write(b" 4\n"), Ok(3));
         assert_eq!(control.write(b"2"), Err(FsError::InvalidInput));
         assert_eq!(
-            open_control(cache_path).write(b"16385"),
-            Err(FsError::InvalidInput)
-        );
-        assert_eq!(
             open_control(cache_path).write(b"+1"),
             Err(FsError::InvalidInput)
         );
@@ -429,6 +430,12 @@ mod tests {
         let mut sector = [0; BLOCK_SIZE];
         device.read_block(0, &mut sector).unwrap();
         device.read_block(0, &mut sector).unwrap();
+        let before = disk.telemetry().unwrap();
+        assert_eq!(
+            open_control(cache_path).write(b"16385"),
+            Err(FsError::InvalidInput)
+        );
+        assert_eq!(disk.telemetry().unwrap(), before);
         let n = read(stats_path, &mut buf);
         let text = core::str::from_utf8(&buf[..n]).unwrap();
         for line in [
@@ -475,6 +482,40 @@ mod tests {
                 .unwrap()
                 .read_submissions,
             1
+        );
+    }
+
+    #[test]
+    fn sysfs_cache_reconfigure_reports_enomem_and_falls_back_to_bypass() {
+        let disk =
+            Arc::new(CachedBlockDevice::new(SparseBlockDevice::new(1, 1), false, 2).unwrap());
+        disk.read_block(0, &mut [0; BLOCK_SIZE]).unwrap();
+        assert_eq!(disk.telemetry().unwrap().cache.resident_blocks, 1);
+
+        let sys = Arc::new(SysFs::new(alloc::vec![("vda".to_string(), disk)]));
+        let vfs = Vfs::new(Arc::new(TmpFs::with_clock(1, Default::default())));
+        vfs.mount("/sys", sys).unwrap();
+        let cache_path = "/sys/block/vda/cache_blocks";
+        let control = vfs
+            .open("/", cache_path, OpenFlags::WRONLY | OpenFlags::TRUNC, 0)
+            .unwrap();
+        fail_slab_allocation(3);
+        assert_eq!(control.write(b"4"), Err(FsError::NoMemory));
+        assert_eq!(FsError::NoMemory.to_errno(), 12);
+
+        let read_control = vfs.open("/", cache_path, OpenFlags::RDONLY, 0).unwrap();
+        let mut buf = [0; 2048];
+        let n = read_control.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"0\n");
+        let stats = vfs
+            .open("/", "/sys/block/vda/stats", OpenFlags::RDONLY, 0)
+            .unwrap();
+        let n = stats.read(&mut buf).unwrap();
+        assert!(
+            core::str::from_utf8(&buf[..n])
+                .unwrap()
+                .lines()
+                .any(|line| line == "cache_enabled=0")
         );
     }
 }

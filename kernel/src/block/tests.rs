@@ -1,7 +1,9 @@
 use super::{
     ArcBlockDevice, BLOCK_SIZE, BlockCache, BlockCacheStats, BlockDevice, BlockError,
-    ControllerStats, CountingBlockDevice, MAX_CACHE_BLOCKS, MemoryDisk, MutexBlockDevice,
-    PartitionBlockDevice, SharedBlockDevice, SparseBlockDevice, probe_mbr_partition,
+    CacheConfigError, ControllerStats, CountingBlockDevice, MAX_CACHE_BLOCKS, MemoryDisk,
+    MutexBlockDevice, PartitionBlockDevice, SharedBlockDevice, SparseBlockDevice,
+    cache::{SlotMeta, test_hooks::slab_bytes},
+    fail_slab_allocation, probe_mbr_partition,
 };
 use alloc::sync::Arc;
 
@@ -317,7 +319,7 @@ fn block_cache_b0_and_b1_preserve_hal001_error_priority_and_zero_stats_on_invali
 
     assert!(matches!(
         BlockCache::new(SparseBlockDevice::new(1, 1), MAX_CACHE_BLOCKS + 1),
-        Err(BlockError::InvalidCapacity)
+        Err(CacheConfigError::InvalidCapacity)
     ));
 }
 
@@ -473,12 +475,18 @@ fn block_cache_reconfigure_and_reset_telemetry_cold_vs_warm() {
         BlockCache::new(CountingBlockDevice::new(SparseBlockDevice::new(4, 4)), 2).unwrap();
     let mut buf = [0; BLOCK_SIZE];
     cache.read_block(0, &mut buf).unwrap();
+    cache.read_block(0, &mut buf).unwrap();
     let before = cache.telemetry();
+    assert_eq!(before.cache.capacity_blocks, 2);
+    assert_eq!(before.cache.resident_blocks, 1);
+    assert_eq!(before.cache.read_hits, 1);
     assert_eq!(
-        cache.reconfigure(usize::MAX),
-        Err(BlockError::InvalidCapacity)
+        cache.reconfigure(MAX_CACHE_BLOCKS + 1),
+        Err(CacheConfigError::InvalidCapacity)
     );
     assert_eq!(cache.telemetry(), before);
+    cache.read_block(0, &mut buf).unwrap();
+    assert_eq!(cache.cache_stats().read_hits, before.cache.read_hits + 1);
     cache.reset_telemetry(false);
     assert_eq!(cache.cache_stats().resident_blocks, 1);
     cache.read_block(0, &mut buf).unwrap();
@@ -502,6 +510,59 @@ fn block_cache_reconfigure_and_reset_telemetry_cold_vs_warm() {
     cache.read_block(0, &mut buf).unwrap();
     assert_eq!(cache.cache_stats().resident_blocks, 1);
     assert_eq!(cache.cache_stats().read_misses, 1);
+}
+
+#[test]
+fn block_cache_reconfigure_keeps_peak_slab_bytes_within_one_large_cache() {
+    let expected_bytes = |capacity: usize| {
+        capacity * (BLOCK_SIZE + size_of::<SlotMeta>())
+            + (capacity * 2).next_power_of_two() * size_of::<u32>()
+    };
+    let mut cache = BlockCache::new(SparseBlockDevice::new(1, 1), 16_384).unwrap();
+    assert_eq!(slab_bytes().0, expected_bytes(16_384));
+    for capacity in [16_383, 8_193, 16_384] {
+        cache.reconfigure(capacity).unwrap();
+        assert_eq!(cache.cache_stats().capacity_blocks, capacity);
+        assert_eq!(slab_bytes().0, expected_bytes(capacity));
+    }
+    drop(cache);
+    let (live, peak) = slab_bytes();
+    assert_eq!(live, 0);
+    assert_eq!(peak, expected_bytes(16_384));
+    assert!(peak < 2 * expected_bytes(8_193));
+}
+
+#[test]
+fn block_cache_reconfigure_oom_releases_each_partial_allocation_and_bypasses() {
+    for slab in 1..=3 {
+        let mut cache =
+            BlockCache::new(CountingBlockDevice::new(SparseBlockDevice::new(1, 1)), 2).unwrap();
+        let mut buf = [0; BLOCK_SIZE];
+        cache.read_block(0, &mut buf).unwrap();
+        assert_eq!(cache.cache_stats().resident_blocks, 1);
+
+        fail_slab_allocation(slab);
+        assert_eq!(cache.reconfigure(4), Err(CacheConfigError::NoMemory));
+        assert_eq!(slab_bytes().0, 0);
+        assert_eq!(cache.cache_stats(), BlockCacheStats::default());
+        assert_eq!(cache.controller_stats(), Some(ControllerStats::default()));
+
+        cache.read_block(0, &mut buf).unwrap();
+        assert_eq!(buf, [0; BLOCK_SIZE]);
+        cache.write_block(0, &[0x55; BLOCK_SIZE]).unwrap();
+        cache.flush().unwrap();
+        cache.read_block(0, &mut buf).unwrap();
+        assert_eq!(buf, [0x55; BLOCK_SIZE]);
+        assert_eq!(cache.cache_stats().resident_blocks, 0);
+        let controller = cache.controller_stats().unwrap();
+        assert_eq!(controller.read_submissions, 2);
+        assert_eq!(controller.write_submissions, 1);
+        assert_eq!(controller.flush_submissions, 1);
+
+        cache.reconfigure(4).unwrap();
+        cache.read_block(0, &mut buf).unwrap();
+        assert_eq!(cache.cache_stats().resident_blocks, 1);
+    }
 }
 
 #[test]

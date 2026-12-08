@@ -7,7 +7,8 @@ use alloc::vec::Vec;
 use spin::Mutex;
 
 use super::{
-    BLOCK_SIZE, BlockCache, BlockDevice, BlockDeviceTelemetry, BlockError, ControllerStats,
+    BLOCK_SIZE, BlockCache, BlockDevice, BlockDeviceTelemetry, BlockError, CacheConfigError,
+    ControllerStats,
 };
 
 /// 线程安全的共享块设备接口，供 `/dev` 块节点与挂载文件系统共用。
@@ -22,8 +23,8 @@ pub trait SharedBlockDevice: Send + Sync {
         None
     }
 
-    fn configure_cache(&self, _capacity_blocks: usize) -> Result<(), BlockError> {
-        Err(BlockError::Unsupported)
+    fn configure_cache(&self, _capacity_blocks: usize) -> Result<(), CacheConfigError> {
+        Err(CacheConfigError::Unsupported)
     }
 
     fn reset_controller_stats(&self) {}
@@ -79,7 +80,11 @@ pub struct CachedBlockDevice<D> {
 }
 
 impl<D: BlockDevice + Send> CachedBlockDevice<D> {
-    pub fn new(device: D, read_only: bool, capacity_blocks: usize) -> Result<Self, BlockError> {
+    pub fn new(
+        device: D,
+        read_only: bool,
+        capacity_blocks: usize,
+    ) -> Result<Self, CacheConfigError> {
         Ok(Self {
             read_only,
             inner: Mutex::new(BlockCache::new(device, capacity_blocks)?),
@@ -115,7 +120,7 @@ impl<D: BlockDevice + Send> SharedBlockDevice for CachedBlockDevice<D> {
         Some(self.inner.lock().telemetry())
     }
 
-    fn configure_cache(&self, capacity_blocks: usize) -> Result<(), BlockError> {
+    fn configure_cache(&self, capacity_blocks: usize) -> Result<(), CacheConfigError> {
         self.inner.lock().reconfigure(capacity_blocks)
     }
 
@@ -187,7 +192,7 @@ impl SharedBlockDevice for ReadOnlySharedBlockDevice {
         self.0.telemetry()
     }
 
-    fn configure_cache(&self, capacity_blocks: usize) -> Result<(), BlockError> {
+    fn configure_cache(&self, capacity_blocks: usize) -> Result<(), CacheConfigError> {
         self.0.configure_cache(capacity_blocks)
     }
 
@@ -264,7 +269,7 @@ impl SharedBlockDevice for PartitionBlockDevice {
         self.inner.telemetry()
     }
 
-    fn configure_cache(&self, capacity_blocks: usize) -> Result<(), BlockError> {
+    fn configure_cache(&self, capacity_blocks: usize) -> Result<(), CacheConfigError> {
         self.inner.configure_cache(capacity_blocks)
     }
 

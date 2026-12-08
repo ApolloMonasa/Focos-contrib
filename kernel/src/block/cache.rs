@@ -8,6 +8,16 @@ pub const MAX_CACHE_BLOCKS: usize = 16_384;
 pub const DEFAULT_CACHE_BLOCKS: usize = 512;
 const NONE: u32 = u32::MAX;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheConfigError {
+    /// 请求的缓存块数超出上限（`> MAX_CACHE_BLOCKS`）。
+    InvalidCapacity,
+    /// 内核堆内存不足，无法分配目标容量的缓存存储。
+    NoMemory,
+    /// 目标块设备不支持公共块缓存容量配置。
+    Unsupported,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ControllerStats {
     pub read_submissions: u64,
@@ -72,29 +82,122 @@ struct CacheStorage {
     data: Box<[[u8; BLOCK_SIZE]]>,
     slots: Box<[SlotMeta]>,
     buckets: Box<[u32]>,
+    #[cfg(test)]
+    usage: Option<alloc::sync::Arc<test_hooks::SlabUsage>>,
 }
 
 impl CacheStorage {
-    fn new(capacity: usize) -> Result<Self, BlockError> {
+    fn empty() -> Self {
+        Self {
+            data: Box::new([]),
+            slots: Box::new([]),
+            buckets: Box::new([]),
+            #[cfg(test)]
+            usage: None,
+        }
+    }
+
+    fn new(capacity: usize) -> Result<Self, CacheConfigError> {
         if capacity > MAX_CACHE_BLOCKS {
-            return Err(BlockError::InvalidCapacity);
+            return Err(CacheConfigError::InvalidCapacity);
         }
-        fn slab<T: Clone>(len: usize, value: T) -> Result<Box<[T]>, BlockError> {
+        if capacity == 0 {
+            return Ok(Self::empty());
+        }
+        fn slab<T: Clone>(len: usize, value: T) -> Result<Box<[T]>, CacheConfigError> {
+            #[cfg(test)]
+            test_hooks::before_slab_allocation()?;
             let mut entries = Vec::new();
-            entries.try_reserve_exact(len).map_err(|_| BlockError::Io)?;
+            entries
+                .try_reserve_exact(len)
+                .map_err(|_| CacheConfigError::NoMemory)?;
             entries.resize(len, value);
-            Ok(entries.into_boxed_slice())
+            let slab = entries.into_boxed_slice();
+            #[cfg(test)]
+            test_hooks::record_allocation(core::mem::size_of_val(&*slab));
+            Ok(slab)
         }
-        let buckets = if capacity == 0 {
-            0
-        } else {
-            (capacity * 2).next_power_of_two()
-        };
-        Ok(Self {
-            data: slab(capacity, [0; BLOCK_SIZE])?,
-            slots: slab(capacity, SlotMeta::FREE)?,
-            buckets: slab(buckets, NONE)?,
+        let mut storage = Self::empty();
+        #[cfg(test)]
+        {
+            storage.usage = Some(test_hooks::current_usage());
+        }
+        storage.data = slab(capacity, [0; BLOCK_SIZE])?;
+        storage.slots = slab(capacity, SlotMeta::FREE)?;
+        storage.buckets = slab((capacity * 2).next_power_of_two(), NONE)?;
+        Ok(storage)
+    }
+}
+
+#[cfg(test)]
+impl Drop for CacheStorage {
+    fn drop(&mut self) {
+        if let Some(usage) = &self.usage {
+            usage.record_release(
+                core::mem::size_of_val(&*self.data)
+                    + core::mem::size_of_val(&*self.slots)
+                    + core::mem::size_of_val(&*self.buckets),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    extern crate std;
+
+    use super::CacheConfigError;
+    use alloc::sync::Arc;
+    use core::{
+        cell::Cell,
+        sync::atomic::{AtomicUsize, Ordering::Relaxed},
+    };
+
+    #[derive(Default)]
+    pub(super) struct SlabUsage {
+        live: AtomicUsize,
+        peak: AtomicUsize,
+    }
+
+    impl SlabUsage {
+        pub(super) fn record_release(&self, bytes: usize) {
+            self.live.fetch_sub(bytes, Relaxed);
+        }
+    }
+
+    std::thread_local! {
+        static USAGE: Arc<SlabUsage> = Arc::default();
+        static FAIL_ON: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn current_usage() -> Arc<SlabUsage> {
+        USAGE.with(Arc::clone)
+    }
+
+    pub(super) fn record_allocation(bytes: usize) {
+        USAGE.with(|usage| {
+            let live = usage.live.fetch_add(bytes, Relaxed) + bytes;
+            usage.peak.fetch_max(live, Relaxed);
+        });
+    }
+
+    pub(super) fn before_slab_allocation() -> Result<(), CacheConfigError> {
+        FAIL_ON.with(|fail_on| {
+            let remaining = fail_on.get();
+            fail_on.set(remaining.saturating_sub(1));
+            if remaining == 1 {
+                return Err(CacheConfigError::NoMemory);
+            }
+            Ok(())
         })
+    }
+
+    pub(crate) fn fail_slab_allocation(n: usize) {
+        FAIL_ON.set(n);
+    }
+
+    pub(in crate::block) fn slab_bytes() -> (usize, usize) {
+        USAGE.with(|usage| (usage.live.load(Relaxed), usage.peak.load(Relaxed)))
     }
 }
 
@@ -108,7 +211,7 @@ pub struct BlockCache<D> {
 }
 
 impl<D: BlockDevice> BlockCache<D> {
-    pub fn new(inner: D, capacity_blocks: usize) -> Result<Self, BlockError> {
+    pub fn new(inner: D, capacity_blocks: usize) -> Result<Self, CacheConfigError> {
         let mut cache = Self {
             inner,
             storage: CacheStorage::new(capacity_blocks)?,
@@ -189,8 +292,14 @@ impl<D: BlockDevice> BlockCache<D> {
         self.inner.reset_controller_stats();
     }
 
-    pub fn reconfigure(&mut self, capacity_blocks: usize) -> Result<(), BlockError> {
+    pub fn reconfigure(&mut self, capacity_blocks: usize) -> Result<(), CacheConfigError> {
+        if capacity_blocks > MAX_CACHE_BLOCKS {
+            return Err(CacheConfigError::InvalidCapacity);
+        }
         if capacity_blocks != self.storage.data.len() {
+            // 先腾出旧缓存占用的堆空间。分配失败时保留直通状态。
+            self.storage = CacheStorage::empty();
+            self.reset_telemetry(true);
             self.storage = CacheStorage::new(capacity_blocks)?;
         }
         self.reset_telemetry(true);

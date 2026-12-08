@@ -4,9 +4,11 @@ mod cache;
 mod memory;
 mod sparse;
 
+#[cfg(test)]
+pub(crate) use cache::test_hooks::fail_slab_allocation;
 pub use cache::{
-    BlockCache, BlockCacheStats, BlockDeviceTelemetry, ControllerStats, CountingBlockDevice,
-    DEFAULT_CACHE_BLOCKS, MAX_CACHE_BLOCKS,
+    BlockCache, BlockCacheStats, BlockDeviceTelemetry, CacheConfigError, ControllerStats,
+    CountingBlockDevice, DEFAULT_CACHE_BLOCKS, MAX_CACHE_BLOCKS,
 };
 pub use memory::MemoryDisk;
 pub use sparse::{
