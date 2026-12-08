@@ -1108,6 +1108,115 @@ fn file_limit_cases(run: &mut impl FnMut(&str, usize, fn() -> isize)) {
     });
 }
 
+const SCHED_OTHER: usize = 0;
+const SCHED_FIFO: usize = 1;
+const SCHED_RR: usize = 2;
+
+fn sched_setscheduler(pid: usize, policy: usize, priority: i32) -> isize {
+    call(119, pid, policy, (&raw const priority) as usize)
+}
+
+fn sched_setparam(priority: i32) -> isize {
+    call(118, 0, (&raw const priority) as usize, 0)
+}
+
+fn sched_setattr(policy: usize, priority: u32) -> isize {
+    // Linux sched_attr v0 (48 bytes), with sched_flags and syscall flags zero.
+    let mut attr = [0u64; 6];
+    attr[0] = (policy as u64) << 32 | 48;
+    attr[2] = u64::from(priority) << 32;
+    call(274, 0, attr.as_ptr() as usize, 0)
+}
+
+fn check_self_rt_downgrade() {
+    limit(RLIMIT_RTPRIO, 20);
+    unprivileged();
+    assert_eq!(sched_setscheduler(0, SCHED_FIFO, 20), 0);
+    limit(RLIMIT_RTPRIO, 5);
+    assert_eq!(sched_setscheduler(0, SCHED_FIFO, 20), 0);
+    assert_eq!(sched_setscheduler(0, SCHED_FIFO, 15), 0);
+    assert_eq!(sched_setparam(12), 0);
+    assert_eq!(sched_setscheduler(0, SCHED_FIFO, 13), -1);
+    assert_eq!(sched_setscheduler(0, SCHED_RR, 12), 0);
+    assert_eq!(sched_setscheduler(0, SCHED_RR, 13), -1);
+    assert_eq!(sched_setattr(SCHED_FIFO, 10), 0);
+    limit(RLIMIT_RTPRIO, 0);
+    assert_eq!(sched_setscheduler(0, SCHED_FIFO, 10), 0);
+    assert_eq!(sched_setscheduler(0, SCHED_FIFO, 8), 0);
+    assert_eq!(sched_setparam(7), 0);
+    assert_eq!(sched_setscheduler(0, SCHED_FIFO, 8), -1);
+    assert_eq!(sched_setscheduler(0, SCHED_RR, 7), -1);
+    assert_eq!(sched_setattr(SCHED_RR, 7), -1);
+    assert_eq!(sched_setscheduler(0, SCHED_OTHER, 0), 0);
+    assert_eq!(sched_setscheduler(0, SCHED_FIFO, 1), -1);
+}
+
+fn wait_for_rtprio_stage(stage: &AtomicUsize) {
+    for _ in 0..100_000 {
+        if stage.load(Ordering::Acquire) != 0 {
+            return;
+        }
+        assert_eq!(call(124, 0, 0, 0), 0); // sched_yield
+    }
+    panic!("timed out waiting for the target's RLIMIT_RTPRIO update");
+}
+
+fn check_cross_process_rtprio(
+    target_limit: i32,
+    caller_limit: usize,
+    denied_priority: i32,
+    lower_limit: bool,
+    ready: &AtomicUsize,
+    lowered: &AtomicUsize,
+) {
+    let [rx, tx] = pipe().map(|fd| fd as usize);
+    let target = clone_child(SIGCHLD);
+    if target == 0 {
+        assert_eq!(close(tx), 0);
+        limit(RLIMIT_RTPRIO, target_limit as usize);
+        unprivileged();
+        ready.store(1, Ordering::Release);
+
+        // The FIFO target must block so the ordinary caller can run on one CPU.
+        let mut command = [0];
+        let n = read_bytes(rx, &mut command);
+        if lower_limit && n == 1 {
+            limit(RLIMIT_RTPRIO, 0);
+            lowered.store(1, Ordering::Release);
+            assert_eq!(read_bytes(rx, &mut command), 0);
+        } else {
+            assert_eq!(n, 0);
+        }
+        exit(0);
+    }
+    assert!(target > 0);
+    let caller = clone_child(SIGCHLD);
+    if caller == 0 {
+        assert_eq!(close(rx), 0);
+        limit(RLIMIT_RTPRIO, caller_limit);
+        unprivileged();
+        wait_for_rtprio_stage(ready);
+
+        let target = target as usize;
+        assert_eq!(sched_setscheduler(target, SCHED_FIFO, denied_priority), -1);
+        assert_eq!(sched_setscheduler(target, SCHED_FIFO, target_limit), 0);
+        if lower_limit {
+            assert_eq!(write_bytes(tx, b"x"), 1);
+            wait_for_rtprio_stage(lowered);
+            assert_eq!(sched_setscheduler(target, SCHED_FIFO, 8), 0);
+            assert_eq!(sched_setscheduler(target, SCHED_RR, 8), -1);
+            assert_eq!(sched_setscheduler(target, SCHED_FIFO, 9), -1);
+        }
+        exit(0);
+    }
+    assert_eq!(close(rx), 0);
+    assert_eq!(close(tx), 0);
+    let caller_status = wait(caller);
+    let target_status = wait(target);
+    assert_eq!(caller_status, 0);
+    assert_eq!(target_status, 0);
+}
+
 fn process_limit_cases(run: &mut impl FnMut(&str, usize, fn() -> isize)) {
     run("rlimit_nproc_root_and_euid0_and_ruid0_exempt", 0, || {
         limit(RLIMIT_NPROC, 0);
@@ -1228,6 +1337,18 @@ fn process_limit_cases(run: &mut impl FnMut(&str, usize, fn() -> isize)) {
         fork_ok(|| {
             assert_eq!(mmap(0, 256 * 1024, RW, PRIVATE), -12);
         });
+        0
+    });
+    run("rlimit_rtprio_target_limit_and_rt_downgrade", 0, || {
+        fork_ok(check_self_rt_downgrade);
+
+        let addr = ok(mmap(0, PAGE, RW, SHARED));
+        // SAFETY: The page is aligned and zero-filled. Both children inherit
+        // the shared mapping and access these words only through atomics.
+        let [first_ready, first_lowered, second_ready, second_lowered] =
+            unsafe { &*(addr as *const [AtomicUsize; 4]) };
+        check_cross_process_rtprio(5, 20, 10, false, first_ready, first_lowered);
+        check_cross_process_rtprio(10, 0, 11, true, second_ready, second_lowered);
         0
     });
 }

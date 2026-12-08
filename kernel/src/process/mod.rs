@@ -8,6 +8,7 @@ mod files;
 mod futex;
 mod memory;
 mod poll;
+mod rt_prio;
 pub mod runtime;
 mod shm;
 mod signal;

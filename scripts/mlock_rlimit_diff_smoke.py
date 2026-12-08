@@ -70,6 +70,7 @@ EXPECTED = {
     "rlimit_nproc_unpriv_clone_thread_enforced": -11,
     "rlimit_cpu_soft_sigxcpu_and_hard_sigkill": 9,
     "rlimit_inherited_across_fork": 0,
+    "rlimit_rtprio_target_limit_and_rt_downgrade": 0,
     "anti_spec_custom_dir_bind_pt_interp_creds_sched_mlock_rlimit": 0,
     "anti_spec_private_bind_not_visible_to_next_child": -2,
     "fhs_standard_root_files_and_writable_var": 0,
@@ -234,7 +235,7 @@ def run(args):
         "result": "FAIL",
         "contract_cases": len(EXPECTED),
         "contract_scope": [
-            "VMA locks, VmLck, fork and exec inheritance, prlimit and six enforced limits",
+            "VMA locks, VmLck, fork and exec inheritance, prlimit and seven enforced limits",
             "tmpfs and Ext4 file-size limits, custom bind mount and PT_INTERP execution",
             "FocOS writable non-contest Ext4 root and scratch disk integrity after shutdown",
         ],

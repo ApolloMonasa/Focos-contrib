@@ -4,7 +4,9 @@ use super::{
     abi::{self, nr},
     error::*,
     fd::{NONBLOCK, OpenFile, PIPE_BUF},
-    load_program, runtime,
+    load_program,
+    rt_prio::check_rt_prio_limit,
+    runtime,
 };
 use crate::block::ArcBlockDevice;
 use crate::fs::{
@@ -1894,10 +1896,15 @@ fn check_sched_permission(
     {
         return Err(EPERM);
     }
-    if matches!(policy, SCHED_FIFO | SCHED_RR)
-        && priority as usize > caller.rlimits.borrow()[abi::RLIMIT_RTPRIO][0]
-    {
-        return Err(EPERM);
+    if matches!(policy, SCHED_FIFO | SCHED_RR) {
+        let rlim_rtprio = target.rlimits.borrow()[abi::RLIMIT_RTPRIO][0];
+        check_rt_prio_limit(
+            target.sched_policy,
+            target.sched_priority,
+            rlim_rtprio,
+            policy,
+            priority,
+        )?;
     }
     Ok(())
 }
