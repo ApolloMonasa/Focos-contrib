@@ -892,6 +892,7 @@ fn proc_formats_task_status_and_stat() {
                 uid: [10, 11, 12, 11],
                 gid: [20, 21, 22, 21],
                 groups: Arc::from([100, 200, 200]),
+                vm_lck_kib: 12,
                 threads: 2,
             })
         }
@@ -908,7 +909,7 @@ fn proc_formats_task_status_and_stat() {
     };
     let expected = concat!(
         "Name:\tworker\nState:\tS (sleeping)\nTgid:\t42\nPid:\t42\nPPid:\t3\n",
-        "Uid:\t10\t11\t12\t11\nGid:\t20\t21\t22\t21\nGroups:\t100 200 200 \nThreads:\t2\n",
+        "Uid:\t10\t11\t12\t11\nGid:\t20\t21\t22\t21\nGroups:\t100 200 200 \nVmLck:\t12 kB\nThreads:\t2\n",
     );
     assert_eq!(read("/proc/self/status"), expected);
     assert_eq!(read("/proc/42/status"), expected);

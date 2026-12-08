@@ -1,10 +1,12 @@
 //! RISC-V Linux 系统调用分派。阻塞时保留 ecall，唤醒后重新验证参数与资源。
 use super::{
-    Action, Pending, RLIMIT_RTPRIO, Scheduler, Task, TaskPath, Wait,
+    Action, Pending, Scheduler, Task, TaskPath, Wait,
     abi::{self, nr},
     error::*,
     fd::{NONBLOCK, OpenFile, PIPE_BUF},
-    load_program, runtime,
+    load_program,
+    rt_prio::check_rt_prio_limit,
+    runtime,
 };
 use crate::block::ArcBlockDevice;
 use crate::fs::{
@@ -312,6 +314,7 @@ impl Scheduler {
                     0,
                     &task.fs_creds(),
                 )?;
+                check_fsize_truncate(task, &node, b as u64)?;
                 node.truncate(b as u64).map_err(FsError::to_errno)?;
                 task.files.mappings.truncated(&node, b as u64);
                 node.clear_suid_sgid_if_unprivileged(&task.fs_creds())
@@ -327,6 +330,7 @@ impl Scheduler {
                     return Err(EBADF);
                 }
                 let node = fd.node().map_err(|_| EINVAL)?;
+                check_fsize_truncate(task, node, b as u64)?;
                 node.truncate(b as u64).map_err(FsError::to_errno)?;
                 task.files.mappings.truncated(node, b as u64);
                 node.clear_suid_sgid_if_unprivileged(&task.fs_creds())
@@ -1111,7 +1115,7 @@ impl Scheduler {
                     nr::SETRLIMIT => (0, a, b, 0),
                     _ => (a as i32, b, c, d),
                 };
-                let res = resource as u32;
+                let res = resource as u32 as usize;
                 if res >= 16 {
                     return Err(EINVAL);
                 }
@@ -1123,14 +1127,14 @@ impl Scheduler {
                         .ok_or(ESRCH)?
                 };
                 let cap = match res {
-                    3 => super::memory::STACK_CAPACITY,
-                    7 => super::fd::FD_LIMIT,
+                    abi::RLIMIT_STACK => super::memory::STACK_CAPACITY,
+                    abi::RLIMIT_NOFILE => super::fd::FD_LIMIT,
                     _ => usize::MAX,
                 };
                 let limits = match res {
-                    3 => target.stack_limit.get(),
-                    7 => target.fds.nofile_limit().get(),
-                    i => target.rlimits.borrow()[i as usize],
+                    abi::RLIMIT_STACK => target.stack_limit.get(),
+                    abi::RLIMIT_NOFILE => target.fds.nofile_limit().get(),
+                    i => target.rlimits.borrow()[i],
                 };
                 let mem = task.memory.borrow();
                 let update = if new != 0 || number == nr::SETRLIMIT {
@@ -1154,10 +1158,12 @@ impl Scheduler {
                     mem.write(old, limits.map(usize::to_le_bytes).as_flattened())?;
                 }
                 if let Some(update) = update {
-                    target.rlimits.borrow_mut()[res as usize] = update;
-                    if res == 3 {
+                    target.rlimits.borrow_mut()[res] = update;
+                    if res == abi::RLIMIT_CPU {
+                        self.check_cpu_rlimit(target, Some(task));
+                    } else if res == abi::RLIMIT_STACK {
                         target.stack_limit.set(update);
-                    } else if res == 7 {
+                    } else if res == abi::RLIMIT_NOFILE {
                         target.fds.nofile_limit().set(update);
                     }
                 }
@@ -1400,7 +1406,7 @@ impl Scheduler {
             nr::BRK => {
                 let (result, detached) = {
                     let mut mem = task.memory.borrow_mut();
-                    let res = mem.brk(a);
+                    let res = mem.brk(a, task.creds.euid == 0);
                     let detached = mem.take_detached_shm();
                     (res, detached)
                 };
@@ -1420,7 +1426,8 @@ impl Scheduler {
             nr::MREMAP => {
                 let (result, detached) = {
                     let mut mem = task.memory.borrow_mut();
-                    let res = mem.mremap(a, b, c, d, e);
+                    let res =
+                        mem.mremap(&task.files.mappings, [a, b, c, d, e], task.creds.euid == 0);
                     let detached = mem.take_detached_shm();
                     (res, detached)
                 };
@@ -1488,6 +1495,8 @@ impl Scheduler {
                     (&task.creds, task.no_new_privs),
                 )?;
                 program.memory.set_stack_limit(task.stack_limit.clone());
+                program.memory.set_rlimits(task.rlimits.clone());
+                program.memory.set_privileged(program.creds.euid == 0);
                 self.end_peers(task.tgid);
                 self.release_thread_words(task);
                 task.pid = task.tgid;
@@ -1534,7 +1543,12 @@ impl Scheduler {
                 };
                 let (result, detached) = {
                     let mut mem = task.memory.borrow_mut();
-                    let res = mem.mmap(&task.files.mappings, file.as_ref(), args);
+                    let res = mem.mmap(
+                        &task.files.mappings,
+                        file.as_ref(),
+                        args,
+                        task.creds.euid == 0,
+                    );
                     let detached = mem.take_detached_shm();
                     (res, detached)
                 };
@@ -1606,28 +1620,36 @@ impl Scheduler {
                 }
                 fd
             }
-            nr::SENDFILE => copy_between_fds(task, b, a, c, 0, d, false)?,
+            nr::SENDFILE => copy_between_fds(task, b, a, c, 0, d, FileCopy::Sendfile)?,
             nr::COPY_FILE_RANGE => {
                 if args[5] != 0 {
                     return Err(EINVAL);
                 }
-                copy_between_fds(task, a, c, b, d, e, true)?
+                copy_between_fds(task, a, c, b, d, e, FileCopy::CopyFileRange)?
             }
             nr::MPROTECT => {
                 task.memory.borrow_mut().protect(a, b, c)?;
                 0
             }
-            nr::MLOCK | nr::MUNLOCK => {
-                task.memory.borrow().check_mapped(a, b)?;
+            nr::MLOCK | nr::MLOCK2 => {
+                let flags = if number == nr::MLOCK { 0 } else { c };
+                task.memory
+                    .borrow_mut()
+                    .mlock_range(a, b, flags, task.creds.euid == 0)?;
+                0
+            }
+            nr::MUNLOCK => {
+                task.memory.borrow_mut().munlock_range(a, b)?;
                 0
             }
             nr::MLOCKALL => {
-                if a == 0 || a & !7 != 0 {
-                    return Err(EINVAL);
-                }
+                task.memory.borrow_mut().mlockall(a, task.creds.euid == 0)?;
                 0
             }
-            nr::MUNLOCKALL => 0,
+            nr::MUNLOCKALL => {
+                task.memory.borrow_mut().munlockall();
+                0
+            }
             nr::MADVISE => {
                 if !a.is_multiple_of(crate::mm::PAGE_SIZE) {
                     return Err(EINVAL);
@@ -1682,6 +1704,7 @@ impl Scheduler {
             | nr::SETRESGID => {
                 if old_ids != (task.creds.euid, task.creds.egid) {
                     task.dumpable = 0;
+                    task.memory.borrow().set_privileged(task.creds.euid == 0);
                 }
                 runtime::refresh_task(task);
             }
@@ -1873,10 +1896,15 @@ fn check_sched_permission(
     {
         return Err(EPERM);
     }
-    if matches!(policy, SCHED_FIFO | SCHED_RR)
-        && priority as usize > caller.rlimits.borrow()[RLIMIT_RTPRIO][0]
-    {
-        return Err(EPERM);
+    if matches!(policy, SCHED_FIFO | SCHED_RR) {
+        let rlim_rtprio = target.rlimits.borrow()[abi::RLIMIT_RTPRIO][0];
+        check_rt_prio_limit(
+            target.sched_policy,
+            target.sched_priority,
+            rlim_rtprio,
+            policy,
+            priority,
+        )?;
     }
     Ok(())
 }
@@ -1896,6 +1924,49 @@ fn read_iovecs(mem: &super::Memory, ptr: usize, count: usize) -> Result<Vec<(usi
         vectors.push((addr, len));
     }
     Ok(vectors)
+}
+
+fn fsize_limit(task: &Task) -> u64 {
+    task.rlimits.borrow()[abi::RLIMIT_FSIZE][0] as u64
+}
+
+fn fsize_exceeded(task: &mut Task) -> isize {
+    let _ = task.queue_thread_signal(super::signal::Info::kernel(abi::SIGXFSZ));
+    FsError::FileTooLarge.to_errno()
+}
+
+fn clamp_fsize_write(task: &mut Task, start_offset: u64, total_len: usize) -> Result<usize> {
+    let limit = fsize_limit(task);
+    if total_len == 0 || limit == u64::MAX {
+        return Ok(total_len);
+    }
+    if start_offset >= limit {
+        return Err(fsize_exceeded(task));
+    }
+    Ok(total_len.min((limit - start_offset) as usize))
+}
+
+fn check_fsize_truncate(
+    task: &mut Task,
+    node: &crate::fs::OpenFileDescription,
+    size: u64,
+) -> Result<()> {
+    if node.kind() == NodeKind::RegularFile
+        && node.writable()
+        && size > fsize_limit(task)
+        && size > node.stat().map_err(FsError::to_errno)?.size
+    {
+        return Err(fsize_exceeded(task));
+    }
+    Ok(())
+}
+
+fn write_offset(file: &OpenFile, node: &crate::fs::OpenFileDescription) -> Result<u64> {
+    if file.flags() & 0x400 != 0 {
+        Ok(node.stat().map_err(FsError::to_errno)?.size)
+    } else {
+        Ok(node.offset())
+    }
 }
 
 fn pio(
@@ -1925,13 +1996,21 @@ fn pio(
             .filter(|v| *v <= isize::MAX as usize)
             .ok_or(EINVAL)
     })?;
-    let mut buf = io_buffer(len.min(PIPE_BUF))?;
+    if write && mapped_file && file.flags() & 0x400 != 0 {
+        offset = node.stat().map_err(FsError::to_errno)?.size;
+    }
+    let max_len = if write && mapped_file {
+        clamp_fsize_write(task, offset, len)?
+    } else {
+        len
+    };
+    let mut buf = io_buffer(max_len.min(PIPE_BUF))?;
     let mut done = 0usize;
     let mem = task.memory.borrow();
     for &(base, size) in vectors {
         let mut pos = 0usize;
-        while pos < size {
-            let n = (size - pos).min(buf.len());
+        while pos < size && done < max_len {
+            let n = (size - pos).min(buf.len()).min(max_len - done);
             let op = (|| {
                 let at = base.checked_add(pos).ok_or(EFAULT)?;
                 if write {
@@ -1999,13 +2078,18 @@ fn io(
         if write && !node.writable() || !write && !node.readable() {
             return Err(EBADF);
         }
-        let mut buf = io_buffer(len.min(PIPE_BUF))?;
+        let max_len = if write && mapped_file && len != 0 {
+            clamp_fsize_write(task, write_offset(&file, node)?, len)?
+        } else {
+            len
+        };
+        let mut buf = io_buffer(max_len.min(PIPE_BUF))?;
         let mut done = 0;
         let mem = task.memory.borrow();
         for &(base, size) in vectors.iter() {
             let mut pos = 0;
-            while pos < size {
-                let n = (size - pos).min(buf.len());
+            while pos < size && done < max_len {
+                let n = (size - pos).min(buf.len()).min(max_len - done);
                 let op = (|| {
                     let at = base.checked_add(pos).ok_or(EFAULT)?;
                     if write {
@@ -2696,14 +2780,20 @@ fn encode_rtc_time(unix_secs: i64) -> [u8; 36] {
     out
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileCopy {
+    Sendfile,
+    CopyFileRange,
+}
+
 fn copy_between_fds(
-    task: &Task,
+    task: &mut Task,
     in_fd: usize,
     out_fd: usize,
     off_in_ptr: usize,
     off_out_ptr: usize,
     count: usize,
-    reject_append: bool,
+    operation: FileCopy,
 ) -> Result<usize> {
     let src = task.fds.get(in_fd)?;
     let dst = task.fds.get(out_fd)?;
@@ -2714,7 +2804,8 @@ fn copy_between_fds(
     if src_node.kind() == NodeKind::Directory {
         return Err(EISDIR);
     }
-    let mem = task.memory.borrow();
+    let memory = task.memory.clone();
+    let mem = memory.borrow();
     let mut off_in = if off_in_ptr != 0 {
         let mut raw = [0u8; 8];
         mem.read(off_in_ptr, &mut raw)?;
@@ -2737,7 +2828,7 @@ fn copy_between_fds(
     } else {
         None
     };
-    if (reject_append || off_out_ptr != 0) && dst.flags() & 0x400 != 0 {
+    if (operation == FileCopy::CopyFileRange || off_out_ptr != 0) && dst.flags() & 0x400 != 0 {
         return Err(EBADF);
     }
     let mut buf = io_buffer(count.min(PIPE_BUF))?;
@@ -2754,10 +2845,27 @@ fn copy_between_fds(
         if got == 0 {
             break;
         }
+        let mut to_write = got;
+        if let Ok(node) = dst.node()
+            && node.kind() == NodeKind::RegularFile
+            && fsize_limit(task) != u64::MAX
+        {
+            let offset = match off_out {
+                Some(offset) => offset,
+                None => write_offset(&dst, node)?,
+            };
+            if total > 0 && offset >= fsize_limit(task) {
+                if operation == FileCopy::Sendfile {
+                    fsize_exceeded(task);
+                }
+                break;
+            }
+            to_write = clamp_fsize_write(task, offset, got)?;
+        }
         let write_res = if let Some(off) = off_out.as_mut() {
             let dst_node = dst.node().map_err(|_| ESPIPE)?;
             dst_node
-                .write_at(*off, &buf[..got])
+                .write_at(*off, &buf[..to_write])
                 .map_err(FsError::to_errno)
                 .inspect(|&n| {
                     if dst_node.kind() == NodeKind::RegularFile {
@@ -2766,7 +2874,7 @@ fn copy_between_fds(
                     *off = off.saturating_add(n as u64);
                 })
         } else {
-            dst.write(&buf[..got]).inspect(|&n| {
+            dst.write(&buf[..to_write]).inspect(|&n| {
                 if let Ok(dst_node) = dst.node()
                     && dst_node.kind() == NodeKind::RegularFile
                 {
@@ -2797,6 +2905,12 @@ fn copy_between_fds(
         }
         total += written;
         if written < got {
+            // sendfile retries the remaining source bytes after a limit-clamped
+            // write. The retry queues SIGXFSZ and the syscall returns the bytes
+            // already written. copy_file_range ends at the clamped length.
+            if operation == FileCopy::Sendfile && written == to_write && to_write < got {
+                fsize_exceeded(task);
+            }
             break;
         }
     }
