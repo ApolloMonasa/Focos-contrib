@@ -1,6 +1,6 @@
 # 怎样做第一组性能图
 
-已在 QEMU RISC-V（`128M`、单核、`VirtIO-MMIO`）打通公共写穿块缓存、控制器提交计数、静态 `/sbin/fatbench` 与绘图流水线；**QEMU 结果不代表真板成绩**，VisionFive2 SD 真板 ≥7 轮对照待 `#2`/`#3`/`#6` 就绪后复跑。
+已在 QEMU RISC-V（`128M`、单核、`VirtIO-MMIO`）打通公共写穿块缓存、控制器提交计数、静态 `/sbin/fatbench` 与绘图流水线（[PR #111](https://github.com/MindScrath/Focos/pull/111)，`e86fd20`）；**QEMU 结果不代表真板成绩**，VisionFive2 SD 真板 ≥7 轮对照待 `#2`/`#3`/`#6` 就绪后复跑。
 
 ## 复现 QEMU 基线与重画图表
 
