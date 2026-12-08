@@ -1,12 +1,17 @@
 //! HAL-001：以 512 字节为单位的同步块设备接口。
 
+mod cache;
 mod memory;
 mod sparse;
 
+pub use cache::{
+    BlockCache, BlockCacheStats, BlockDeviceTelemetry, ControllerStats, CountingBlockDevice,
+    DEFAULT_CACHE_BLOCKS, MAX_CACHE_BLOCKS,
+};
 pub use memory::MemoryDisk;
 pub use sparse::{
-    ArcBlockDevice, MutexBlockDevice, PartitionBlockDevice, SharedBlockDevice, SparseBlockDevice,
-    probe_mbr_partition,
+    ArcBlockDevice, CachedBlockDevice, MutexBlockDevice, PartitionBlockDevice,
+    ReadOnlySharedBlockDevice, SharedBlockDevice, SparseBlockDevice, probe_mbr_partition,
 };
 /// 块大小固定为 512 字节
 pub const BLOCK_SIZE: usize = 512;
@@ -69,6 +74,12 @@ pub trait BlockDevice {
     fn flush(&mut self) -> Result<(), BlockError> {
         Err(BlockError::Unsupported)
     }
+
+    fn controller_stats(&self) -> Option<ControllerStats> {
+        None
+    }
+
+    fn reset_controller_stats(&mut self) {}
 }
 
 impl<D: BlockDevice + ?Sized> BlockDevice for &mut D {
@@ -86,6 +97,14 @@ impl<D: BlockDevice + ?Sized> BlockDevice for &mut D {
 
     fn flush(&mut self) -> Result<(), BlockError> {
         (**self).flush()
+    }
+
+    fn controller_stats(&self) -> Option<ControllerStats> {
+        (**self).controller_stats()
+    }
+
+    fn reset_controller_stats(&mut self) {
+        (**self).reset_controller_stats();
     }
 }
 
