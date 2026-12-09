@@ -56,6 +56,38 @@ impl Scheduler {
                 mem.write(a + len - 1, &[0])?;
                 len
             }
+            nr::EVENTFD2 => task.fds.eventfd(a as u32, b)?,
+            nr::EPOLL_CREATE1 => task.fds.epoll_create(a)?,
+            nr::EPOLL_CTL => {
+                const EPOLL_CTL_DEL: usize = 2;
+                let ep_file = task.fds.get(a)?;
+                let target = task.fds.get(c)?;
+                if ep_file.is_path_only() || target.is_path_only() {
+                    return Err(EBADF);
+                }
+                let ep = ep_file.epoll()?;
+                if !matches!(b, 1..=3) {
+                    return Err(EINVAL);
+                }
+                let (events, data) = if b == EPOLL_CTL_DEL {
+                    (0, 0)
+                } else {
+                    let mut raw = [0u8; abi::EpollEvent::SIZE];
+                    task.memory.borrow().read(d, &mut raw)?;
+                    let ev = abi::EpollEvent::from_bytes(&raw);
+                    (ev.events, ev.data)
+                };
+                ep.borrow_mut().ctl(&ep_file, b, c, &target, events, data)?;
+                0
+            }
+            nr::EPOLL_PWAIT | nr::EPOLL_PWAIT2 => {
+                return super::poll::start_epoll(
+                    task,
+                    number == nr::EPOLL_PWAIT2,
+                    args,
+                    self.timer.frequency,
+                );
+            }
             nr::DUP => task.fds.dup(a)?,
             nr::DUP3 => {
                 let replaced = (a != b)
@@ -570,6 +602,47 @@ impl Scheduler {
                 node.sync().map_err(FsError::to_errno)?;
                 0
             }
+            nr::TIMERFD_CREATE => task.fds.timerfd(a, b)?,
+            nr::TIMERFD_SETTIME => {
+                const TFD_TIMER_ABSTIME: usize = 1;
+                const TFD_TIMER_CANCEL_ON_SET: usize = 2;
+                if b & !(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET) != 0 {
+                    return Err(EINVAL);
+                }
+                let file = task.fds.get(a)?;
+                if file.is_path_only() {
+                    return Err(EBADF);
+                }
+                let tf = file.timerfd()?;
+                let mem = task.memory.borrow();
+                let mut raw = [0u8; abi::Itimerspec::SIZE];
+                mem.read(c, &mut raw)?;
+                let spec = abi::Itimerspec::from_bytes(&raw);
+                let iv_total = spec.it_interval.checked_nonneg_ns().ok_or(EINVAL)?;
+                let val_total = spec.it_value.checked_nonneg_ns().ok_or(EINVAL)?;
+                if d != 0 {
+                    mem.check(d, abi::Itimerspec::SIZE, true)?;
+                }
+                let (old_rem, old_iv) =
+                    tf.borrow_mut()
+                        .settime(b & TFD_TIMER_ABSTIME != 0, val_total, iv_total);
+                if d != 0 {
+                    let out = abi::Itimerspec::from_ns(old_iv, old_rem).to_bytes();
+                    mem.write(d, &out)?;
+                }
+                0
+            }
+            nr::TIMERFD_GETTIME => {
+                let file = task.fds.get(a)?;
+                if file.is_path_only() {
+                    return Err(EBADF);
+                }
+                let tf = file.timerfd()?;
+                let (rem, iv) = tf.borrow_mut().gettime();
+                let out = abi::Itimerspec::from_ns(iv, rem).to_bytes();
+                task.memory.borrow().write(b, &out)?;
+                0
+            }
             nr::UMASK => core::mem::replace(&mut task.fs_context.borrow_mut().umask, a & 0o777),
             nr::PRCTL => match a {
                 1 => {
@@ -750,6 +823,7 @@ impl Scheduler {
                     a,
                     Cow::Borrowed(&[(b, c)]),
                     number == nr::WRITE,
+                    false,
                     self.timer.frequency,
                 );
             }
@@ -761,6 +835,7 @@ impl Scheduler {
                     a,
                     Cow::Owned(vectors),
                     number == nr::WRITEV,
+                    true,
                     self.timer.frequency,
                 );
             }
@@ -1051,6 +1126,11 @@ impl Scheduler {
             nr::GETITIMER | nr::SETITIMER => {
                 return task.itimer(number, a, b, c, self.timer.frequency);
             }
+            nr::TIMER_CREATE => self.timer_create(task, a as i32, b, c)?,
+            nr::TIMER_GETTIME => self.timer_gettime(task, a as i32, b)?,
+            nr::TIMER_GETOVERRUN => self.timer_getoverrun(task, a as i32)?,
+            nr::TIMER_SETTIME => self.timer_settime(task, a as i32, b, c, d)?,
+            nr::TIMER_DELETE => self.timer_delete(task, a as i32)?,
             nr::KILL | nr::TKILL | nr::TGKILL => return self.send_signal(task, number, a, b, c),
             nr::RT_SIGQUEUEINFO => {
                 let pid = a as i32;
@@ -1586,6 +1666,7 @@ impl Scheduler {
                 self.release_thread_words(task);
                 task.pid = task.tgid;
                 task.dead_threads.borrow_mut().leader_status = None;
+                task.clear_posix_timers();
                 task.robust_list = 0;
                 if Rc::strong_count(&task.memory) == 1 {
                     task.files.shm.detach_all(&mut task.memory.borrow_mut());
@@ -2069,6 +2150,9 @@ fn pio(
     mut offset: u64,
     write: bool,
 ) -> Result<Action> {
+    if file.is_anon_fd() {
+        return Err(ESPIPE);
+    }
     if write && !file.can_write() || !write && !file.can_read() {
         return Err(EBADF);
     }
@@ -2154,6 +2238,7 @@ fn io(
     fd: usize,
     vectors: Cow<'_, [(usize, usize)]>,
     write: bool,
+    vectored: bool,
     frequency: u64,
 ) -> Result<Action> {
     let file = task.fds.get(fd)?;
@@ -2238,6 +2323,30 @@ fn io(
         };
         return Pending::Write(op).start(task, frequency);
     }
+    if file.is_eventfd() || file.is_timerfd() {
+        if write {
+            if file.is_timerfd() {
+                return Err(EINVAL);
+            }
+            let op = EventFdWrite {
+                file: file.clone(),
+                vectors: vectors.into_owned(),
+                vectored,
+                index: 0,
+                written: 0,
+            };
+            return Pending::EventFdWrite(op).start(task, frequency);
+        }
+        let op = FdRead {
+            file: file.clone(),
+            vectors: vectors.into_owned(),
+            total: len,
+            vectored,
+            progress: 0,
+        };
+        return Pending::FdRead(op).start(task, frequency);
+    }
+    file.check_io_request(write, len)?;
     let mem = task.memory.borrow();
     let cap = file.pipe_read_len().unwrap_or(PIPE_BUF).min(len);
     let mut buf = io_buffer(cap)?;
@@ -2277,6 +2386,152 @@ fn io(
         n
     };
     Ok(Action::Return(n))
+}
+
+/// eventfd / timerfd 阻塞读：直接持有 `Rc<OpenFile>`，免疫阻塞期间其他线程 `close`/`dup2` 替换 fd 号。
+/// 对齐 Linux 6.18 `eventfd_read` / `timerfd_read_iter`：按总长度校验，一次调用最多取一次 8 字节计数；
+/// 确认就绪后先消费计数再复制到用户缓冲，目标无效返回 `EFAULT` 时计数已消耗。
+pub(super) struct FdRead {
+    file: Rc<OpenFile>,
+    vectors: Vec<(usize, usize)>,
+    total: usize,
+    vectored: bool,
+    progress: usize,
+}
+
+impl FdRead {
+    pub(super) fn progress(&self) -> usize {
+        self.progress
+    }
+
+    pub(super) fn external_wakeup(&self) -> bool {
+        self.file.has_external_wakeup()
+    }
+
+    pub(super) fn deadline(&self) -> Option<u64> {
+        self.file.timer_deadline_ticks()
+    }
+
+    pub(super) fn advance(&mut self, task: &mut Task) -> Result<Option<usize>> {
+        let nonblocking = self.file.flags() & NONBLOCK != 0;
+        if self.vectored && self.total == 0 {
+            return Ok(Some(0));
+        }
+        if self.total < 8 {
+            return Err(EINVAL);
+        }
+        if !self.file.read_ready() {
+            return if nonblocking { Err(EAGAIN) } else { Ok(None) };
+        }
+        let mut raw = [0u8; 8];
+        let n = match self.file.read(&mut raw) {
+            Ok(n) => n,
+            Err(EAGAIN) => return if nonblocking { Err(EAGAIN) } else { Ok(None) },
+            Err(e) => return Err(e),
+        };
+        self.progress += n;
+        let mem = task.memory.borrow();
+        let is_timerfd = self.file.is_timerfd();
+        let mut copied = 0usize;
+        for &(addr, size) in &self.vectors {
+            if copied == n {
+                break;
+            }
+            let count = size.min(n - copied);
+            let mut off = 0usize;
+            while off < count {
+                let Some(cur_addr) = addr.checked_add(off) else {
+                    return if is_timerfd && copied > 0 {
+                        Ok(Some(copied))
+                    } else {
+                        Err(EFAULT)
+                    };
+                };
+                // 按页边界切分：timerfd 在分段或单段跨页中途失败时返回实际已复制字节数，
+                // eventfd 则要求完整 8 字节否则返回 EFAULT（两者计数均已消费）。
+                let page_rem = crate::mm::PAGE_SIZE - (cur_addr & (crate::mm::PAGE_SIZE - 1));
+                let chunk = (count - off).min(page_rem);
+                if let Err(e) = mem.write(cur_addr, &raw[copied..copied + chunk]) {
+                    return if is_timerfd && copied > 0 {
+                        Ok(Some(copied))
+                    } else {
+                        Err(e)
+                    };
+                }
+                copied += chunk;
+                off += chunk;
+            }
+        }
+        Ok(Some(copied))
+    }
+}
+
+/// eventfd 逐段 8 字节写入（对齐 Linux `do_loop_readv_writev` + `eventfd_write`），
+/// 阻塞时持有 `Rc<OpenFile>` 与 iovec 进度，唤醒后从断点继续提交。
+pub(super) struct EventFdWrite {
+    file: Rc<OpenFile>,
+    vectors: Vec<(usize, usize)>,
+    vectored: bool,
+    index: usize,
+    written: usize,
+}
+
+impl EventFdWrite {
+    pub(super) fn written(&self) -> usize {
+        self.written
+    }
+
+    pub(super) fn advance(&mut self, task: &mut Task) -> Result<Option<usize>> {
+        let nonblocking = self.file.flags() & NONBLOCK != 0;
+        let mem = task.memory.borrow();
+        while self.index < self.vectors.len() {
+            let (addr, size) = self.vectors[self.index];
+            if self.vectored && size == 0 {
+                self.index += 1;
+                continue;
+            }
+            if size != 8 {
+                return if self.written > 0 {
+                    Ok(Some(self.written))
+                } else {
+                    Err(EINVAL)
+                };
+            }
+            let mut raw = [0u8; 8];
+            if let Err(e) = mem.read(addr, &mut raw) {
+                return if self.written > 0 {
+                    Ok(Some(self.written))
+                } else {
+                    Err(e)
+                };
+            }
+            match self.file.write(&raw) {
+                Ok(n) => {
+                    self.written += n;
+                    self.index += 1;
+                }
+                Err(EAGAIN) => {
+                    return if nonblocking {
+                        if self.written > 0 {
+                            Ok(Some(self.written))
+                        } else {
+                            Err(EAGAIN)
+                        }
+                    } else {
+                        Ok(None)
+                    };
+                }
+                Err(e) => {
+                    return if self.written > 0 {
+                        Ok(Some(self.written))
+                    } else {
+                        Err(e)
+                    };
+                }
+            }
+        }
+        Ok(Some(self.written))
+    }
 }
 
 /// 大写入在内核中保留原始 iovec 和游标。唤醒后只提交尚未写入的字节。
