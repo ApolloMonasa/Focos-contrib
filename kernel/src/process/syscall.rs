@@ -1536,22 +1536,163 @@ impl Scheduler {
                 task.creds.groups = Arc::from(groups);
                 0
             }
-            nr::SHMGET => task.files.shm.shmget(a as i32, b, c, task.tgid)?,
-            nr::SHMAT => {
-                task.files
-                    .shm
-                    .shmat(&mut task.memory.borrow_mut(), a as i32, b, c, task.tgid)?
+            nr::MSGGET => self.sysv.msgget(a as i32, b, &task.creds)?,
+            nr::MSGSND => {
+                const IPC_NOWAIT: usize = 0o4000;
+                let (mtype, data) =
+                    self.sysv
+                        .msgsnd_prepare(&task.memory.borrow(), a as i32, b, c)?;
+                if !self
+                    .sysv
+                    .try_msgsnd(a as i32, mtype, &data, &task.creds, task.tgid, false)?
+                {
+                    if d & IPC_NOWAIT != 0 {
+                        return Err(EAGAIN);
+                    }
+                    return Ok(Action::Block(Wait::MsgSend(
+                        super::sysv_ipc::PendingMsgSend {
+                            msqid: a as i32,
+                            mtype,
+                            data,
+                        },
+                    )));
+                }
+                0
             }
+            nr::MSGRCV => {
+                const IPC_NOWAIT: usize = 0o4000;
+                if let Some(n) = self.sysv.try_msgrcv(
+                    &task.memory.borrow(),
+                    a as i32,
+                    b,
+                    c,
+                    d as isize as i64,
+                    e,
+                    &task.creds,
+                    task.tgid,
+                    false,
+                )? {
+                    n
+                } else {
+                    if e & IPC_NOWAIT != 0 {
+                        return Err(ENOMSG);
+                    }
+                    return Ok(Action::Block(Wait::MsgRecv(
+                        super::sysv_ipc::PendingMsgRecv {
+                            msqid: a as i32,
+                            msgp: b,
+                            msgsz: c,
+                            msgtyp: d as isize as i64,
+                            msgflg: e,
+                        },
+                    )));
+                }
+            }
+            nr::MSGCTL => self
+                .sysv
+                .msgctl(&task.memory.borrow(), a as i32, b, c, &task.creds)?,
+            nr::SEMGET => self.sysv.semget(a as i32, b as i32, c, &task.creds)?,
+            nr::SEMOP | nr::SEMTIMEDOP => {
+                let deadline = if number == nr::SEMTIMEDOP && d != 0 {
+                    let mut raw = [0u8; abi::Timespec::SIZE];
+                    task.memory.borrow().read(d, &mut raw)?;
+                    let ns = abi::Timespec::from_bytes(&raw)
+                        .checked_nonneg_ns()
+                        .ok_or(EINVAL)?;
+                    let ticks = (u128::from(ns) * u128::from(self.timer.frequency))
+                        .div_ceil(1_000_000_000)
+                        .min(u128::from(u64::MAX)) as u64;
+                    Some(hal::read_time().saturating_add(ticks))
+                } else {
+                    None
+                };
+                if (a as i32) < 0 || c == 0 {
+                    return Err(EINVAL);
+                }
+                if c > 500 {
+                    return Err(E2BIG);
+                }
+                let ops = self.sysv.read_semops(&task.memory.borrow(), b, c)?;
+                if let super::sysv_ipc::SemOpOutcome::Blocked { num, for_zero } =
+                    self.sysv.try_semop(
+                        a as i32,
+                        &ops,
+                        &task.creds,
+                        task.tgid,
+                        *task.sem_undo_id,
+                        false,
+                    )?
+                {
+                    if deadline.is_some_and(|dl| hal::read_time() >= dl) {
+                        return Err(EAGAIN);
+                    }
+                    return Ok(Action::Block(Wait::SemOp(super::sysv_ipc::PendingSemOp {
+                        semid: a as i32,
+                        ops,
+                        deadline,
+                        blocked_num: num,
+                        blocked_for_zero: for_zero,
+                    })));
+                }
+                0
+            }
+            nr::SEMCTL => {
+                let semid = a as i32;
+                let semnum = b as i32;
+                let (mut ncnt, mut zcnt) = (0usize, 0usize);
+                for (_, wait) in &self.blocked {
+                    if let Wait::SemOp(p) = wait
+                        && p.semid == semid
+                        && i32::from(p.blocked_num) == semnum
+                    {
+                        if p.blocked_for_zero {
+                            zcnt += 1;
+                        } else {
+                            ncnt += 1;
+                        }
+                    }
+                }
+                self.sysv.semctl(
+                    &task.memory.borrow(),
+                    semid,
+                    semnum,
+                    c,
+                    d,
+                    &task.creds,
+                    task.tgid,
+                    ncnt,
+                    zcnt,
+                )?
+            }
+            nr::SHMGET => task
+                .files
+                .shm
+                .shmget(a as i32, b, c, &task.creds, task.tgid)?,
+            nr::SHMAT => task.files.shm.shmat(
+                &mut task.memory.borrow_mut(),
+                a as i32,
+                b,
+                c,
+                &task.creds,
+                task.tgid,
+            )?,
             nr::SHMDT => {
                 task.files
                     .shm
                     .shmdt(&mut task.memory.borrow_mut(), a, task.tgid)?;
                 0
             }
-            nr::SHMCTL => task
-                .files
-                .shm
-                .shmctl(&task.memory.borrow(), a as i32, b, c)?,
+            nr::SHMCTL => {
+                let memlock_limit = task.rlimits.borrow()[abi::RLIMIT_MEMLOCK][0];
+                task.files.shm.shmctl(
+                    &task.memory.borrow(),
+                    a as i32,
+                    b,
+                    c,
+                    &task.creds,
+                    memlock_limit,
+                )?
+            }
             nr::SOCKETPAIR => {
                 if a != 1 {
                     return Err(EAFNOSUPPORT);
@@ -1575,7 +1716,7 @@ impl Scheduler {
                     let detached = mem.take_detached_shm();
                     (res, detached)
                 };
-                task.files.shm.release_ids(&detached);
+                task.files.shm.release_ids(&detached, task.tgid);
                 result
             }
             nr::MUNMAP => {
@@ -1584,7 +1725,7 @@ impl Scheduler {
                     mem.munmap(a, b)?;
                     mem.take_detached_shm()
                 };
-                task.files.shm.release_ids(&detached);
+                task.files.shm.release_ids(&detached, task.tgid);
                 task.files.mappings.reap()?;
                 0
             }
@@ -1596,7 +1737,7 @@ impl Scheduler {
                     let detached = mem.take_detached_shm();
                     (res, detached)
                 };
-                task.files.shm.release_ids(&detached);
+                task.files.shm.release_ids(&detached, task.tgid);
                 let _ = task.files.mappings.reap();
                 result?
             }
@@ -1669,7 +1810,9 @@ impl Scheduler {
                 task.clear_posix_timers();
                 task.robust_list = 0;
                 if Rc::strong_count(&task.memory) == 1 {
-                    task.files.shm.detach_all(&mut task.memory.borrow_mut());
+                    task.files
+                        .shm
+                        .detach_all(&mut task.memory.borrow_mut(), task.tgid);
                 }
                 task.memory = Rc::new(RefCell::new(program.memory));
                 let _ = task.files.mappings.reap();
@@ -1718,7 +1861,7 @@ impl Scheduler {
                     let detached = mem.take_detached_shm();
                     (res, detached)
                 };
-                task.files.shm.release_ids(&detached);
+                task.files.shm.release_ids(&detached, task.tgid);
                 // 即使其他 inode 的延迟写回失败，已经安装的映射仍需返回给调用者。
                 let _ = task.files.mappings.reap();
                 result?

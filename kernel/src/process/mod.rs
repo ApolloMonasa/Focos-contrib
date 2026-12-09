@@ -13,6 +13,7 @@ pub mod runtime;
 mod shm;
 mod signal;
 mod syscall;
+mod sysv_ipc;
 
 use crate::{
     fs::{
@@ -181,6 +182,7 @@ struct Task {
     pdeathsig: i32,
     dumpable: u8,
     no_new_privs: bool,
+    sem_undo_id: Rc<usize>,
     usage: Usage,
     children_usage: Usage,
 }
@@ -375,12 +377,16 @@ enum Wait {
     },
     Stopped,
     SignalSet(u64, usize, Option<u64>),
+    MsgSend(sysv_ipc::PendingMsgSend),
+    MsgRecv(sysv_ipc::PendingMsgRecv),
+    SemOp(sysv_ipc::PendingSemOp),
 }
 
 impl Wait {
     fn external_wakeup(&self, fds: &Fds) -> bool {
         match self {
             Self::Futex(f) => f.deadline.is_some(),
+            Self::SemOp(s) => s.deadline.is_some(),
             Self::Until(..) | Self::SignalSet(_, _, Some(_)) => true,
             Self::Read(fd) => fds.get(*fd).is_ok_and(|f| f.has_external_wakeup()),
             Self::Pending(Pending::FdRead(read)) => read.external_wakeup(),
@@ -455,6 +461,7 @@ struct Scheduler {
     next_pid: usize,
     preemptions: usize,
     trace: bool,
+    sysv: sysv_ipc::SysvIpcTable,
 }
 
 #[derive(Clone, Copy)]
@@ -643,6 +650,80 @@ impl Scheduler {
                             true
                         } else {
                             false
+                        }
+                    }
+                    Wait::MsgSend(p) => match self.sysv.try_msgsnd(
+                        p.msqid,
+                        p.mtype,
+                        &p.data,
+                        &task.creds,
+                        task.tgid,
+                        true,
+                    ) {
+                        Ok(true) => {
+                            wrote = true;
+                            task.finish(0);
+                            true
+                        }
+                        Ok(false) => false,
+                        Err(e) => {
+                            task.finish(-e);
+                            true
+                        }
+                    },
+                    Wait::MsgRecv(p) => {
+                        let res = self.sysv.try_msgrcv(
+                            &task.memory.borrow(),
+                            p.msqid,
+                            p.msgp,
+                            p.msgsz,
+                            p.msgtyp,
+                            p.msgflg,
+                            &task.creds,
+                            task.tgid,
+                            true,
+                        );
+                        match res {
+                            Ok(Some(n)) => {
+                                wrote = true;
+                                task.finish(n as isize);
+                                true
+                            }
+                            Ok(None) => false,
+                            Err(e) => {
+                                task.finish(-e);
+                                true
+                            }
+                        }
+                    }
+                    Wait::SemOp(p) => {
+                        match self.sysv.try_semop(
+                            p.semid,
+                            &p.ops,
+                            &task.creds,
+                            task.tgid,
+                            *task.sem_undo_id,
+                            true,
+                        ) {
+                            Ok(sysv_ipc::SemOpOutcome::Done) => {
+                                wrote = true;
+                                task.finish(0);
+                                true
+                            }
+                            Ok(sysv_ipc::SemOpOutcome::Blocked { num, for_zero }) => {
+                                p.blocked_num = num;
+                                p.blocked_for_zero = for_zero;
+                                if p.deadline.is_some_and(|d| hal::read_time() >= d) {
+                                    task.finish(-EAGAIN);
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            Err(e) => {
+                                task.finish(-e);
+                                true
+                            }
                         }
                     }
                     Wait::Suspend => false,
@@ -849,7 +930,7 @@ impl Scheduler {
             limit
         };
         if !vm {
-            task.files.shm.on_fork(&memory.borrow());
+            task.files.shm.on_fork(&memory.borrow(), task.tgid);
         }
         self.next_pid = next;
         let mount_ns = if new_mount_ns {
@@ -926,6 +1007,11 @@ impl Scheduler {
             pdeathsig: 0,
             dumpable: task.dumpable,
             no_new_privs: task.no_new_privs,
+            sem_undo_id: if flags & SYSVSEM != 0 {
+                task.sem_undo_id.clone()
+            } else {
+                Rc::new(pid)
+            },
             usage: Usage::default(),
             children_usage: Usage::default(),
         };
@@ -1194,6 +1280,9 @@ impl Scheduler {
     fn end_thread(&mut self, task: &Task) {
         self.release_vfork(task.pid);
         self.release_thread_words(task);
+        if Rc::strong_count(&task.sem_undo_id) == 1 {
+            self.sysv.on_undo_exit(*task.sem_undo_id, task.tgid);
+        }
         let final_cpu_ns =
             signal::cpu_ticks_to_ns(task.usage.user.saturating_add(task.usage.system));
         task.freeze_thread_cpu_timers(final_cpu_ns);
@@ -1226,7 +1315,9 @@ impl Scheduler {
             task.dead_threads.borrow_mut().leader_status = Some(status);
         }
         if Rc::strong_count(&task.memory) == 1 {
-            task.files.shm.detach_all(&mut task.memory.borrow_mut());
+            task.files
+                .shm
+                .detach_all(&mut task.memory.borrow_mut(), task.tgid);
         }
         let peer = |t: &&Task| t.tgid == task.tgid;
         let survivor = self
@@ -1324,12 +1415,8 @@ impl Scheduler {
 
     fn run(&mut self) -> Result<i32> {
         loop {
-            let wrote = self.wake(None);
+            while self.wake(None) {}
             let Some(mut task) = self.ready.pop_front() else {
-                // 晚扫描的写者可能刚填入数据，先让所有读者重新检查一次。
-                if wrote {
-                    continue;
-                }
                 if !self.blocked.iter().any(|(task, w)| {
                     if task.group_signals.borrow().stopped {
                         task.stopped_wake_timer_deadline(|tid| self.live().any(|t| t.pid == tid))
@@ -1364,6 +1451,7 @@ impl Scheduler {
                                 match w {
                                     Wait::Until(d, _) | Wait::SignalSet(_, _, Some(d)) => Some(*d),
                                     Wait::Futex(f) => f.deadline,
+                                    Wait::SemOp(s) => s.deadline,
                                     Wait::Read(fd) => task
                                         .fds
                                         .get(*fd)
@@ -1744,6 +1832,7 @@ pub unsafe fn run(
         next_pid: 2,
         preemptions: 0,
         trace,
+        sysv: sysv_ipc::SysvIpcTable::default(),
     };
     let init = Task {
         pid: 1,
@@ -1781,6 +1870,7 @@ pub unsafe fn run(
         pdeathsig: 0,
         dumpable,
         no_new_privs: false,
+        sem_undo_id: Rc::new(1),
         usage: Usage::default(),
         children_usage: Usage::default(),
     };
@@ -1792,7 +1882,9 @@ pub unsafe fn run(
     let ready = core::iter::from_fn(|| sched.ready.pop_front());
     for task in ready.chain(sched.blocked.drain(..).map(|(task, _)| task)) {
         if Rc::strong_count(&task.memory) == 1 {
-            task.files.shm.detach_all(&mut task.memory.borrow_mut());
+            task.files
+                .shm
+                .detach_all(&mut task.memory.borrow_mut(), task.tgid);
         }
     }
     sched.zombies.clear();
