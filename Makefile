@@ -1,4 +1,4 @@
-.PHONY: all build fmt lint test smoke process-smoke check clean
+.PHONY: all build fmt lint test smoke process-smoke check clean vf2 vf2-smoke
 
 TARGET := riscv64gc-unknown-none-elf
 USER_ARTIFACTS := $(or $(CARGO_TARGET_DIR),target)/user
@@ -8,7 +8,7 @@ all: build
 
 build:
 	cargo build --locked --release --target $(TARGET)
-	@set -e; for binary in init runner fatbench; do \
+	@set -e; for binary in init runner fatbench boardcheck; do \
 		elf="$(USER_ARTIFACTS)/$$binary"; \
 		report=$$(LC_ALL=C readelf -l -d "$$elf"); \
 		if printf '%s\n' "$$report" | grep -Eq 'INTERP|\(NEEDED\)'; then \
@@ -19,7 +19,7 @@ build:
 fmt:
 	cargo fmt --all -- --check
 	rustfmt --edition 2024 --check tests/process/init.rs tests/process/syslog_diff.rs tests/process/sched_diff.rs tests/process/mountns_diff.rs tests/process/creds_dac_diff.rs tests/process/mlock_rlimit_diff.rs
-	rustfmt --edition 2024 --check user/init/main.rs user/runner/main.rs user/fatbench/main.rs
+	rustfmt --edition 2024 --check user/init/main.rs user/runner/main.rs user/fatbench/main.rs user/boardcheck/main.rs
 
 lint:
 	cargo clippy --locked --release --target $(TARGET) -- -D warnings
@@ -44,3 +44,12 @@ check: fmt lint test smoke process-smoke
 
 clean:
 	cargo clean
+
+vf2:
+	CARGO_TARGET_DIR=target/vf2-build FOCOS_PLATFORM=visionfive2 cargo build --locked --release --target $(TARGET)
+	mkdir -p target/vf2
+	cp target/vf2-build/$(TARGET)/release/focos-kernel target/vf2/focos-vf2.elf
+	python3 -B scripts/pack_riscv_image.py --elf target/vf2/focos-vf2.elf --out target/vf2/focos-vf2.bin --expected-text-offset 0x40200000
+
+vf2-smoke: vf2
+	python3 -B scripts/vf2_smoke.py

@@ -35,6 +35,7 @@ pub const MS_REC: usize = 16384;
 pub const MS_PRIVATE: usize = 1 << 18;
 pub const CLONE_NEWNS: usize = 0x0002_0000;
 pub const CLOCK_MONOTONIC: usize = 1;
+pub const WNOHANG: usize = 1;
 pub const SIGCHLD: usize = 17;
 pub const SIGKILL: usize = 9;
 
@@ -225,6 +226,13 @@ pub fn clock_gettime(clock_id: usize, ts: &mut Timespec) -> Result<usize> {
     call(113, [clock_id, ts as *mut Timespec as usize, 0, 0, 0])
 }
 
+pub fn clock_nanosleep(clock_id: usize, request: &Timespec) -> Result<usize> {
+    call(
+        115,
+        [clock_id, 0, request as *const Timespec as usize, 0, 0],
+    )
+}
+
 pub fn monotonic_ns() -> Result<u64> {
     let mut ts = Timespec::default();
     clock_gettime(CLOCK_MONOTONIC, &mut ts)?;
@@ -273,5 +281,12 @@ pub fn execve(
 }
 
 pub fn wait4(pid: i32, status: &mut i32) -> Result<usize> {
-    call(260, [pid as usize, status as *mut i32 as usize, 0, 0, 0])
+    wait4_options(pid, status, 0)
+}
+
+pub fn wait4_options(pid: i32, status: &mut i32, options: usize) -> Result<usize> {
+    call(
+        260,
+        [pid as usize, status as *mut i32 as usize, options, 0, 0],
+    )
 }

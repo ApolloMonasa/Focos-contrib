@@ -24,14 +24,14 @@ JUDGE_SHA = {
 }
 
 
-async def console_session(cmd, exchange):
+async def console_session(cmd, exchange, timeout=120):
     process = await asyncio.create_subprocess_exec(
         *cmd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=subprocess.STDOUT)
     output = bytearray()
     prompts = iter(exchange)
     prompt = next(prompts, None)
     try:
-        async with asyncio.timeout(120):
+        async with asyncio.timeout(timeout):
             while line := await process.stdout.readline():
                 output.extend(line)
                 if prompt and line.rstrip(b"\r\n") == prompt[0]:
@@ -47,7 +47,7 @@ async def console_session(cmd, exchange):
                     prompt = next(prompts, None)
             await process.wait()
     except TimeoutError as error:
-        raise subprocess.TimeoutExpired(cmd, 120, output=bytes(output)) from error
+        raise subprocess.TimeoutExpired(cmd, timeout, output=bytes(output)) from error
     finally:
         if process.returncode is None:
             process.kill()
