@@ -159,10 +159,10 @@ impl WaitSet {
     pub(super) fn external_wakeup(&self, fds: &Fds) -> bool {
         self.deadline().is_some()
             || self.entries.iter().any(|e| {
-                e.events & (IN | RDNORM) != 0
-                    && fds
-                        .get(e.fd as usize)
-                        .is_ok_and(|f| f.has_external_wakeup())
+                fds.get(e.fd as usize).is_ok_and(|file| {
+                    file.socket().is_ok()
+                        || (e.events & (IN | RDNORM) != 0 && file.has_external_wakeup())
+                })
             })
     }
     pub(super) fn deadline_with_fds(&self, fds: &Fds) -> Option<u64> {

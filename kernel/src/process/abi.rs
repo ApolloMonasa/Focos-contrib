@@ -143,7 +143,19 @@ pub mod nr {
     pub const SHMCTL: usize = 195;
     pub const SHMAT: usize = 196;
     pub const SHMDT: usize = 197;
+    pub const SOCKET: usize = 198;
     pub const SOCKETPAIR: usize = 199;
+    pub const BIND: usize = 200;
+    pub const LISTEN: usize = 201;
+    pub const ACCEPT: usize = 202;
+    pub const CONNECT: usize = 203;
+    pub const GETSOCKNAME: usize = 204;
+    pub const GETPEERNAME: usize = 205;
+    pub const SENDTO: usize = 206;
+    pub const RECVFROM: usize = 207;
+    pub const SETSOCKOPT: usize = 208;
+    pub const GETSOCKOPT: usize = 209;
+    pub const SHUTDOWN: usize = 210;
     pub const BRK: usize = 214;
     pub const MUNMAP: usize = 215;
     pub const MREMAP: usize = 216;
@@ -159,6 +171,7 @@ pub mod nr {
     pub const MUNLOCKALL: usize = 231;
     pub const MINCORE: usize = 232;
     pub const MADVISE: usize = 233;
+    pub const ACCEPT4: usize = 242;
     pub const WAIT4: usize = 260;
     pub const SCHED_SETATTR: usize = 274;
     pub const SCHED_GETATTR: usize = 275;

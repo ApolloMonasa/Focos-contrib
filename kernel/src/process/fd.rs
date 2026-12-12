@@ -525,12 +525,19 @@ impl Epoll {
             return false;
         }
         self.entries.values().any(|entry| {
-            if entry.disabled || (entry.events as i16) & (IN | RDNORM) == 0 {
+            if entry.disabled {
                 return false;
             }
             let Some(target) = entry.target.upgrade() else {
                 return false;
             };
+            // socket 的握手与发送也要靠时钟轮询，即使只关心 EPOLLOUT。
+            if target.socket().is_ok() {
+                return true;
+            }
+            if (entry.events as i16) & (IN | RDNORM) == 0 {
+                return false;
+            }
             let et_consumed =
                 ancestor_et_consumed || Self::entry_et_consumed(entry, &target, depth);
             match &target.kind {
@@ -611,6 +618,7 @@ enum NonVfsObj {
     ReadPipe(Rc<RefCell<Pipe>>),
     WritePipe(Rc<RefCell<Pipe>>),
     SocketPair(Rc<RefCell<Pipe>>),
+    Socket(u64),
     EventFd {
         inner: Rc<RefCell<EventFd>>,
         read: bool,
@@ -626,6 +634,10 @@ enum Kind {
     NonVfsPath(NonVfsObj),
     ReadPipe(Rc<RefCell<Pipe>>),
     WritePipe(Rc<RefCell<Pipe>>),
+    Socket {
+        socket: Rc<crate::net::Socket>,
+        ino: u64,
+    },
     SocketPair {
         rx: Rc<RefCell<Pipe>>,
         tx: Rc<RefCell<Pipe>>,
@@ -687,7 +699,10 @@ impl OpenFile {
     pub fn can_read(&self) -> bool {
         match &self.kind {
             Kind::Node(f) => f.readable(),
-            Kind::ReadPipe(_) | Kind::SocketPair { .. } | Kind::TimerFd(_) => true,
+            Kind::ReadPipe(_)
+            | Kind::SocketPair { .. }
+            | Kind::Socket { .. }
+            | Kind::TimerFd(_) => true,
             Kind::EventFd(_) => matches!(self.flags() & 3, 0 | 2),
             Kind::WritePipe(_) | Kind::PathOnly(_) | Kind::NonVfsPath(_) | Kind::Epoll(_) => false,
         }
@@ -695,7 +710,7 @@ impl OpenFile {
     pub fn can_write(&self) -> bool {
         match &self.kind {
             Kind::Node(f) => f.writable(),
-            Kind::WritePipe(_) | Kind::SocketPair { .. } => true,
+            Kind::WritePipe(_) | Kind::SocketPair { .. } | Kind::Socket { .. } => true,
             Kind::EventFd(_) => matches!(self.flags() & 3, 1 | 2),
             Kind::ReadPipe(_)
             | Kind::PathOnly(_)
@@ -704,6 +719,13 @@ impl OpenFile {
             | Kind::Epoll(_) => false,
         }
     }
+    pub fn socket(&self) -> Result<&Rc<crate::net::Socket>> {
+        match &self.kind {
+            Kind::Socket { socket, .. } => Ok(socket),
+            _ => Err(ENOTSOCK),
+        }
+    }
+
     pub fn is_path_only(&self) -> bool {
         matches!(self.kind, Kind::PathOnly(_) | Kind::NonVfsPath(_))
     }
@@ -712,7 +734,10 @@ impl OpenFile {
         match &self.kind {
             Kind::ReadPipe(_) | Kind::NonVfsPath(NonVfsObj::ReadPipe(_)) => (true, false),
             Kind::WritePipe(_) | Kind::NonVfsPath(NonVfsObj::WritePipe(_)) => (false, true),
-            Kind::SocketPair { .. } | Kind::NonVfsPath(NonVfsObj::SocketPair(_)) => (true, true),
+            Kind::SocketPair { .. }
+            | Kind::NonVfsPath(NonVfsObj::SocketPair(_))
+            | Kind::Socket { .. }
+            | Kind::NonVfsPath(NonVfsObj::Socket(_)) => (true, true),
             Kind::EventFd(_) => (self.can_read(), self.can_write()),
             Kind::NonVfsPath(NonVfsObj::EventFd { read, write, .. }) => (*read, *write),
             Kind::TimerFd(_) | Kind::NonVfsPath(NonVfsObj::TimerFd(_)) => (true, false),
@@ -752,6 +777,7 @@ impl OpenFile {
             Kind::ReadPipe(p) => NonVfsObj::ReadPipe(p.clone()),
             Kind::WritePipe(p) => NonVfsObj::WritePipe(p.clone()),
             Kind::SocketPair { rx, .. } => NonVfsObj::SocketPair(rx.clone()),
+            Kind::Socket { ino, .. } => NonVfsObj::Socket(*ino),
             Kind::EventFd(e) => NonVfsObj::EventFd {
                 inner: e.clone(),
                 read: self.can_read(),
@@ -772,7 +798,7 @@ impl OpenFile {
         }
         let keep = flags & !(CREAT | EXCL | TRUNC | CLOEXEC | NOCTTY);
         match obj {
-            NonVfsObj::SocketPair(_) => Err(ENXIO),
+            NonVfsObj::SocketPair(_) | NonVfsObj::Socket(_) => Err(ENXIO),
             NonVfsObj::ReadPipe(p) => {
                 if acc != 0 {
                     return Err(EACCES);
@@ -829,6 +855,7 @@ impl OpenFile {
             Kind::ReadPipe(_)
             | Kind::WritePipe(_)
             | Kind::SocketPair { .. }
+            | Kind::Socket { .. }
             | Kind::EventFd(_)
             | Kind::TimerFd(_)
             | Kind::Epoll(_) => true,
@@ -890,6 +917,8 @@ impl OpenFile {
             Kind::Node(f) => f.readable() && f.console_io().is_some(),
             Kind::TimerFd(t) => t.borrow_mut().deadline_ticks().is_some(),
             Kind::Epoll(e) => e.borrow().external_wakeup(depth, false),
+            // 回环由调度器推进，阻塞等待期间仍可能到包。
+            Kind::Socket { .. } => true,
             _ => false,
         }
     }
@@ -909,6 +938,9 @@ impl OpenFile {
             }
             Kind::SocketPair { rx, .. } | Kind::NonVfsPath(NonVfsObj::SocketPair(rx)) => {
                 alloc::format!("socket:[{}]", rx.borrow().ino)
+            }
+            Kind::Socket { ino, .. } | Kind::NonVfsPath(NonVfsObj::Socket(ino)) => {
+                alloc::format!("socket:[{ino}]")
             }
             Kind::EventFd(_) | Kind::NonVfsPath(NonVfsObj::EventFd { .. }) => {
                 alloc::string::String::from("anon_inode:[eventfd]")
@@ -937,6 +969,7 @@ impl OpenFile {
     fn epoll_hup_err_gen(&self) -> u64 {
         match &self.kind {
             Kind::ReadPipe(p) | Kind::WritePipe(p) => p.borrow().hup_err_gen,
+            Kind::Socket { socket, .. } => socket.event_generations().2,
             Kind::SocketPair { rx, tx } => rx
                 .borrow()
                 .hup_err_gen
@@ -950,6 +983,10 @@ impl OpenFile {
             return (0, 0);
         }
         match &self.kind {
+            Kind::Socket { socket, .. } => {
+                let (read, write, _) = socket.event_generations();
+                (read, write)
+            }
             Kind::ReadPipe(p) => (p.borrow().read_gen, 0),
             Kind::WritePipe(p) => (0, p.borrow().write_gen),
             Kind::SocketPair { rx, tx } => (rx.borrow().read_gen, tx.borrow().write_gen),
@@ -974,6 +1011,23 @@ impl OpenFile {
         use super::poll::{ERR, HUP, IN, OUT, RDNORM, WRNORM};
         let (read, write) = (IN | RDNORM, OUT | WRNORM);
         let available = match &self.kind {
+            Kind::Socket { socket, .. } => {
+                let ready = socket.events();
+                let mut events = 0;
+                if ready.readable {
+                    events |= read;
+                }
+                if ready.writable {
+                    events |= write;
+                }
+                if ready.hangup {
+                    events |= HUP;
+                }
+                if ready.error {
+                    events |= ERR;
+                }
+                events
+            }
             Kind::Node(f) => match f.console_io() {
                 Some(console) => {
                     let input = requested & read != 0 && f.readable() && console.read_ready();
@@ -1122,6 +1176,7 @@ impl OpenFile {
     pub fn read_ready(&self) -> bool {
         match &self.kind {
             Kind::Node(f) => !f.readable() || f.console_io().is_none_or(|c| c.read_ready()),
+            Kind::Socket { socket, .. } => socket.read_ready(),
             Kind::ReadPipe(p) | Kind::SocketPair { rx: p, .. } => {
                 let p = p.borrow();
                 !p.bytes.is_empty() || p.writers == 0
@@ -1138,6 +1193,7 @@ impl OpenFile {
     pub fn read(&self, dst: &mut [u8]) -> Result<usize> {
         match &self.kind {
             Kind::Node(f) => f.read(dst).map_err(FsError::to_errno),
+            Kind::Socket { socket, .. } => socket.read(dst),
             Kind::ReadPipe(p) | Kind::SocketPair { rx: p, .. } => {
                 let mut p = p.borrow_mut();
                 if p.bytes.is_empty() && p.writers > 0 && !dst.is_empty() {
@@ -1192,6 +1248,7 @@ impl OpenFile {
     }
     pub fn write(&self, data: &[u8]) -> Result<usize> {
         match &self.kind {
+            Kind::Socket { socket, .. } => socket.write(data, None),
             Kind::Node(f) => f
                 .write_with_append(data, self.flags() & APPEND != 0)
                 .map_err(FsError::to_errno),
@@ -1290,7 +1347,10 @@ impl OpenFile {
             | Kind::NonVfsPath(NonVfsObj::ReadPipe(_) | NonVfsObj::WritePipe(_)) => {
                 Ok(FsStats::pseudo(0x50495045, 4, false))
             }
-            Kind::SocketPair { .. } | Kind::NonVfsPath(NonVfsObj::SocketPair(_)) => {
+            Kind::Socket { .. }
+            | Kind::NonVfsPath(NonVfsObj::Socket(_))
+            | Kind::SocketPair { .. }
+            | Kind::NonVfsPath(NonVfsObj::SocketPair(_)) => {
                 Ok(FsStats::pseudo(0x534f434b, 7, false))
             }
             Kind::EventFd(_)
@@ -1312,6 +1372,9 @@ impl OpenFile {
             }
             Kind::SocketPair { rx, .. } | Kind::NonVfsPath(NonVfsObj::SocketPair(rx)) => {
                 (7, rx.borrow().ino, NodeKind::Socket)
+            }
+            Kind::Socket { ino, .. } | Kind::NonVfsPath(NonVfsObj::Socket(ino)) => {
+                (7, *ino, NodeKind::Socket)
             }
             Kind::EventFd(e) | Kind::NonVfsPath(NonVfsObj::EventFd { inner: e, .. }) => {
                 (9, e.borrow().ino, NodeKind::CharDevice)
@@ -1377,6 +1440,25 @@ impl Fds {
         self.table.borrow_mut().install(fd, file, cloexec);
         Ok(fd)
     }
+    pub fn check_free_slot(&self) -> Result<()> {
+        self.table
+            .borrow()
+            .free_from(0, self.soft_limit())
+            .map(|_| ())
+            .ok_or(EMFILE)
+    }
+
+    pub fn socket(&mut self, socket: Rc<crate::net::Socket>, flags: usize) -> Result<usize> {
+        // 与 socketpair 共用编号空间。在安装时分配一次，dup/fork 共享同一个 OpenFile。
+        let ino = NEXT_PIPE.fetch_add(1, Ordering::Relaxed);
+        let file = OpenFile::new(
+            Kind::Socket { socket, ino },
+            0o140777,
+            2 | (flags & NONBLOCK),
+        );
+        self.add(file, 0, flags & CLOEXEC != 0)
+    }
+
     pub fn get(&self, n: usize) -> Result<Rc<OpenFile>> {
         self.table.borrow().get(n).map_err(FsError::to_errno)
     }

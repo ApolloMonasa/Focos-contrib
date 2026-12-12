@@ -333,6 +333,12 @@ impl TaskPath {
 
 enum Wait {
     Read(usize),
+    TimedRead {
+        fd: usize,
+        deadline: u64,
+    },
+    Connect(usize),
+    SocketWrite(usize),
     PipeWrite(usize),
     SyslogRead(usize, usize),
     Pending(Pending),
@@ -359,8 +365,10 @@ impl Wait {
         match self {
             Self::Futex(f) => f.deadline.is_some(),
             Self::SemOp(s) => s.deadline.is_some(),
-            Self::Until(..) | Self::SignalSet(_, _, Some(_)) => true,
-            Self::Read(fd) => fds.get(*fd).is_ok_and(|f| f.has_external_wakeup()),
+            Self::TimedRead { .. } | Self::Until(..) | Self::SignalSet(_, _, Some(_)) => true,
+            Self::Read(fd) | Self::Connect(fd) | Self::SocketWrite(fd) => {
+                fds.get(*fd).is_ok_and(|f| f.has_external_wakeup())
+            }
             Self::Pending(Pending::FdRead(read)) => read.external_wakeup(),
             Self::Pending(Pending::Poll(poll)) => poll.external_wakeup(fds),
             Self::Pending(Pending::Epoll(epoll)) => epoll.external_wakeup(),
@@ -601,6 +609,26 @@ impl Scheduler {
             } else {
                 match wait {
                     Wait::Read(fd) => !task.fds.get(*fd).is_ok_and(|f| !f.read_ready()),
+                    Wait::TimedRead { fd, deadline } => {
+                        // 数据和定时器同时就绪时先重试读取。超时直接结束系统调用，
+                        // 避免再次执行 ecall 后重新计算相对期限。
+                        if !task.fds.get(*fd).is_ok_and(|f| !f.read_ready()) {
+                            true
+                        } else if hal::read_time() >= *deadline {
+                            task.finish(-EAGAIN);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    Wait::Connect(fd) => !task
+                        .fds
+                        .get(*fd)
+                        .is_ok_and(|file| file.socket().is_ok_and(|s| !s.connect_settled())),
+                    Wait::SocketWrite(fd) => !task
+                        .fds
+                        .get(*fd)
+                        .is_ok_and(|file| file.socket().is_ok_and(|s| !s.write_ready())),
                     Wait::PipeWrite(fd) => !task
                         .fds
                         .get(*fd)
@@ -1424,6 +1452,7 @@ impl Scheduler {
 
     fn run(&mut self) -> Result<i32> {
         loop {
+            crate::net::poll();
             while self.wake(None) {}
             let Some(mut task) = self.ready.pop_front() else {
                 if !self.blocked.iter().any(|(task, w)| {
@@ -1461,6 +1490,7 @@ impl Scheduler {
                                     Wait::Until(d, _) | Wait::SignalSet(_, _, Some(d)) => Some(*d),
                                     Wait::Futex(f) => f.deadline,
                                     Wait::SemOp(s) => s.deadline,
+                                    Wait::TimedRead { deadline, .. } => Some(*deadline),
                                     Wait::Read(fd) => task
                                         .fds
                                         .get(*fd)

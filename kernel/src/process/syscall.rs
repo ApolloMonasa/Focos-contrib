@@ -5,6 +5,7 @@ use super::{
     error::*,
     fd::{NONBLOCK, OpenFile, PIPE_BUF},
     load_program,
+    memory::Memory,
     rt_prio::check_rt_prio_limit,
     runtime,
 };
@@ -27,6 +28,11 @@ use crate::sched::{
 use alloc::{borrow::Cow, rc::Rc, sync::Arc, vec::Vec};
 use core::cell::RefCell;
 
+const SOCKET_IO_MAX: usize = 8192;
+const MSG_DONTWAIT: usize = 0x40;
+const SO_RCVTIMEO_OLD: usize = 20;
+const SO_RCVTIMEO_NEW: usize = 66;
+
 impl Scheduler {
     pub(super) fn syscall(
         &mut self,
@@ -34,7 +40,7 @@ impl Scheduler {
         number: usize,
         args: [usize; 6],
     ) -> Result<Action> {
-        let [a, b, c, d, e, _] = args;
+        let [a, b, c, d, e, f] = args;
         let volume = task.volume();
         let old_ids = (task.creds.euid, task.creds.egid);
         let result = match number {
@@ -919,6 +925,194 @@ impl Scheduler {
                 let [read, write] = task.fds.pipe(b)?;
                 mem.write(a, &read.to_le_bytes())?;
                 mem.write(a + 4, &write.to_le_bytes())?;
+                0
+            }
+            nr::SOCKET => {
+                // socket(domain, type, protocol)：SOCK_CLOEXEC/SOCK_NONBLOCK 在 type 里。
+                let flags = b & !0xf;
+                if flags & !(NONBLOCK | super::fd::CLOEXEC) != 0 {
+                    return Err(EINVAL);
+                }
+                task.fds.check_free_slot()?;
+                let socket = crate::net::socket(a, b & 0xf, c)?;
+                task.fds.socket(socket, flags)?
+            }
+            nr::BIND => {
+                let socket = task.fds.get(a)?.socket()?.clone();
+                let mem = task.memory.borrow();
+                let (addr, port) = sockaddr(&mem, b, c)?;
+                drop(mem);
+                crate::net::bind(&socket, addr, port)?;
+                0
+            }
+            nr::LISTEN => {
+                let socket = task.fds.get(a)?.socket()?.clone();
+                crate::net::listen(&socket, b)?;
+                0
+            }
+            nr::CONNECT => {
+                let file = task.fds.get(a)?;
+                let socket = file.socket()?.clone();
+                let mem = task.memory.borrow();
+                let (addr, port) = sockaddr(&mem, b, c)?;
+                drop(mem);
+                match crate::net::connect(&socket, addr, port, file.flags() & NONBLOCK != 0) {
+                    Ok(()) => 0,
+                    // 阻塞 socket 先挂起，握手定下来后再重入把结论返回。
+                    Err(crate::net::EINPROGRESS) if file.flags() & NONBLOCK == 0 => {
+                        return Ok(Action::Block(Wait::Connect(a)));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            nr::ACCEPT | nr::ACCEPT4 => {
+                let file = task.fds.get(a)?;
+                let socket = file.socket()?.clone();
+                let flags = if number == nr::ACCEPT4 { d } else { 0 };
+                if flags & !(NONBLOCK | super::fd::CLOEXEC) != 0 {
+                    return Err(EINVAL);
+                }
+                task.fds.check_free_slot()?;
+                let mem = task.memory.borrow();
+                let out = sockaddr_output(&mem, b, c, &socket)?;
+                let accepted = match crate::net::accept(&socket) {
+                    Ok(accepted) => accepted,
+                    // 队列空：非阻塞直接返回，阻塞时挂到监听 fd 上等队列非空。
+                    Err(crate::net::EAGAIN) if file.flags() & NONBLOCK == 0 => {
+                        return socket_read_wait(a, &socket);
+                    }
+                    Err(e) => return Err(e),
+                };
+                if let Some(len) = out {
+                    let endpoint = accepted.peer_endpoint().ok_or(crate::net::ENOTCONN)?;
+                    write_sockaddr(&mem, b, len, c, endpoint)?;
+                }
+                task.fds.socket(accepted, flags)?
+            }
+            nr::SENDTO => {
+                // sendto(fd, buf, len, flags, dest_addr, addrlen)
+                let file = task.fds.get(a)?;
+                let socket = file.socket()?;
+                let len = c.min(SOCKET_IO_MAX);
+                let mem = task.memory.borrow();
+                mem.check(b, len, false)?;
+                let dest = if e != 0 {
+                    let (addr, port) = sockaddr(&mem, e, f)?;
+                    Some(crate::net::IpEndpoint::new(addr, port))
+                } else {
+                    None
+                };
+                let mut data = io_buffer(len)?;
+                mem.read(b, &mut data)?;
+                drop(mem);
+                match socket.write(&data, dest) {
+                    Err(EAGAIN)
+                        if socket.is_tcp()
+                            && file.flags() & NONBLOCK == 0
+                            && d & MSG_DONTWAIT == 0 =>
+                    {
+                        return Ok(Action::Block(Wait::SocketWrite(a)));
+                    }
+                    result => result?,
+                }
+            }
+            nr::RECVFROM => {
+                // recvfrom(fd, buf, len, flags, src_addr, addrlen)
+                let file = task.fds.get(a)?;
+                let socket = file.socket()?;
+                if socket.is_listener() {
+                    return Err(crate::net::ENOTCONN);
+                }
+                let len = c.min(SOCKET_IO_MAX);
+                let mem = task.memory.borrow();
+                // 确保数据区和可选的地址输出都可写，再从协议栈消费。
+                mem.check(b, len, true)?;
+                let out = sockaddr_output(&mem, e, f, socket)?;
+                let mut data = io_buffer(len)?;
+                let (n, from) = match socket.recv_from(&mut data) {
+                    Err(EAGAIN) if file.flags() & NONBLOCK == 0 && d & MSG_DONTWAIT == 0 => {
+                        return socket_read_wait(a, socket);
+                    }
+                    other => other?,
+                };
+                mem.write(b, &data[..n])?;
+                if let (Some(len), Some(endpoint)) = (out, from) {
+                    write_sockaddr(&mem, e, len, f, endpoint)?;
+                }
+                n
+            }
+            nr::GETSOCKNAME | nr::GETPEERNAME => {
+                let file = task.fds.get(a)?;
+                let socket = file.socket()?;
+                let endpoint = if number == nr::GETPEERNAME {
+                    socket.peer_endpoint().ok_or(crate::net::ENOTCONN)?
+                } else {
+                    socket.local_endpoint().ok_or(EINVAL)?
+                };
+                let mem = task.memory.borrow();
+                let len = read_addrlen(&mem, c)?;
+                write_sockaddr(&mem, b, len, c, endpoint)?;
+                0
+            }
+            nr::SETSOCKOPT => {
+                // setsockopt(fd, level, optname, optval, optlen)
+                let file = task.fds.get(a)?;
+                let socket = file.socket()?;
+                match (b, c) {
+                    (1, SO_RCVTIMEO_OLD | SO_RCVTIMEO_NEW) => {
+                        let timeout =
+                            recv_timeout(&task.memory.borrow(), d, e, self.timer.frequency)?;
+                        socket.recv_timeout_ticks.set(timeout);
+                        0
+                    }
+                    // SOL_SOCKET：复用地址、保活、收发缓冲都接受，缓冲大小暂不改变行为。
+                    (1, 2) | (1, 15) | (1, 9) | (1, 7) | (1, 8) | (1, 13) => 0,
+                    // IPPROTO_TCP 的 TCP_NODELAY：smoltcp 本来就不攒包。
+                    (6, 1) => 0,
+                    // IPPROTO_IPV6 的 IPV6_V6ONLY：回环上通配监听同时接 IPv4。
+                    (41, 26) => 0,
+                    _ => return Err(ENOPROTOOPT),
+                }
+            }
+            nr::GETSOCKOPT => {
+                // getsockopt(fd, level, optname, optval, optlen)
+                let socket = task.fds.get(a)?.socket()?.clone();
+                let mem = task.memory.borrow();
+                let capacity = read_addrlen(&mem, e)?;
+                if b == 1 && matches!(c, SO_RCVTIMEO_OLD | SO_RCVTIMEO_NEW) {
+                    let bytes = super::signal::pair(
+                        socket.recv_timeout_ticks.get().unwrap_or(0),
+                        1_000_000,
+                        self.timer.frequency,
+                    );
+                    let size = capacity.min(bytes.len());
+                    mem.write(d, &bytes[..size])?;
+                    mem.write(e, &(size as u32).to_le_bytes())?;
+                    return Ok(Action::Return(0));
+                }
+                let size = capacity.min(size_of::<i32>());
+                // 特别是 SO_ERROR，确认能交付结果之后再清除待报告的错误。
+                mem.check(d, size, true)?;
+                let value: i32 = match (b, c) {
+                    (1, 3) => {
+                        if socket.is_tcp() {
+                            1
+                        } else {
+                            2
+                        }
+                    }
+                    (1, 2) | (1, 9) | (1, 15) | (6, 1) => 1,
+                    // SO_ERROR：把待报告的 connect 错误取走，读一次清一次。
+                    (1, 4) => socket.take_connect_error() as i32,
+                    (1, 7) | (1, 8) => SOCKET_IO_MAX as i32,
+                    _ => return Err(ENOPROTOOPT),
+                };
+                mem.write(d, &value.to_le_bytes()[..size])?;
+                mem.write(e, &(size as u32).to_le_bytes())?;
+                0
+            }
+            nr::SHUTDOWN => {
+                task.fds.get(a)?.socket()?.shutdown(b)?;
                 0
             }
             nr::GETDENTS64 => self.with_proc_view(task, || getdents(task, a, b, c))?,
@@ -2642,7 +2836,7 @@ fn io(
             break;
         }
     }
-    if !write && len != 0 && !file.read_ready() {
+    if !write && len != 0 && file.socket().is_err() && !file.read_ready() {
         return if file.flags() & NONBLOCK != 0 {
             Err(EAGAIN)
         } else {
@@ -2650,9 +2844,21 @@ fn io(
         };
     }
     let n = if write {
-        file.write(&buf[..filled])?
+        match file.write(&buf[..filled]) {
+            Err(EAGAIN)
+                if file.flags() & NONBLOCK == 0 && file.socket().is_ok_and(|s| s.is_tcp()) =>
+            {
+                return Ok(Action::Block(Wait::SocketWrite(fd)));
+            }
+            result => result?,
+        }
     } else {
-        let n = file.read(&mut buf[..filled])?;
+        let n = match file.read(&mut buf[..filled]) {
+            Err(EAGAIN) if file.socket().is_ok() && file.flags() & NONBLOCK == 0 => {
+                return socket_read_wait(fd, file.socket()?);
+            }
+            result => result?,
+        };
         let mut copied = 0;
         for &(addr, size) in vectors.iter() {
             if copied == n {
@@ -2821,6 +3027,139 @@ pub(super) struct PipeWrite {
     offset: usize,
     total: usize,
     written: usize,
+}
+
+/// 解析 `sockaddr_in` / `sockaddr_in6`：family 小端，端口和地址都是网络字节序。
+fn sockaddr(mem: &Memory, addr: usize, len: usize) -> Result<(crate::net::IpAddress, u16)> {
+    if addr == 0 || len < 2 {
+        return Err(EINVAL);
+    }
+    let mut family = [0u8; 2];
+    mem.read(addr, &mut family)?;
+    match u16::from_le_bytes(family) {
+        2 => {
+            if len < 16 {
+                return Err(EINVAL);
+            }
+            let mut buf = [0u8; 16];
+            mem.read(addr, &mut buf)?;
+            let port = u16::from_be_bytes([buf[2], buf[3]]);
+            Ok((
+                crate::net::IpAddress::v4(buf[4], buf[5], buf[6], buf[7]),
+                port,
+            ))
+        }
+        10 => {
+            if len < 28 {
+                return Err(EINVAL);
+            }
+            let mut buf = [0u8; 28];
+            mem.read(addr, &mut buf)?;
+            let port = u16::from_be_bytes([buf[2], buf[3]]);
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&buf[8..24]);
+            let address = crate::net::IpAddress::v6(
+                u16::from_be_bytes([octets[0], octets[1]]),
+                u16::from_be_bytes([octets[2], octets[3]]),
+                u16::from_be_bytes([octets[4], octets[5]]),
+                u16::from_be_bytes([octets[6], octets[7]]),
+                u16::from_be_bytes([octets[8], octets[9]]),
+                u16::from_be_bytes([octets[10], octets[11]]),
+                u16::from_be_bytes([octets[12], octets[13]]),
+                u16::from_be_bytes([octets[14], octets[15]]),
+            );
+            Ok((address, port))
+        }
+        _ => Err(EAFNOSUPPORT),
+    }
+}
+
+/// RV64 上两个 SO_RCVTIMEO 选项均使用一对 64 位的秒和微秒。
+fn recv_timeout(mem: &Memory, ptr: usize, len: usize, hz: u64) -> Result<Option<u64>> {
+    let mut bytes = [0u8; 16];
+    if len < bytes.len() {
+        return Err(EINVAL);
+    }
+    mem.read(ptr, &mut bytes)?;
+    let sec = i64::from_le_bytes(bytes[..8].try_into().unwrap());
+    let usec = i64::from_le_bytes(bytes[8..].try_into().unwrap());
+    if !(0..1_000_000).contains(&usec) {
+        return Err(EDOM);
+    }
+    if sec < 0 {
+        return Ok(Some(0));
+    }
+    if sec == 0 && usec == 0 {
+        return Ok(None);
+    }
+    // 超过计时范围时按无限等待处理。正的亚 tick 间隔向上取整。
+    match super::signal::duration(sec, usec, 1_000_000, hz) {
+        Ok(ticks) => Ok(Some(ticks)),
+        Err(EOVERFLOW) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn socket_read_wait(fd: usize, socket: &crate::net::Socket) -> Result<Action> {
+    Ok(Action::Block(match socket.recv_timeout_ticks.get() {
+        None => Wait::Read(fd),
+        Some(0) => return Err(EAGAIN),
+        Some(ticks) => Wait::TimedRead {
+            fd,
+            deadline: hal::read_time().saturating_add(ticks),
+        },
+    }))
+}
+
+/// socklen_t 是输入输出参数。先准备好写回页，再取走连接或待报告错误。
+fn read_addrlen(mem: &Memory, addr: usize) -> Result<usize> {
+    if addr == 0 {
+        return Err(EFAULT);
+    }
+    let mut buf = [0u8; 4];
+    mem.read(addr, &mut buf)?;
+    mem.check(addr, buf.len(), true)?;
+    usize::try_from(i32::from_le_bytes(buf)).map_err(|_| EINVAL)
+}
+
+fn sockaddr_output(
+    mem: &Memory,
+    addr: usize,
+    addrlen: usize,
+    socket: &crate::net::Socket,
+) -> Result<Option<usize>> {
+    if addr == 0 {
+        return Ok(None);
+    }
+    let len = read_addrlen(mem, addrlen)?.min(socket.address_capacity());
+    mem.check(addr, len, true)?;
+    Ok(Some(len))
+}
+
+/// 只复制用户缓冲区能容纳的前缀，addrlen 始终写回实际协议地址长度。
+fn write_sockaddr(
+    mem: &Memory,
+    addr: usize,
+    len: usize,
+    addrlen: usize,
+    endpoint: crate::net::IpEndpoint,
+) -> Result<()> {
+    let mut buf = [0u8; 28];
+    buf[2..4].copy_from_slice(&endpoint.port.to_be_bytes());
+    let size = match endpoint.addr {
+        crate::net::IpAddress::Ipv4(v4) => {
+            buf[..2].copy_from_slice(&2u16.to_le_bytes());
+            buf[4..8].copy_from_slice(&v4.octets());
+            16
+        }
+        crate::net::IpAddress::Ipv6(v6) => {
+            buf[..2].copy_from_slice(&10u16.to_le_bytes());
+            buf[8..24].copy_from_slice(&v6.octets());
+            28
+        }
+    };
+    mem.write(addr, &buf[..len.min(size)])?;
+    mem.write(addrlen, &(size as u32).to_le_bytes())
 }
 
 fn io_buffer(len: usize) -> Result<Vec<u8>> {
