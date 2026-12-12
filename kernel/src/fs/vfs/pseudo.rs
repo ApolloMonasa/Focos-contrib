@@ -21,6 +21,8 @@ const DEV_URANDOM_INO: u64 = 6;
 const DEV_RANDOM_INO: u64 = 7;
 const DEV_MISC_INO: u64 = 8;
 const DEV_LOOP_CTL_INO: u64 = 9;
+/// `/dev/tty` 单独一个 inode：设备号是 5:0，但 I/O 仍走同一个控制台。
+const DEV_TTY_INO: u64 = 10;
 const DEV_BLOCK_INO_BASE: u64 = 16;
 const DEV_LOOP_INO_BASE: u64 = 0x1000;
 
@@ -46,6 +48,40 @@ impl ConsoleIo for NullConsole {
 
     fn write(&self, data: &[u8]) -> Result<usize, FsError> {
         Ok(data.len())
+    }
+}
+
+/// 字符设备号，按 glibc 的 `gnu_dev_makedev` 编码：`(major & 0xfff) << 8 | (minor & 0xff)`。
+/// glibc 的 `daemon()` 会打开 `/dev/null` 再 `fstat` 比对 `st_rdev == makedev(1, 3)`，
+/// 对不上就返回 `ENODEV`，所以这里必须给真实设备号。
+fn dev_rdev(ino: u64) -> u64 {
+    /// 完整的 64 位 `gnu_dev_makedev`：major 的高位落在 32 位以上，
+    /// minor 超过 8 位的部分从第 12 位起，编码必须和 `dev_major`/`dev_minor` 对称。
+    const fn make(major: u32, minor: u32) -> u64 {
+        let major = major as u64;
+        let minor = minor as u64;
+        (minor & 0xff) | ((major & 0xfff) << 8) | ((minor & !0xff) << 12) | ((major & !0xfff) << 32)
+    }
+    match ino {
+        DEV_NULL_INO => make(1, 3),
+        DEV_ZERO_INO => make(1, 5),
+        DEV_RANDOM_INO => make(1, 8),
+        DEV_URANDOM_INO => make(1, 9),
+        DEV_CONSOLE_INO => make(5, 1),
+        DEV_TTY_INO => make(5, 0),
+        // `/dev/loop-control` 是 Linux 标准的 10:237 字符设备。
+        DEV_LOOP_CTL_INO => make(10, 237),
+        DEV_RTC_INO => make(10, 135),
+        // 块设备按槽位区分。主设备号 254 来自 Linux 的动态块设备主号
+        // （`register_blkdev(0, ...)` 分配，virtio-blk 在常见发行版上就是 254），
+        // 不是软盘用的 2；本项目没有自定义分配，沿用这个取值并记在此处。
+        // 次设备号直接用槽位序号，槽位在注册顺序里固定，所以设备号稳定可区分。
+        ino if (DEV_BLOCK_INO_BASE..DEV_LOOP_INO_BASE).contains(&ino) => {
+            make(254, (ino - DEV_BLOCK_INO_BASE) as u32)
+        }
+        // loop 设备主设备号 7，次设备号从 0 起。
+        ino if ino >= DEV_LOOP_INO_BASE => make(7, (ino - DEV_LOOP_INO_BASE) as u32),
+        _ => 0,
     }
 }
 
@@ -113,6 +149,7 @@ impl DevFs {
             ino,
             kind,
             mode,
+            rdev: dev_rdev(ino),
             uid: 0,
             gid: 0,
             nlink: if kind == NodeKind::Directory { 2 } else { 1 },
@@ -127,7 +164,7 @@ impl DevFs {
 
 impl Filesystem for DevFs {
     fn console_io(&self, ino: u64) -> Option<&dyn ConsoleIo> {
-        (ino == DEV_CONSOLE_INO).then_some(self.console.as_ref())
+        matches!(ino, DEV_CONSOLE_INO | DEV_TTY_INO).then_some(self.console.as_ref())
     }
 
     fn block_device(&self, ino: u64) -> Option<Arc<dyn SharedBlockDevice>> {
@@ -164,6 +201,8 @@ impl Filesystem for DevFs {
                 Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020666))
             }
             DEV_CONSOLE_INO => Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020620)),
+            // 独立 inode 只换设备号，权限沿用主线 console 家族的 0620。
+            DEV_TTY_INO => Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020620)),
             DEV_RTC_INO => Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020644)),
             DEV_LOOP_CTL_INO => Ok(Self::dev_meta(ino, NodeKind::CharDevice, 0o020660)),
             _ => {
@@ -194,7 +233,8 @@ impl Filesystem for DevFs {
             "." | ".." => DEV_ROOT_INO,
             "null" => DEV_NULL_INO,
             "zero" => DEV_ZERO_INO,
-            "console" | "tty" => DEV_CONSOLE_INO,
+            "console" => DEV_CONSOLE_INO,
+            "tty" => DEV_TTY_INO,
             "rtc0" | "rtc" => DEV_RTC_INO,
             "urandom" => DEV_URANDOM_INO,
             "random" => DEV_RANDOM_INO,
@@ -269,7 +309,7 @@ impl Filesystem for DevFs {
                 name: "console".to_string(),
             },
             DirEntry {
-                ino: DEV_CONSOLE_INO,
+                ino: DEV_TTY_INO,
                 kind: NodeKind::CharDevice,
                 name: "tty".to_string(),
             },
@@ -323,7 +363,7 @@ impl Filesystem for DevFs {
                 buf.fill(0);
                 Ok(buf.len())
             }
-            DEV_CONSOLE_INO => self.console.read(buf),
+            DEV_CONSOLE_INO | DEV_TTY_INO => self.console.read(buf),
             DEV_RTC_INO | DEV_LOOP_CTL_INO => Err(FsError::InvalidInput),
             DEV_URANDOM_INO | DEV_RANDOM_INO => {
                 if let Some(fill) = self.rng {
@@ -370,7 +410,7 @@ impl Filesystem for DevFs {
     fn write_at(&self, ino: u64, offset: u64, data: &[u8]) -> Result<usize, FsError> {
         match ino {
             DEV_NULL_INO | DEV_ZERO_INO | DEV_URANDOM_INO | DEV_RANDOM_INO => Ok(data.len()),
-            DEV_CONSOLE_INO => self.console.write(data),
+            DEV_CONSOLE_INO | DEV_TTY_INO => self.console.write(data),
             DEV_RTC_INO | DEV_LOOP_CTL_INO => Err(FsError::InvalidInput),
             DEV_ROOT_INO | DEV_MISC_INO => Err(FsError::IsADirectory),
             _ => {
@@ -407,8 +447,8 @@ impl Filesystem for DevFs {
 
     fn truncate(&self, ino: u64, _size: u64) -> Result<(), FsError> {
         match ino {
-            DEV_NULL_INO | DEV_ZERO_INO | DEV_CONSOLE_INO | DEV_RTC_INO | DEV_URANDOM_INO
-            | DEV_RANDOM_INO | DEV_LOOP_CTL_INO => Err(FsError::InvalidInput),
+            DEV_NULL_INO | DEV_ZERO_INO | DEV_CONSOLE_INO | DEV_TTY_INO | DEV_RTC_INO
+            | DEV_URANDOM_INO | DEV_RANDOM_INO | DEV_LOOP_CTL_INO => Err(FsError::InvalidInput),
             DEV_ROOT_INO | DEV_MISC_INO => Err(FsError::IsADirectory),
             _ if self.block_device(ino).is_some() => Err(FsError::InvalidInput),
             _ => Err(FsError::NotFound),
@@ -762,6 +802,7 @@ impl ProcFs {
             ino,
             kind,
             mode,
+            rdev: 0,
             uid: 0,
             gid: 0,
             nlink: if kind == NodeKind::Directory { 2 } else { 1 },
