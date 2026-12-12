@@ -305,6 +305,76 @@ fn vfs_mount_on_case_insensitive_fat32_matches_host_inode_for_all_aliases() {
     root_fs.unmount().unwrap();
 }
 
+fn check_random_node(name: &str, path: &str) {
+    use crate::fs::vfs::Filesystem;
+
+    let (vfs, root_fs) = make_ext4_vfs();
+    let seeded = Arc::new(DevFs::new(Arc::new(NullConsole)).with_rng(|buf| {
+        buf.fill(0x5a);
+        true
+    }));
+    let ino = seeded
+        .lookup(seeded.root_inode(), name)
+        .unwrap()
+        .unwrap()
+        .ino;
+    let mut buf = [0u8; 4];
+
+    // 未注册时路径不可见，直接使用已知 inode 也不能绕过检查。
+    let hidden = Arc::new(DevFs::new(Arc::new(NullConsole)));
+    vfs.mount("/dev", hidden.clone()).unwrap();
+    assert_eq!(
+        vfs.open("/", path, OpenFlags::RDONLY, 0).err(),
+        Some(FsError::NotFound)
+    );
+    assert!(
+        !vfs.read_dir("/", "/dev")
+            .unwrap()
+            .iter()
+            .any(|entry| entry.name == name)
+    );
+    assert_eq!(hidden.stat(ino).err(), Some(FsError::NotFound));
+    assert_eq!(hidden.read_at(ino, 0, &mut buf), Err(FsError::NotFound));
+    assert_eq!(hidden.write_at(ino, 0, &buf), Err(FsError::NotFound));
+    assert_eq!(hidden.truncate(ino, 0), Err(FsError::NotFound));
+    vfs.umount("/dev").unwrap();
+
+    vfs.mount("/dev", seeded.clone()).unwrap();
+    assert!(
+        vfs.read_dir("/", "/dev")
+            .unwrap()
+            .iter()
+            .any(|entry| entry.name == name)
+    );
+    let file = vfs.open("/", path, OpenFlags::RDONLY, 0).unwrap();
+    assert_eq!(file.read(&mut buf), Ok(4));
+    assert_eq!(buf, [0x5a; 4]);
+    assert_eq!(seeded.write_at(ino, 0, &buf), Ok(4));
+    assert_eq!(seeded.truncate(ino, 0), Err(FsError::InvalidInput));
+    drop(file);
+    vfs.umount("/dev").unwrap();
+
+    // 已注册的源取数失败，向调用者返回 EIO。
+    let failed = DevFs::new(Arc::new(NullConsole)).with_rng(|_| false);
+    vfs.mount("/dev", Arc::new(failed)).unwrap();
+    let file = vfs.open("/", path, OpenFlags::RDONLY, 0).unwrap();
+    assert_eq!(file.read(&mut buf), Err(FsError::Io));
+    drop(file);
+    vfs.umount("/dev").unwrap();
+    vfs.sync_all().unwrap();
+    root_fs.unmount().unwrap();
+}
+
+#[test]
+fn devfs_urandom_requires_trusted_source() {
+    check_random_node("urandom", "/dev/urandom");
+}
+
+#[test]
+fn devfs_random_follows_same_gating() {
+    check_random_node("random", "/dev/random");
+}
+
 #[test]
 fn devfs_block_device_sync_and_truncate_semantics() {
     use crate::block::SharedBlockDevice;

@@ -90,7 +90,8 @@ pub struct DevFs {
     console: Arc<dyn ConsoleIo>,
     block_devices: Vec<(String, Arc<dyn SharedBlockDevice>)>,
     loops: LoopControl,
-    rng: Option<fn(&mut [u8])>,
+    /// 返回 `false` 表示熵池不可用，读操作如实报错。
+    rng: Option<fn(&mut [u8]) -> bool>,
 }
 
 impl DevFs {
@@ -115,9 +116,17 @@ impl DevFs {
         }
     }
 
-    pub fn with_rng(mut self, rng: fn(&mut [u8])) -> Self {
+    pub fn with_rng(mut self, rng: fn(&mut [u8]) -> bool) -> Self {
         self.rng = Some(rng);
         self
+    }
+
+    // 直接按 inode 操作也必须遵守 lookup/read_dir 的可见性。
+    fn check_random_node(&self, ino: u64) -> Result<(), FsError> {
+        if matches!(ino, DEV_URANDOM_INO | DEV_RANDOM_INO) && self.rng.is_none() {
+            return Err(FsError::NotFound);
+        }
+        Ok(())
     }
 
     pub fn loop_ino(nr: u32) -> u64 {
@@ -195,6 +204,7 @@ impl Filesystem for DevFs {
     }
 
     fn stat(&self, ino: u64) -> Result<Metadata, FsError> {
+        self.check_random_node(ino)?;
         match ino {
             DEV_ROOT_INO | DEV_MISC_INO => Ok(Self::dev_meta(ino, NodeKind::Directory, 0o040755)),
             DEV_NULL_INO | DEV_ZERO_INO | DEV_URANDOM_INO | DEV_RANDOM_INO => {
@@ -236,8 +246,9 @@ impl Filesystem for DevFs {
             "console" => DEV_CONSOLE_INO,
             "tty" => DEV_TTY_INO,
             "rtc0" | "rtc" => DEV_RTC_INO,
-            "urandom" => DEV_URANDOM_INO,
-            "random" => DEV_RANDOM_INO,
+            // 没有可信随机源时这两个节点不出现。
+            "urandom" if self.rng.is_some() => DEV_URANDOM_INO,
+            "random" if self.rng.is_some() => DEV_RANDOM_INO,
             "misc" => DEV_MISC_INO,
             "loop-control" => DEV_LOOP_CTL_INO,
             other => {
@@ -319,16 +330,6 @@ impl Filesystem for DevFs {
                 name: "rtc0".to_string(),
             },
             DirEntry {
-                ino: DEV_URANDOM_INO,
-                kind: NodeKind::CharDevice,
-                name: "urandom".to_string(),
-            },
-            DirEntry {
-                ino: DEV_RANDOM_INO,
-                kind: NodeKind::CharDevice,
-                name: "random".to_string(),
-            },
-            DirEntry {
                 ino: DEV_MISC_INO,
                 kind: NodeKind::Directory,
                 name: "misc".to_string(),
@@ -339,6 +340,18 @@ impl Filesystem for DevFs {
                 name: "loop-control".to_string(),
             },
         ];
+        if self.rng.is_some() {
+            entries.push(DirEntry {
+                ino: DEV_URANDOM_INO,
+                kind: NodeKind::CharDevice,
+                name: "urandom".to_string(),
+            });
+            entries.push(DirEntry {
+                ino: DEV_RANDOM_INO,
+                kind: NodeKind::CharDevice,
+                name: "random".to_string(),
+            });
+        }
         for (idx, (name, _)) in self.block_devices.iter().enumerate() {
             entries.push(DirEntry {
                 ino: DEV_BLOCK_INO_BASE + idx as u64,
@@ -366,20 +379,10 @@ impl Filesystem for DevFs {
             DEV_CONSOLE_INO | DEV_TTY_INO => self.console.read(buf),
             DEV_RTC_INO | DEV_LOOP_CTL_INO => Err(FsError::InvalidInput),
             DEV_URANDOM_INO | DEV_RANDOM_INO => {
-                if let Some(fill) = self.rng {
-                    fill(buf);
-                } else {
-                    static FALLBACK: spin::Mutex<u64> = spin::Mutex::new(0x9e37_79b9_7f4a_7c15);
-                    let mut st = FALLBACK.lock();
-                    for chunk in buf.chunks_mut(8) {
-                        *st = st.wrapping_add(0x9e37_79b9_7f4a_7c15);
-                        let mut z = *st;
-                        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-                        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-                        z ^= z >> 31;
-                        let bytes = z.to_le_bytes();
-                        chunk.copy_from_slice(&bytes[..chunk.len()]);
-                    }
+                // 未注册时节点不存在，已注册的源无法取数时才返回 EIO。
+                let fill = self.rng.ok_or(FsError::NotFound)?;
+                if !fill(buf) {
+                    return Err(FsError::Io);
                 }
                 Ok(buf.len())
             }
@@ -408,6 +411,7 @@ impl Filesystem for DevFs {
     }
 
     fn write_at(&self, ino: u64, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        self.check_random_node(ino)?;
         match ino {
             DEV_NULL_INO | DEV_ZERO_INO | DEV_URANDOM_INO | DEV_RANDOM_INO => Ok(data.len()),
             DEV_CONSOLE_INO | DEV_TTY_INO => self.console.write(data),
@@ -446,6 +450,7 @@ impl Filesystem for DevFs {
     }
 
     fn truncate(&self, ino: u64, _size: u64) -> Result<(), FsError> {
+        self.check_random_node(ino)?;
         match ino {
             DEV_NULL_INO | DEV_ZERO_INO | DEV_CONSOLE_INO | DEV_TTY_INO | DEV_RTC_INO
             | DEV_URANDOM_INO | DEV_RANDOM_INO | DEV_LOOP_CTL_INO => Err(FsError::InvalidInput),
