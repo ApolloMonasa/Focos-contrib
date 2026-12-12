@@ -1,6 +1,6 @@
 # 2025 现场工具镜像与 FOCOS 内工具基线（2026-12-01）
 
-对应 [Issue #25](https://github.com/MindScrath/Focos/issues/25) 的第一小步。结论：工具镜像里 vim、gcc、as、ld、make、git 齐全，**动态库加载被文件型 `MAP_PRIVATE` 拦住**，等 PR #80 合入后复测。
+对应 [Issue #25](https://github.com/MindScrath/Focos/issues/25)。QEMU 上已实测 Vim 串口逐键保存与重开、GCC 成功和失败路径，以及两文件工程全量、增量、清理与重建。仍有同秒漏编风险，终端接口和 VisionFive2 待验。
 
 ## 两个镜像不是同一个
 
@@ -70,7 +70,7 @@ python scripts/tool_inventory.py --image ../inputs/sdcard-rv.img       --json ..
 
 ## FOCOS 里的实测
 
-基线 `6a08c04`（本 PR 分支的父提交），内核 ELF SHA-256 `63ab6e61c53c1187d6e27410a99e0a305378edc7a809e8464758388d20f23c17`。QEMU 9.2.4（xPack），`-m 1G -smp 1`，`snapshot=on` 丢弃写入。
+12 月 1 日基线 `6a08c04`，内核 ELF SHA-256 `63ab6e61c53c1187d6e27410a99e0a305378edc7a809e8464758388d20f23c17`。QEMU 9.2.4（xPack），`-m 1G -smp 1`，`snapshot=on` 丢弃写入。
 
 ```bash
 MSYS_NO_PATHCONV=1 qemu-system-riscv64 -machine virt -bios default -m 1G -smp 1 \
@@ -105,11 +105,129 @@ if d & !abi::MAP_NORESERVE != abi::MAP_SHARED {
 
 musl 的 `ld-musl` 用 `MAP_PRIVATE` 映射共享库，于是 `open` 成功、`mmap` 返回 95，加载器打印 "Not supported"。凡是只依赖 libc 的程序（gcc 本身、make）能启动，凡是有额外 `NEEDED` 库的（vim、cc1）都在这里失败。这和终端、ioctl 无关——vim 还没走到读键盘那一步。
 
-PR #80 已经把校验改成同时接受 `MAP_PRIVATE`，并支持 `MAP_DENYWRITE`。**#80 合入后用本节命令复跑**，再判断 vim 是卡在 termios 还是别处。
+PR #80 放开了文件型 `MAP_PRIVATE` 并支持 `MAP_DENYWRITE`。上面的失败输出和启动命令仅用于追溯 12 月 1 日的旧内核。
+
+## #80 合入后的复测（2026-12-12）
+
+本轮从干净的 [主线提交 5792dd6](https://github.com/MindScrath/Focos/commit/5792dd636877991eaca30c3e4c1740e6f3372276) 构建，以下结果都来自这次启动的同一份内核。环境为 Windows、Rust 1.99.0、Python 3.12.10、xPack QEMU 9.2.4、单核 1 GiB。工具盘解压哈希见首表。
+
+| 文件 | SHA-256 |
+|---|---|
+| `target/riscv64gc-unknown-none-elf/release/focos-kernel` | `a0758048db2df32ddcd58454dd6b7db41f7e0909bc035428ca0731e2a90f7322` |
+| `../work/pr-1212/proj.tar` | `b3a48ce13e48ffd967a28f442352d30828564aaf51aa67326c72bba45d8bdb65` |
+
+### 双盘复测
+
+在上述提交的仓库根目录运行。用 Python 标准库把源文件、含制表符的 Makefile 和检查脚本打成第二块盘，不需要预先准备工程目录。
+
+```bash
+git rev-parse HEAD
+cargo build --locked --release --target riscv64gc-unknown-none-elf
+python3 - <<'PY'
+import io, pathlib, tarfile
+
+dst = pathlib.Path("../work/pr-1212/proj.tar")
+dst.parent.mkdir(parents=True, exist_ok=True)
+files = {
+    "a.c": "int b(void);\nint main(void){return b();}\n",
+    "b.c": "int b(void){return 9;}\n",
+    "Makefile": "app: a.o b.o\n\tcc -o app a.o b.o\na.o: a.c\n\tcc -c a.c\nb.o: b.c\n\tcc -c b.c\nclean:\n\trm -f app a.o b.o\n",
+    "probe.sh": """echo alpha > in.txt
+vim -Nu NONE -c 'wq out.txt' in.txt
+echo VIM=$?
+cmp in.txt out.txt
+echo CMP=$?
+od -An -tx1 out.txt
+echo 'int main(void){return 7;}' > good.c
+gcc -o good good.c
+echo GCC=$?
+./good
+echo RUN_GCC=$?
+echo 'int main(void){return ; + ;}' > bad.c
+gcc -o bad bad.c 2>err
+echo BAD=$?
+cat err
+test -s err && test ! -e bad && echo NO_BAD_BINARY
+mkdir proj && mv a.c b.c Makefile proj/ && cd proj || exit 1
+make
+echo FULL=$?
+./app
+echo RUN=$?
+sleep 1
+echo 'int b(void){return 11;}' > b.c
+make
+echo INC=$?
+./app
+echo RUN_INC=$?
+make clean
+echo CLEAN=$?
+ls
+test ! -e app && test ! -e a.o && test ! -e b.o && echo NO_ARTIFACTS
+make
+echo REBUILD=$?
+./app
+echo RUN_REBUILD=$?
+stat -c '%n %Y %y' b.o b.c
+touch b.c
+stat -c '%n %Y %y' b.o b.c
+make -n
+echo DRY=$?
+""",
+}
+with tarfile.open(dst, "w", format=tarfile.USTAR_FORMAT) as archive:
+    for name, data in files.items():
+        entry = tarfile.TarInfo(name)
+        entry.size = len(data.encode())
+        archive.addfile(entry, io.BytesIO(data.encode()))
+with dst.open("ab") as f:
+    f.write(b"\0" * (-f.tell() % 4096))
+PY
+sha256sum target/riscv64gc-unknown-none-elf/release/focos-kernel ../work/pr-1212/proj.tar
+
+MSYS_NO_PATHCONV=1 qemu-system-riscv64 -machine virt -bios default -m 1G -smp 1 \
+  -nographic -no-reboot -snapshot \
+  -append 'root=/dev/vda init=/bin/sh -- -c "mkdir -p /work && tar xf /dev/vdb -C /work && cd /work && sh probe.sh"' \
+  -drive file=../work/pr-1212/proj.tar,format=raw,if=none,id=extra,snapshot=on \
+  -device virtio-blk-device,drive=extra \
+  -drive file=../inputs/alpine-tools-rv64.img,format=raw,if=none,id=root,snapshot=on \
+  -device virtio-blk-device,drive=root \
+  -kernel target/riscv64gc-unknown-none-elf/release/focos-kernel
+```
+
+这组 virtio-mmio 设备按地址探测，后挂的工具盘为 `/dev/vda`，先挂的 tar 盘为 `/dev/vdb`。当前内核识别 `root=/dev/vda`，从 Ext4 根盘运行 `init=` 指定的程序。省略 `init=` 时优先运行盘上的 `/sbin/init`。`rdinit=` 用于内置 CPIO，写成 `root=/dev/vdb` 会走错启动路径。
+
+| 检查 | 串口结果 |
+|---|---|
+| Vim 批处理另存 | `VIM=0`、`CMP=0`，字节为 `61 6c 70 68 61 0a` |
+| GCC 编译、链接和运行 | `GCC=0`、`RUN_GCC=7` |
+| GCC 语法错误 | `BAD=1`，stderr 文件含 `expected expression`，`NO_BAD_BINARY` |
+| 全量 | 编译 a.c、b.c 并链接，`FULL=0`、`RUN=9` |
+| 改 b.c 后增量 | 仅 `cc -c b.c` 和 `cc -o app a.o b.o`，`INC=0`、`RUN_INC=11` |
+| 清理 | `CLEAN=0`、`NO_ARTIFACTS`，只剩 Makefile、a.c、b.c |
+| 清理后重建 | 两个源文件都重新编译，`REBUILD=0`、`RUN_REBUILD=11` |
+
+### 时间戳与串口输入
+
+再用同一工具盘分别启动两次。下列 Bash 函数只挂根盘，每次均丢弃写入。
+
+```bash
+probe() {
+  MSYS_NO_PATHCONV=1 qemu-system-riscv64 -machine virt -bios default -m 1G -smp 1 \
+    -display none -serial stdio -monitor none -no-reboot -snapshot \
+    -drive file=../inputs/alpine-tools-rv64.img,format=raw,if=none,id=root,snapshot=on \
+    -device virtio-blk-device,drive=root \
+    -kernel target/riscv64gc-unknown-none-elf/release/focos-kernel \
+    -append "root=/dev/vda init=/bin/sh cwd=/root -- -c \"$1\""
+}
+probe "echo 'b.o: b.c' > Makefile; echo 'b.o: ; echo WOULD_REBUILD' >> Makefile; touch b.o; echo changed > b.c; stat -c '%n %Y %y' b.o b.c; make -n; echo SAME=\$?; sleep 1; touch b.c; stat -c '%n %Y %y' b.o b.c; make -n; echo LATER=\$?; stty -a; echo STTY=\$?"
+probe "export TERM=vt100; vim -Nu NONE -i NONE -n edit.txt; echo VIM_SERIAL=\$?; vim -Nu NONE -i NONE -n -c 'wq copy.txt' edit.txt; echo REOPEN=\$?; cmp edit.txt copy.txt; echo MATCH=\$?; od -An -tx1 copy.txt; echo DONE"
+```
+
+首次启动测得 `b.o` 与稍后写入的 `b.c` 都是 `1797045009.000000000`，`make -n` 判定目标已是最新。间隔一秒后 `touch b.c` 得到 `1797045010.000000000`，这次输出 `echo WOULD_REBUILD`。复测时先比较时间戳，若两次写入恰好跨秒则重跑。**同秒修改有漏编风险**，双盘用例刻意间隔一秒。
+
+第二次启动等 Vim 显示 `edit.txt`，从 QEMU 串口逐键输入 `iFOCOS-VIM`，按 Esc，等约 1.5 秒，再按两次大写 Z。本次用宿主按约 380 ms 间隔发送各字节。保存退出后第二个 Vim 重新打开文件并另存，`VIM_SERIAL=0`、`REOPEN=0`、`MATCH=0`，读回 `46 4f 43 4f 53 2d 56 49 4d 0a`。三次启动均有 `FocOS init exit=0` 和 `FOCOS_BOOT_OK`。本地原始串口在 `../work/pr-1212/{tools,stamp,vim-reopen}-5792dd6.log`。
 
 ## 未完成
 
-- vim 真实编辑、保存、重开（等 #80；之后要 `tcgetattr`/`tcsetattr`，也就是 termios，可能还有第二个失败点）。
-- gcc 编译链接与运行（同上，cc1 依赖 libmpfr/libisl/libgmp/libmpc）。
-- make 两文件全量/增量/clean（等编译器可用）。
-- VisionFive2 真板（依赖 #2/#3 与板上存储）。
+- Vim 仍提示输入和输出未被识别为终端，`stty -a` 返回 1 并报告 `Not a tty`。成批输入和 `:wq` 加回车的尝试超时。还需补终端 `termios` 和 `ioctl` 规格、实际终端验收与输入稳定性验证。
+- VisionFive2 物理存储上的编辑、编译、运行及增量重建仍待 #2、#3、#6 联调。
