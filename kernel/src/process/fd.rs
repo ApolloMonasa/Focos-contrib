@@ -109,6 +109,9 @@ pub(super) struct TimerFd {
     interval_ns: u64,
     expirations: u64,
     read_gen: u64,
+    cancel_on_set: bool,
+    canceled: bool,
+    wall_clock_gen: u64,
 }
 
 impl TimerFd {
@@ -121,6 +124,22 @@ impl TimerFd {
     }
 
     fn refresh(&mut self) {
+        if self.cancel_on_set {
+            let clock_gen = super::runtime::wall_clock_gen();
+            if clock_gen != self.wall_clock_gen {
+                self.wall_clock_gen = clock_gen;
+                let was_ready = self.expirations > 0 || self.canceled;
+                self.canceled = true;
+                self.expirations = 0;
+                if !was_ready {
+                    self.read_gen = self.read_gen.wrapping_add(1);
+                }
+                return;
+            }
+        }
+        if self.canceled {
+            return;
+        }
         let Some(dl) = self.deadline_ns else {
             return;
         };
@@ -143,10 +162,20 @@ impl TimerFd {
         }
     }
 
-    pub fn settime(&mut self, abstime: bool, value_ns: u64, interval_ns: u64) -> (u64, u64) {
+    pub fn settime(
+        &mut self,
+        abstime: bool,
+        cancel_on_set: bool,
+        value_ns: u64,
+        interval_ns: u64,
+    ) -> ((u64, u64), bool) {
         let old = self.gettime();
+        let was_canceled = self.canceled;
         self.expirations = 0;
+        self.canceled = false;
         self.interval_ns = interval_ns;
+        self.cancel_on_set = value_ns != 0 && self.clockid == 0 && abstime && cancel_on_set;
+        self.wall_clock_gen = super::runtime::wall_clock_gen();
         if value_ns == 0 {
             self.deadline_ns = None;
         } else {
@@ -157,7 +186,7 @@ impl TimerFd {
             };
             self.deadline_ns = Some(dl);
         }
-        old
+        (old, was_canceled)
     }
 
     pub fn gettime(&mut self) -> (u64, u64) {
@@ -170,7 +199,7 @@ impl TimerFd {
 
     fn deadline_ticks(&mut self) -> Option<u64> {
         self.refresh();
-        if self.expirations > 0 {
+        if self.canceled || self.expirations > 0 {
             return Some(crate::hal::read_time());
         }
         self.next_future_deadline_ticks_refreshed()
@@ -179,7 +208,7 @@ impl TimerFd {
     /// 返回下一次未来到期时刻（用于已消费边沿的 `EPOLLET` 监听；已可读时不再唤醒）。
     fn next_future_deadline_ticks(&mut self) -> Option<u64> {
         self.refresh();
-        if self.expirations > 0 {
+        if self.canceled || self.expirations > 0 {
             return None;
         }
         self.next_future_deadline_ticks_refreshed()
@@ -538,6 +567,14 @@ impl Epoll {
         Ok(out)
     }
 
+    pub fn find_target_ptr(&self, tfd: usize, toff: usize) -> Option<usize> {
+        self.entries
+            .iter()
+            .filter(|&(&(_, fd), entry)| fd == tfd && entry.target.strong_count() > 0)
+            .nth(toff)
+            .map(|(&(ptr, _), _)| ptr)
+    }
+
     pub fn has_ready(&self, depth: usize, sig: (u64, u64)) -> bool {
         if depth >= EPOLL_MAX_DEPTH {
             return false;
@@ -785,6 +822,7 @@ impl OpenFile {
     pub fn socket(&self) -> Result<&Rc<crate::net::Socket>> {
         match &self.kind {
             Kind::Socket { socket, .. } => Ok(socket),
+            Kind::PathOnly(_) | Kind::NonVfsPath(_) => Err(EBADF),
             _ => Err(ENOTSOCK),
         }
     }
@@ -1147,7 +1185,11 @@ impl OpenFile {
             Kind::TimerFd(tf) => {
                 let mut t = tf.borrow_mut();
                 t.refresh();
-                if t.expirations > 0 { read } else { 0 }
+                if t.canceled || t.expirations > 0 {
+                    read
+                } else {
+                    0
+                }
             }
             Kind::SignalFd(sfd) => {
                 if sig.0 & sfd.borrow().mask != 0 {
@@ -1329,7 +1371,7 @@ impl OpenFile {
             Kind::TimerFd(tf) => {
                 let mut t = tf.borrow_mut();
                 t.refresh();
-                t.expirations > 0
+                t.canceled || t.expirations > 0
             }
             _ => true,
         }
@@ -1405,6 +1447,10 @@ impl OpenFile {
                 }
                 let mut t = tf.borrow_mut();
                 t.refresh();
+                if t.canceled {
+                    t.canceled = false;
+                    return Err(ECANCELED);
+                }
                 if t.expirations == 0 {
                     return Err(EAGAIN);
                 }
@@ -1599,6 +1645,9 @@ impl Fds {
             table: Rc::new(RefCell::new(self.table.borrow().clone())),
             nofile: Rc::new(Cell::new(self.nofile.get())),
         }
+    }
+    pub fn table_ptr(&self) -> usize {
+        Rc::as_ptr(&self.table) as usize
     }
     pub fn nofile_limit(&self) -> &Cell<[usize; 2]> {
         &self.nofile
@@ -1836,6 +1885,9 @@ impl Fds {
             interval_ns: 0,
             expirations: 0,
             read_gen: 0,
+            cancel_on_set: false,
+            canceled: false,
+            wall_clock_gen: super::runtime::wall_clock_gen(),
         }));
         self.add(
             OpenFile::new(Kind::TimerFd(tf), 0o600, 2 | (flags & NONBLOCK)),

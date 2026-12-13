@@ -45,7 +45,7 @@ impl Info {
             value,
         }
     }
-    pub fn child(pid: usize, uid: u32, status: i32) -> Self {
+    pub fn child(sig: usize, pid: usize, uid: u32, status: i32) -> Self {
         let (code, value) = if status == 0xffff {
             (6, 18) // CLD_CONTINUED, SIGCONT
         } else if status & 0xff == 0x7f {
@@ -56,7 +56,7 @@ impl Info {
             (2, status & 0x7f)
         };
         Self {
-            sig: super::SIGCHLD,
+            sig,
             code,
             sender: pid,
             uid,

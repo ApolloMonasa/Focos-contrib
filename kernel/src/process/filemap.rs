@@ -2,7 +2,7 @@
 use super::error::*;
 use crate::fs::{FsError, OpenFileDescription, OpenFlags};
 use crate::mm::{self, FrameTracker, PAGE_SIZE};
-use alloc::{collections::BTreeMap, rc::Rc, sync::Arc};
+use alloc::{collections::BTreeMap, rc::Rc, sync::Arc, vec::Vec};
 use core::cell::{Cell, RefCell};
 
 type Identity = (usize, u64);
@@ -231,17 +231,71 @@ impl FileMappings {
     }
 
     pub fn reap(&self) -> Result<()> {
+        if self.pages.borrow().is_empty() {
+            return Ok(());
+        }
         let mut result = Ok(());
-        self.pages.borrow_mut().retain(|_, p| {
+        let mut failed_keys: Vec<Key> = Vec::new();
+        let mut failed_keys_complete = true;
+        let mut pages = self.pages.borrow_mut();
+        pages.retain(|&key, p| {
             if Rc::strong_count(p) > 1 {
                 return true;
             }
             if let Err(e) = p.flush() {
                 result = Err(e);
+                if failed_keys.try_reserve(1).is_ok() {
+                    failed_keys.push(key);
+                } else {
+                    failed_keys_complete = false;
+                }
                 return true;
             }
             false
         });
+        if !failed_keys.is_empty() {
+            // 仅当无任何用户映射与 fd，且文件已明确 unlink（nlink == 0）或属于已卸载的易失 TmpFs 时，
+            // 才安全释放失败脏页；元数据查询出错、堆余量不足或仍挂载存活文件均保守保留供重试。
+            const TMPFS_MAGIC: u64 = 0x0102_1994;
+            let mut ofd_refs: Vec<(usize, usize, bool)> = Vec::new();
+            for p in pages.values() {
+                let ptr = Arc::as_ptr(&p.state.borrow().file) as usize;
+                let mapped = Rc::strong_count(p) > 1;
+                if let Some(entry) = ofd_refs.iter_mut().find(|e| e.0 == ptr) {
+                    entry.1 += 1;
+                    entry.2 |= mapped;
+                } else {
+                    if ofd_refs.try_reserve(1).is_err() {
+                        return result;
+                    }
+                    ofd_refs.push((ptr, 1, mapped));
+                }
+            }
+            let mut any_live_failure = !failed_keys_complete;
+            for key in failed_keys {
+                let drop_orphan = pages.get(&key).is_some_and(|p| {
+                    let st = p.state.borrow();
+                    let ptr = Arc::as_ptr(&st.file) as usize;
+                    let (held_here, any_mapped) = ofd_refs
+                        .iter()
+                        .find(|e| e.0 == ptr)
+                        .map_or((0, true), |e| (e.1, e.2));
+                    let no_user_fd = !any_mapped && Arc::strong_count(&st.file) <= held_here;
+                    let unlinked = st.file.stat().is_ok_and(|m| m.nlink == 0);
+                    let unmounted_tmpfs = !st.file.is_mounted()
+                        && st.file.stats().is_ok_and(|s| s.magic == TMPFS_MAGIC);
+                    no_user_fd && (unlinked || unmounted_tmpfs)
+                });
+                if drop_orphan {
+                    pages.remove(&key);
+                } else {
+                    any_live_failure = true;
+                }
+            }
+            if !any_live_failure {
+                result = Ok(());
+            }
+        }
         result
     }
 }

@@ -62,6 +62,20 @@ fn elf_page_flags(elf: &Headers, page: u64, flags: Flags) -> Result<Flags> {
     Ok(page_flags)
 }
 
+/// 为不可失败的 `BTreeMap` 节点与 `Rc` 元数据保留安全堆裕度，防止高压 `fork`/`brk`/`mmap` 耗尽 32 MiB 内核堆触发 panic。
+const HEAP_RESERVE_BYTES: usize = 2 * 1024 * 1024;
+const HEAP_BYTES_PER_PAGE: usize = 256;
+
+fn ensure_heap_budget(extra_pages: usize) -> Result<()> {
+    let need = extra_pages
+        .saturating_mul(HEAP_BYTES_PER_PAGE)
+        .saturating_add(HEAP_RESERVE_BYTES);
+    if mm::available_heap_bytes() < need {
+        return Err(ENOMEM);
+    }
+    Ok(())
+}
+
 static NEXT_SHARED_ANON_ID: AtomicU64 = AtomicU64::new(1);
 
 fn next_shared_anon_id() -> u64 {
@@ -207,6 +221,7 @@ pub struct Memory {
     locked_bytes: Arc<AtomicU64>,
     def_locked: bool,
     def_lock_onfault: bool,
+    membarrier_state: Cell<u32>,
     shm_attachments: Vec<ShmAttachment>,
     detached_shm: Vec<i32>,
 }
@@ -223,6 +238,7 @@ impl Memory {
             locked_bytes: Arc::new(AtomicU64::new(0)),
             def_locked: false,
             def_lock_onfault: false,
+            membarrier_state: Cell::new(0),
             table: RefCell::new(PageTable::new_user(mm::kernel_root_ppn()).ok_or(ENOMEM)?),
             pages: RefCell::new(BTreeMap::new()),
             lazy_anon: RefCell::new(Vec::new()),
@@ -245,6 +261,14 @@ impl Memory {
 
     pub fn set_privileged(&self, privileged: bool) {
         self.privileged.set(privileged);
+    }
+
+    pub fn membarrier_state(&self) -> u32 {
+        self.membarrier_state.get()
+    }
+
+    pub fn register_membarrier(&self, bit: u32) {
+        self.membarrier_state.set(self.membarrier_state.get() | bit);
     }
 
     fn rlimit_cur(&self, res: usize) -> usize {
@@ -738,6 +762,7 @@ impl Memory {
             .borrow_mut()
             .try_reserve(1)
             .map_err(|_| ENOMEM)?;
+        ensure_heap_budget(1)?;
         let frame = PageFrame::zeroed()?;
         if !self
             .table
@@ -784,6 +809,7 @@ impl Memory {
         {
             return Err(EINVAL);
         }
+        ensure_heap_budget(1)?;
         let pte_flags = if flags.is_empty() { Flags::R } else { flags };
         if !self
             .table
@@ -812,9 +838,12 @@ impl Memory {
     }
 
     pub fn fork(&self) -> Result<Self> {
+        let page_count = self.pages.borrow().len();
+        ensure_heap_budget(page_count)?;
         let mut new = Self::empty()?;
         new.heap_base = self.heap_base;
         new.brk = self.brk;
+        new.membarrier_state.set(self.membarrier_state.get());
         new.stack_limit = Rc::new(Cell::new(self.stack_limit.get()));
         new.shm_attachments = self.shm_attachments.clone();
         let anon = self.lazy_anon.borrow();
@@ -1612,9 +1641,11 @@ impl Memory {
         }
         let first = range.start / PAGE_SIZE;
         let end = range.end.div_ceil(PAGE_SIZE);
-        if end - first > mm::available_frames() {
+        let count = end - first;
+        if count > mm::available_frames() {
             return Err(ENOMEM);
         }
+        ensure_heap_budget(count)?;
         for n in first..end {
             if let Err(e) = self.insert(VirtPageNum(n), flags) {
                 self.release(first * PAGE_SIZE..n * PAGE_SIZE);
@@ -1842,20 +1873,30 @@ impl Memory {
     ) -> Result<usize> {
         use super::abi::*;
         let [hint, len, prot, options, _, offset] = args;
-        let shared = options & MAP_TYPE == MAP_SHARED;
-        if (!shared && options & MAP_TYPE != MAP_PRIVATE)
-            || options
-                & !(MAP_TYPE
-                    | MAP_FIXED
-                    | MAP_FIXED_NOREPLACE
-                    | MAP_DENYWRITE
-                    | MAP_ANONYMOUS
-                    | MAP_STACK
-                    | MAP_NORESERVE)
-                != 0
-        {
-            return Err(EOPNOTSUPP);
-        }
+        let map_type = options & MAP_TYPE;
+        let known_flags = MAP_TYPE
+            | MAP_FIXED
+            | MAP_FIXED_NOREPLACE
+            | MAP_DENYWRITE
+            | MAP_EXECUTABLE
+            | MAP_ANONYMOUS
+            | MAP_GROWSDOWN
+            | MAP_LOCKED
+            | MAP_POPULATE
+            | MAP_NONBLOCK
+            | MAP_STACK
+            | MAP_NORESERVE;
+        let shared = match map_type {
+            MAP_SHARED => true,
+            MAP_PRIVATE => false,
+            MAP_SHARED_VALIDATE => {
+                if options & !known_flags != 0 {
+                    return Err(EOPNOTSUPP);
+                }
+                true
+            }
+            _ => return Err(EINVAL),
+        };
         let (range, flags) = self.mapping_range(hint, len, prot, options)?;
         let (size, may_write) = if let Some(f) = file {
             if !offset.is_multiple_of(PAGE_SIZE)
@@ -1887,15 +1928,25 @@ impl Memory {
                 return Err(ENOMEM);
             }
         }
-        if self.def_locked && !privileged {
+        let map_locked = options & MAP_LOCKED != 0;
+        let locked = self.def_locked || map_locked;
+        if locked && !privileged {
+            let limit = self.rlimit_cur(RLIMIT_MEMLOCK);
+            if map_locked && limit == 0 {
+                return Err(EPERM);
+            }
             let next_locked = self.locked_bytes_usize() - replaced.2 + range.len();
-            if next_locked > self.rlimit_cur(RLIMIT_MEMLOCK) {
+            if next_locked > limit {
                 return Err(EAGAIN);
             }
         }
         let start = range.start;
+        let populate = options & MAP_POPULATE != 0 && options & MAP_NONBLOCK == 0;
+        let eager = self.eager_lock(self.def_locked, flags)
+            || (map_locked && !flags.is_empty())
+            || (populate && !flags.is_empty());
         // 私有匿名映射采用按需缺页分配：仅登记区间元数据，首次触碰时逐页分配零页。
-        if file.is_none() && !shared && !self.eager_lock(self.def_locked, flags) {
+        if file.is_none() && !shared && !eager {
             self.lazy_anon
                 .get_mut()
                 .try_reserve(2)
@@ -1906,7 +1957,7 @@ impl Memory {
             self.insert_anon_area_reserved(AnonArea {
                 range: range.clone(),
                 flags,
-                locked: self.def_locked,
+                locked,
                 is_stack: false,
             });
             self.apply_accounting_delta((0, 0, 0), self.range_accounting(range));
@@ -1916,6 +1967,7 @@ impl Memory {
         if count > mm::available_frames() && file.is_none() {
             return Err(ENOMEM);
         }
+        ensure_heap_budget(count.saturating_mul(if file.is_some() { 2 } else { 1 }))?;
         let mut staged = Vec::new();
         staged.try_reserve_exact(count).map_err(|_| ENOMEM)?;
         self.lazy_anon
@@ -1951,7 +2003,7 @@ impl Memory {
                     frame,
                     text_reloc: false,
                     relocation_pending: false,
-                    locked: self.def_locked,
+                    locked,
                     is_stack: false,
                 },
             ));
@@ -2258,7 +2310,8 @@ impl Memory {
             .get_mut()
             .try_reserve(1)
             .map_err(|_| ENOMEM)?;
-        self.sync_range(addr, len, true)?;
+        // 对齐 Linux munmap(2)：先尽力写回脏页，即使底层遇到 ENOSPC/EIO 也必须释放 VMA 与页表。
+        let _ = self.sync_range(addr, len, true);
         self.release(addr..end);
         self.prune_range(addr..end);
         Ok(())
@@ -2385,6 +2438,13 @@ impl Memory {
             }
         };
         frames.try_reserve_exact(count).map_err(|_| ENOMEM)?;
+        ensure_heap_budget(
+            count.saturating_mul(if matches!(kind, TailKind::SharedFile { .. }) {
+                2
+            } else {
+                1
+            }),
+        )?;
         for (idx, addr) in tail.range.clone().step_by(PAGE_SIZE).enumerate() {
             let frame = match &kind {
                 TailKind::Private { .. } => PageFrame::zeroed()?,
