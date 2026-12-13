@@ -16,6 +16,7 @@ pub(super) struct Info {
     pub sig: usize,
     code: i32,
     sender: usize,
+    uid: u32,
     timer_id: Option<i32>,
     overrun: i32,
     value: usize,
@@ -27,6 +28,7 @@ impl Info {
             sig,
             code: 128,
             sender: 0,
+            uid: 0,
             timer_id: None,
             overrun: 0,
             value: 0,
@@ -37,12 +39,13 @@ impl Info {
             sig,
             code: -2, // SI_TIMER
             sender: timer_id as usize,
+            uid: 0,
             timer_id: Some(timer_id),
             overrun,
             value,
         }
     }
-    pub fn child(pid: usize, status: i32) -> Self {
+    pub fn child(pid: usize, uid: u32, status: i32) -> Self {
         let (code, value) = if status == 0xffff {
             (6, 18) // CLD_CONTINUED, SIGCONT
         } else if status & 0xff == 0x7f {
@@ -56,6 +59,7 @@ impl Info {
             sig: super::SIGCHLD,
             code,
             sender: pid,
+            uid,
             timer_id: None,
             overrun: 0,
             value: value as usize,
@@ -66,10 +70,36 @@ impl Info {
             sig,
             code: 1,
             sender: 0,
+            uid: 0,
             timer_id: None,
             overrun: 0,
             value: address,
         }
+    }
+    pub fn to_signalfd_siginfo(self) -> abi::SignalfdSiginfo {
+        let mut out = abi::SignalfdSiginfo {
+            ssi_signo: self.sig as u32,
+            ssi_code: self.code,
+            ..Default::default()
+        };
+        if let Some(tid) = self.timer_id {
+            out.ssi_tid = tid as u32;
+            out.ssi_overrun = self.overrun as u32;
+            out.ssi_int = self.value as i32;
+            out.ssi_ptr = self.value as u64;
+        } else if matches!(self.sig, 4 | 5 | 7 | 8 | 11) && self.code > 0 {
+            out.ssi_addr = self.value as u64;
+        } else if self.sig == super::SIGCHLD {
+            out.ssi_pid = self.sender as u32;
+            out.ssi_uid = self.uid;
+            out.ssi_status = self.value as i32;
+        } else {
+            out.ssi_pid = self.sender as u32;
+            out.ssi_uid = self.uid;
+            out.ssi_int = self.value as i32;
+            out.ssi_ptr = self.value as u64;
+        }
+        out
     }
     fn encode(self) -> [u8; 128] {
         let mut buf = [0; 128];
@@ -84,6 +114,7 @@ impl Info {
             buf[16..24].copy_from_slice(&self.value.to_le_bytes());
         } else {
             buf[16..20].copy_from_slice(&(self.sender as i32).to_le_bytes());
+            buf[20..24].copy_from_slice(&self.uid.to_le_bytes());
             buf[24..32].copy_from_slice(&self.value.to_le_bytes());
         }
         buf
@@ -96,6 +127,7 @@ pub(super) struct Signals {
     realtime: VecDeque<Info>,
     timers: VecDeque<Info>,
     bits: u64,
+    generation: u64,
 }
 impl Signals {
     fn mask(&self) -> u64 {
@@ -138,6 +170,7 @@ impl Signals {
             self.realtime.push_back(info);
         }
         self.bits |= bit(info.sig);
+        self.generation = self.generation.wrapping_add(1);
         Ok(true)
     }
     fn pop(&mut self, sig: usize) -> Option<Info> {
@@ -157,6 +190,9 @@ impl Signals {
             || self.timers.iter().any(|i| i.sig == sig);
         if !has_more {
             self.bits &= !bit(sig);
+        }
+        if result.is_some() {
+            self.generation = self.generation.wrapping_add(1);
         }
         result
     }
@@ -329,6 +365,7 @@ pub(super) struct GroupSignals {
     pub stopped: bool,
     pub wait_status: Option<i32>,
     pub parent_notice: Option<i32>,
+    pub is_child_subreaper: bool,
 }
 
 impl GroupSignals {
@@ -470,6 +507,14 @@ impl Task {
         self.pending.mask()
             | self.group_signals.borrow().pending.mask()
             | self.claimed.map_or(0, |s| bit(s.sig))
+    }
+    pub(super) fn signal_poll_state(&self) -> (u64, u64) {
+        (
+            self.pending_mask(),
+            self.pending
+                .generation
+                .wrapping_add(self.group_signals.borrow().pending.generation),
+        )
     }
     pub(super) fn claim_interrupt(&mut self) {
         if self.claimed.is_none()
@@ -724,6 +769,7 @@ impl Task {
             | Wait::SocketWrite(_)
             | Wait::PipeWrite(_)
             | Wait::FileLock { .. }
+            | Wait::Flock { .. }
                 if restart =>
             {
                 return;
@@ -979,6 +1025,7 @@ impl Scheduler {
             sig: sig as usize,
             code,
             sender,
+            uid: task.creds.uid,
             timer_id: None,
             overrun: 0,
             value,

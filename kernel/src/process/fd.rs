@@ -23,9 +23,11 @@ const EPOLLET: u32 = 1 << 31;
 const EPOLL_MAX_NESTS: usize = 5;
 const EPOLL_MAX_DEPTH: usize = 8;
 static NEXT_PIPE: AtomicU64 = AtomicU64::new(1);
+static NEXT_OFD: AtomicU64 = AtomicU64::new(1);
 
 pub const CLOEXEC: usize = 0x80000;
 pub const NONBLOCK: usize = 0x800;
+pub const DIRECT: usize = 0x4000;
 pub(super) const O_PATH: usize = 0x200000;
 pub(super) const FD_LIMIT: usize = 1024;
 pub const PIPE_BUF: usize = 4096;
@@ -34,12 +36,62 @@ pub const PIPE_MAX_SZ: usize = 1024 * 1024;
 struct Pipe {
     ino: u64,
     bytes: VecDeque<u8>,
+    /// 按写入时刻记录的分块边界 `(len, is_packet)`，总长度始终等于 `bytes.len()`。
+    chunks: VecDeque<(usize, bool)>,
     capacity: usize,
     readers: usize,
     writers: usize,
     read_gen: u64,
     write_gen: u64,
     hup_err_gen: u64,
+}
+
+impl Pipe {
+    fn push_chunk(&mut self, len: usize, packet: bool) {
+        if len == 0 {
+            return;
+        }
+        if !packet && let Some((back_len, false)) = self.chunks.back_mut() {
+            *back_len += len;
+        } else {
+            self.chunks.push_back((len, packet));
+        }
+    }
+
+    fn next_read_limit(&self) -> usize {
+        match self.chunks.front() {
+            Some(&(len, true)) => len.min(self.bytes.len()),
+            Some(&(_, false)) => self
+                .chunks
+                .iter()
+                .take_while(|&&(_, pkt)| !pkt)
+                .map(|&(len, _)| len)
+                .sum::<usize>()
+                .min(self.bytes.len()),
+            None => self.bytes.len(),
+        }
+    }
+
+    fn consume_chunk_bytes(&mut self, mut n: usize) {
+        while n > 0 {
+            let Some((front_len, _)) = self.chunks.front_mut() else {
+                break;
+            };
+            if *front_len <= n {
+                n -= *front_len;
+                self.chunks.pop_front();
+            } else {
+                *front_len -= n;
+                break;
+            }
+        }
+    }
+}
+
+pub(super) struct SignalFd {
+    ino: u64,
+    pub mask: u64,
+    pub mask_gen: u64,
 }
 
 struct EventFd {
@@ -291,9 +343,10 @@ impl Epoll {
         op: usize,
         fd: usize,
         target: &Rc<OpenFile>,
-        events: u32,
-        data: u64,
+        ev: (u32, u64),
+        sig: (u64, u64),
     ) -> Result<()> {
+        let (events, data) = ev;
         if Rc::ptr_eq(self_file, target) {
             return Err(EINVAL);
         }
@@ -321,7 +374,7 @@ impl Epoll {
                     drop(sub_ref);
                     sub.borrow_mut().parents.push(Rc::downgrade(self_file));
                 }
-                let (base_read_gen, base_write_gen) = target.epoll_event_gens_depth(1);
+                let (base_read_gen, base_write_gen) = target.epoll_event_gens_depth(1, sig);
                 let base_hup_err_gen = target.epoll_hup_err_gen();
                 self.entries.insert(
                     key,
@@ -339,7 +392,7 @@ impl Epoll {
                         disabled: false,
                     },
                 );
-                if target.poll_events_depth((events & 0x7fff) as i16, 1) != 0 {
+                if target.poll_events_depth((events & 0x7fff) as i16, 1, sig) != 0 {
                     self.notify_gen = self.notify_gen.wrapping_add(1);
                 }
                 Ok(())
@@ -347,7 +400,7 @@ impl Epoll {
             EPOLL_CTL_DEL => {
                 let entry = self.entries.remove(&key).ok_or(ENOENT)?;
                 if !entry.disabled {
-                    let (rg, wg) = target.epoll_event_gens_depth(1);
+                    let (rg, wg) = target.epoll_event_gens_depth(1, sig);
                     let hg = target.epoll_hup_err_gen();
                     self.retired_gen = self.retired_gen.wrapping_add(EpollEntry::gen_contribution(
                         entry.events,
@@ -373,7 +426,7 @@ impl Epoll {
             }
             EPOLL_CTL_MOD => {
                 let entry = self.entries.get_mut(&key).ok_or(ENOENT)?;
-                let (rg, wg) = target.epoll_event_gens_depth(1);
+                let (rg, wg) = target.epoll_event_gens_depth(1, sig);
                 let hg = target.epoll_hup_err_gen();
                 if !entry.disabled {
                     self.retired_gen = self.retired_gen.wrapping_add(EpollEntry::gen_contribution(
@@ -396,7 +449,7 @@ impl Epoll {
                 entry.base_hup_err_gen = hg;
                 entry.last_contrib.set(0);
                 entry.disabled = false;
-                if target.poll_events_depth((events & 0x7fff) as i16, 1) != 0 {
+                if target.poll_events_depth((events & 0x7fff) as i16, 1, sig) != 0 {
                     self.notify_gen = self.notify_gen.wrapping_add(1);
                 }
                 Ok(())
@@ -409,6 +462,7 @@ impl Epoll {
         &mut self,
         maxevents: usize,
         depth: usize,
+        sig: (u64, u64),
         check_writable: impl FnOnce(usize) -> Result<()>,
     ) -> Result<Vec<super::abi::EpollEvent>> {
         let mut out = Vec::new();
@@ -439,8 +493,8 @@ impl Epoll {
                 continue;
             };
             let req = (entry.events & 0x7fff) as i16;
-            let ready = target.poll_events_depth(req, depth + 1);
-            let (read_gen, write_gen) = target.epoll_event_gens_depth(depth + 1);
+            let ready = target.poll_events_depth(req, depth + 1, sig);
+            let (read_gen, write_gen) = target.epoll_event_gens_depth(depth + 1, sig);
             let hup_err_gen = target.epoll_hup_err_gen();
             let deliver = if entry.events & EPOLLET != 0 {
                 entry.et_deliver(ready, read_gen, write_gen)
@@ -484,7 +538,7 @@ impl Epoll {
         Ok(out)
     }
 
-    pub fn has_ready(&self, depth: usize) -> bool {
+    pub fn has_ready(&self, depth: usize, sig: (u64, u64)) -> bool {
         if depth >= EPOLL_MAX_DEPTH {
             return false;
         }
@@ -496,9 +550,9 @@ impl Epoll {
                 continue;
             };
             let req = (entry.events & 0x7fff) as i16;
-            let ready = target.poll_events_depth(req, depth + 1);
+            let ready = target.poll_events_depth(req, depth + 1, sig);
             if entry.events & EPOLLET != 0 {
-                let (read_gen, write_gen) = target.epoll_event_gens_depth(depth + 1);
+                let (read_gen, write_gen) = target.epoll_event_gens_depth(depth + 1, sig);
                 if entry.et_deliver(ready, read_gen, write_gen) != 0 {
                     return true;
                 }
@@ -514,8 +568,8 @@ impl Epoll {
             return false;
         }
         let req = (entry.events & 0x7fff) as i16;
-        let ready = target.poll_events_depth(req, depth + 1);
-        let (read_gen, write_gen) = target.epoll_event_gens_depth(depth + 1);
+        let ready = target.poll_events_depth(req, depth + 1, (0, 0));
+        let (read_gen, write_gen) = target.epoll_event_gens_depth(depth + 1, (0, 0));
         ready != 0 && entry.et_deliver(ready, read_gen, write_gen) == 0
     }
 
@@ -577,7 +631,7 @@ impl Epoll {
             .min()
     }
 
-    fn aggregate_event_gens(&self, depth: usize) -> (u64, u64) {
+    fn aggregate_event_gens(&self, depth: usize, sig: (u64, u64)) -> (u64, u64) {
         if depth >= EPOLL_MAX_DEPTH {
             return (0, 0);
         }
@@ -591,7 +645,7 @@ impl Epoll {
                 continue;
             }
             let contrib = if let Some(target) = entry.target.upgrade() {
-                let (rg, wg) = target.epoll_event_gens_depth(depth + 1);
+                let (rg, wg) = target.epoll_event_gens_depth(depth + 1, sig);
                 let hg = target.epoll_hup_err_gen();
                 let c = EpollEntry::gen_contribution(
                     entry.events,
@@ -626,6 +680,7 @@ enum NonVfsObj {
     },
     TimerFd(Rc<RefCell<TimerFd>>),
     Epoll(Rc<RefCell<Epoll>>),
+    SignalFd(Rc<RefCell<SignalFd>>),
 }
 
 enum Kind {
@@ -645,16 +700,22 @@ enum Kind {
     EventFd(Rc<RefCell<EventFd>>),
     TimerFd(Rc<RefCell<TimerFd>>),
     Epoll(Rc<RefCell<Epoll>>),
+    SignalFd(Rc<RefCell<SignalFd>>),
 }
 
 pub struct OpenFile {
+    ofd_id: u64,
     kind: Kind,
     mode: u16,
     flags: Cell<usize>,
+    flock: RefCell<Option<(Rc<super::files::FlockTable>, super::files::FlockKey)>>,
 }
 
 impl Drop for OpenFile {
     fn drop(&mut self) {
+        if let Some((table, key)) = self.flock.borrow_mut().take() {
+            table.unlock(key, self.ofd_id);
+        }
         match &self.kind {
             Kind::ReadPipe(p) => {
                 let mut p = p.borrow_mut();
@@ -702,7 +763,8 @@ impl OpenFile {
             Kind::ReadPipe(_)
             | Kind::SocketPair { .. }
             | Kind::Socket { .. }
-            | Kind::TimerFd(_) => true,
+            | Kind::TimerFd(_)
+            | Kind::SignalFd(_) => true,
             Kind::EventFd(_) => matches!(self.flags() & 3, 0 | 2),
             Kind::WritePipe(_) | Kind::PathOnly(_) | Kind::NonVfsPath(_) | Kind::Epoll(_) => false,
         }
@@ -716,6 +778,7 @@ impl OpenFile {
             | Kind::PathOnly(_)
             | Kind::NonVfsPath(_)
             | Kind::TimerFd(_)
+            | Kind::SignalFd(_)
             | Kind::Epoll(_) => false,
         }
     }
@@ -741,6 +804,7 @@ impl OpenFile {
             Kind::EventFd(_) => (self.can_read(), self.can_write()),
             Kind::NonVfsPath(NonVfsObj::EventFd { read, write, .. }) => (*read, *write),
             Kind::TimerFd(_) | Kind::NonVfsPath(NonVfsObj::TimerFd(_)) => (true, false),
+            Kind::SignalFd(_) | Kind::NonVfsPath(NonVfsObj::SignalFd(_)) => (true, false),
             Kind::Epoll(_) | Kind::NonVfsPath(NonVfsObj::Epoll(_)) => (false, false),
             Kind::Node(_) | Kind::PathOnly(_) => (self.can_read(), self.can_write()),
         }
@@ -785,6 +849,7 @@ impl OpenFile {
             },
             Kind::TimerFd(t) => NonVfsObj::TimerFd(t.clone()),
             Kind::Epoll(e) => NonVfsObj::Epoll(e.clone()),
+            Kind::SignalFd(s) => NonVfsObj::SignalFd(s.clone()),
             Kind::NonVfsPath(o) => o.clone(),
             Kind::Node(_) | Kind::PathOnly(_) => return Err(ENOENT),
         };
@@ -827,7 +892,10 @@ impl OpenFile {
                 }
                 Ok(Self::new(Kind::WritePipe(p), self.mode, keep))
             }
-            NonVfsObj::EventFd { .. } | NonVfsObj::TimerFd(_) | NonVfsObj::Epoll(_) => Err(EACCES),
+            NonVfsObj::EventFd { .. }
+            | NonVfsObj::TimerFd(_)
+            | NonVfsObj::Epoll(_)
+            | NonVfsObj::SignalFd(_) => Err(EACCES),
         }
     }
     pub fn is_eventfd(&self) -> bool {
@@ -836,10 +904,13 @@ impl OpenFile {
     pub fn is_timerfd(&self) -> bool {
         matches!(self.kind, Kind::TimerFd(_))
     }
+    pub fn is_signalfd(&self) -> bool {
+        matches!(self.kind, Kind::SignalFd(_))
+    }
     pub fn is_anon_fd(&self) -> bool {
         matches!(
             self.kind,
-            Kind::EventFd(_) | Kind::TimerFd(_) | Kind::Epoll(_)
+            Kind::EventFd(_) | Kind::TimerFd(_) | Kind::Epoll(_) | Kind::SignalFd(_)
         )
     }
     pub fn is_epoll_supported(&self) -> bool {
@@ -858,7 +929,8 @@ impl OpenFile {
             | Kind::Socket { .. }
             | Kind::EventFd(_)
             | Kind::TimerFd(_)
-            | Kind::Epoll(_) => true,
+            | Kind::Epoll(_)
+            | Kind::SignalFd(_) => true,
         }
     }
     pub fn check_io_request(&self, write: bool, len: usize) -> Result<()> {
@@ -876,6 +948,11 @@ impl OpenFile {
                     return Err(EINVAL);
                 }
             }
+            Kind::SignalFd(_) => {
+                if write || len < super::abi::SignalfdSiginfo::SIZE {
+                    return Err(EINVAL);
+                }
+            }
             Kind::Epoll(_) => return Err(EINVAL),
             Kind::PathOnly(_) | Kind::NonVfsPath(_) => return Err(EBADF),
             Kind::ReadPipe(_) if write => return Err(EBADF),
@@ -887,6 +964,12 @@ impl OpenFile {
     pub fn timerfd(&self) -> Result<&Rc<RefCell<TimerFd>>> {
         match &self.kind {
             Kind::TimerFd(t) => Ok(t),
+            _ => Err(EINVAL),
+        }
+    }
+    pub(super) fn signalfd(&self) -> Result<&Rc<RefCell<SignalFd>>> {
+        match &self.kind {
+            Kind::SignalFd(s) => Ok(s),
             _ => Err(EINVAL),
         }
     }
@@ -951,6 +1034,9 @@ impl OpenFile {
             Kind::Epoll(_) | Kind::NonVfsPath(NonVfsObj::Epoll(_)) => {
                 alloc::string::String::from("anon_inode:[eventpoll]")
             }
+            Kind::SignalFd(_) | Kind::NonVfsPath(NonVfsObj::SignalFd(_)) => {
+                alloc::string::String::from("anon_inode:[signalfd]")
+            }
         }
     }
     pub fn pipe_space(&self) -> Option<Result<usize>> {
@@ -978,7 +1064,7 @@ impl OpenFile {
         }
     }
 
-    fn epoll_event_gens_depth(&self, depth: usize) -> (u64, u64) {
+    fn epoll_event_gens_depth(&self, depth: usize, sig: (u64, u64)) -> (u64, u64) {
         if depth >= EPOLL_MAX_DEPTH {
             return (0, 0);
         }
@@ -999,15 +1085,16 @@ impl OpenFile {
                 t.refresh();
                 (t.read_gen, 0)
             }
-            Kind::Epoll(ep) => ep.borrow().aggregate_event_gens(depth),
+            Kind::SignalFd(sfd) => (sig.1.wrapping_add(sfd.borrow().mask_gen), 0),
+            Kind::Epoll(ep) => ep.borrow().aggregate_event_gens(depth, sig),
             _ => (0, 0),
         }
     }
 
-    pub fn poll_events(&self, requested: i16) -> i16 {
-        self.poll_events_depth(requested, 0)
+    pub fn poll_events(&self, requested: i16, sig: (u64, u64)) -> i16 {
+        self.poll_events_depth(requested, 0, sig)
     }
-    fn poll_events_depth(&self, requested: i16, depth: usize) -> i16 {
+    fn poll_events_depth(&self, requested: i16, depth: usize, sig: (u64, u64)) -> i16 {
         use super::poll::{ERR, HUP, IN, OUT, RDNORM, WRNORM};
         let (read, write) = (IN | RDNORM, OUT | WRNORM);
         let available = match &self.kind {
@@ -1062,8 +1149,15 @@ impl OpenFile {
                 t.refresh();
                 if t.expirations > 0 { read } else { 0 }
             }
+            Kind::SignalFd(sfd) => {
+                if sig.0 & sfd.borrow().mask != 0 {
+                    read
+                } else {
+                    0
+                }
+            }
             Kind::Epoll(ep) => {
-                if ep.borrow().has_ready(depth) {
+                if ep.borrow().has_ready(depth, sig) {
                     read
                 } else {
                     0
@@ -1075,24 +1169,61 @@ impl OpenFile {
     }
     fn new(kind: Kind, mode: u16, flags: usize) -> Rc<Self> {
         Rc::new(Self {
+            ofd_id: NEXT_OFD.fetch_add(1, Ordering::Relaxed),
             kind,
             mode,
             flags: Cell::new(flags),
+            flock: RefCell::new(None),
         })
+    }
+    pub fn ofd_id(&self) -> u64 {
+        self.ofd_id
+    }
+    pub(super) fn flock_key(&self) -> Result<super::files::FlockKey> {
+        use super::files::FlockKey;
+        match &self.kind {
+            Kind::PathOnly(_) | Kind::NonVfsPath(_) => Err(EBADF),
+            Kind::Node(f) => {
+                let (fs_key, ino) = f.identity();
+                Ok(FlockKey::Vfs(fs_key, ino))
+            }
+            Kind::ReadPipe(p) | Kind::WritePipe(p) => Ok(FlockKey::NonVfs(1, p.borrow().ino)),
+            Kind::SocketPair { rx, .. } => Ok(FlockKey::NonVfs(2, rx.borrow().ino)),
+            Kind::Socket { ino, .. } => Ok(FlockKey::NonVfs(3, *ino)),
+            Kind::EventFd(e) => Ok(FlockKey::NonVfs(4, e.borrow().ino)),
+            Kind::TimerFd(t) => Ok(FlockKey::NonVfs(5, t.borrow().ino)),
+            Kind::Epoll(e) => Ok(FlockKey::NonVfs(6, e.borrow().ino)),
+            Kind::SignalFd(s) => Ok(FlockKey::NonVfs(7, s.borrow().ino)),
+        }
+    }
+    pub(super) fn set_flock_owner(
+        &self,
+        owner: Option<(Rc<super::files::FlockTable>, super::files::FlockKey)>,
+    ) {
+        *self.flock.borrow_mut() = owner;
     }
     pub fn flags(&self) -> usize {
         self.flags.get()
     }
     pub fn set_flags(&self, flags: usize) {
-        self.flags
-            .set((self.flags.get() & !(NONBLOCK | APPEND)) | (flags & (NONBLOCK | APPEND)));
+        let mask = if self.is_pipe() {
+            NONBLOCK | APPEND | DIRECT
+        } else {
+            NONBLOCK | APPEND
+        };
+        self.flags.set((self.flags.get() & !mask) | (flags & mask));
     }
     pub fn pipe_read_len(&self) -> Option<usize> {
         let pipe = match &self.kind {
             Kind::ReadPipe(p) | Kind::SocketPair { rx: p, .. } => p,
             _ => return None,
         };
-        Some(pipe.borrow().bytes.len())
+        let p = pipe.borrow();
+        if matches!(self.kind, Kind::ReadPipe(_)) {
+            Some(p.next_read_limit())
+        } else {
+            Some(p.bytes.len())
+        }
     }
     pub fn is_pipe(&self) -> bool {
         matches!(self.kind, Kind::ReadPipe(_) | Kind::WritePipe(_))
@@ -1137,6 +1268,18 @@ impl OpenFile {
             out.bytes.push_back(b);
         }
         if n > 0 {
+            let mut rem = n;
+            for &(clen, is_pkt) in &src.chunks {
+                if rem == 0 {
+                    break;
+                }
+                let take = clen.min(rem);
+                out.push_chunk(take, is_pkt);
+                rem -= take;
+            }
+            if rem > 0 {
+                out.push_chunk(rem, false);
+            }
             out.read_gen = out.read_gen.wrapping_add(1);
         }
         Ok(n)
@@ -1169,6 +1312,7 @@ impl OpenFile {
         let mut p = pipe.borrow_mut();
         let n = count.min(p.bytes.len());
         p.bytes.drain(..n);
+        p.consume_chunk_bytes(n);
         if n > 0 {
             p.write_gen = p.write_gen.wrapping_add(1);
         }
@@ -1199,10 +1343,36 @@ impl OpenFile {
                 if p.bytes.is_empty() && p.writers > 0 && !dst.is_empty() {
                     return Err(EAGAIN);
                 }
-                let n = dst.len().min(p.bytes.len());
+                if dst.is_empty() {
+                    return Ok(0);
+                }
+                if matches!(self.kind, Kind::ReadPipe(_))
+                    && let Some(&(pkt, true)) = p.chunks.front()
+                {
+                    p.chunks.pop_front();
+                    let pkt = pkt.min(p.bytes.len());
+                    let n = dst.len().min(pkt);
+                    for (out, byte) in dst[..n].iter_mut().zip(p.bytes.drain(..n)) {
+                        *out = byte;
+                    }
+                    if pkt > n {
+                        p.bytes.drain(..(pkt - n));
+                    }
+                    if pkt > 0 {
+                        p.write_gen = p.write_gen.wrapping_add(1);
+                    }
+                    return Ok(n);
+                }
+                let limit = if matches!(self.kind, Kind::ReadPipe(_)) {
+                    p.next_read_limit()
+                } else {
+                    p.bytes.len()
+                };
+                let n = dst.len().min(limit);
                 for (out, byte) in dst[..n].iter_mut().zip(p.bytes.drain(..n)) {
                     *out = byte;
                 }
+                p.consume_chunk_bytes(n);
                 if n > 0 {
                     p.write_gen = p.write_gen.wrapping_add(1);
                 }
@@ -1247,10 +1417,13 @@ impl OpenFile {
         }
     }
     pub fn write(&self, data: &[u8]) -> Result<usize> {
+        self.write_with_append(data, false)
+    }
+    pub fn write_with_append(&self, data: &[u8], append: bool) -> Result<usize> {
         match &self.kind {
             Kind::Socket { socket, .. } => socket.write(data, None),
             Kind::Node(f) => f
-                .write_with_append(data, self.flags() & APPEND != 0)
+                .write_with_append(data, append || self.flags() & APPEND != 0)
                 .map_err(FsError::to_errno),
             Kind::WritePipe(p) | Kind::SocketPair { tx: p, .. } => {
                 let mut p = p.borrow_mut();
@@ -1263,6 +1436,9 @@ impl OpenFile {
                 }
                 p.bytes.extend(&data[..n]);
                 if n > 0 {
+                    let is_packet =
+                        matches!(self.kind, Kind::WritePipe(_)) && self.flags() & DIRECT != 0;
+                    p.push_chunk(n, is_packet);
                     p.read_gen = p.read_gen.wrapping_add(1);
                 }
                 Ok(n)
@@ -1287,7 +1463,7 @@ impl OpenFile {
                 e.read_gen = e.read_gen.wrapping_add(1);
                 Ok(8)
             }
-            Kind::TimerFd(_) | Kind::Epoll(_) => Err(EINVAL),
+            Kind::TimerFd(_) | Kind::Epoll(_) | Kind::SignalFd(_) => Err(EINVAL),
             _ => Err(EBADF),
         }
     }
@@ -1356,8 +1532,12 @@ impl OpenFile {
             Kind::EventFd(_)
             | Kind::TimerFd(_)
             | Kind::Epoll(_)
+            | Kind::SignalFd(_)
             | Kind::NonVfsPath(
-                NonVfsObj::EventFd { .. } | NonVfsObj::TimerFd(_) | NonVfsObj::Epoll(_),
+                NonVfsObj::EventFd { .. }
+                | NonVfsObj::TimerFd(_)
+                | NonVfsObj::Epoll(_)
+                | NonVfsObj::SignalFd(_),
             ) => Ok(FsStats::pseudo(0x0904_1934, 9, false)),
         }
     }
@@ -1384,6 +1564,9 @@ impl OpenFile {
             }
             Kind::Epoll(e) | Kind::NonVfsPath(NonVfsObj::Epoll(e)) => {
                 (9, e.borrow().ino, NodeKind::CharDevice)
+            }
+            Kind::SignalFd(s) | Kind::NonVfsPath(NonVfsObj::SignalFd(s)) => {
+                (9, s.borrow().ino, NodeKind::CharDevice)
             }
         };
         Ok(Metadata {
@@ -1680,8 +1863,24 @@ impl Fds {
         )
     }
 
+    pub fn signalfd(&mut self, mask: u64, flags: usize) -> Result<usize> {
+        if flags & !(NONBLOCK | CLOEXEC) != 0 {
+            return Err(EINVAL);
+        }
+        let sfd = Rc::new(RefCell::new(SignalFd {
+            ino: NEXT_PIPE.fetch_add(1, Ordering::Relaxed),
+            mask,
+            mask_gen: 0,
+        }));
+        self.add(
+            OpenFile::new(Kind::SignalFd(sfd), 0o600, 2 | (flags & NONBLOCK)),
+            0,
+            flags & CLOEXEC != 0,
+        )
+    }
+
     pub fn pipe(&mut self, flags: usize) -> Result<[i32; 2]> {
-        if flags & !(CLOEXEC | NONBLOCK) != 0 {
+        if flags & !(CLOEXEC | NONBLOCK | DIRECT) != 0 {
             return Err(EINVAL);
         }
         let mut bytes = VecDeque::new();
@@ -1689,6 +1888,7 @@ impl Fds {
         let shared = Rc::new(RefCell::new(Pipe {
             ino: NEXT_PIPE.fetch_add(1, Ordering::Relaxed),
             bytes,
+            chunks: VecDeque::new(),
             capacity: PIPE_BUF,
             readers: 1,
             writers: 1,
@@ -1696,13 +1896,14 @@ impl Fds {
             write_gen: 0,
             hup_err_gen: 0,
         }));
+        let st_flags = flags & (NONBLOCK | DIRECT);
         let r = self.add(
-            OpenFile::new(Kind::ReadPipe(shared.clone()), 0o010400, flags & NONBLOCK),
+            OpenFile::new(Kind::ReadPipe(shared.clone()), 0o010400, st_flags),
             0,
             flags & CLOEXEC != 0,
         )?;
         match self.add(
-            OpenFile::new(Kind::WritePipe(shared), 0o010200, 1 | (flags & NONBLOCK)),
+            OpenFile::new(Kind::WritePipe(shared), 0o010200, 1 | st_flags),
             0,
             flags & CLOEXEC != 0,
         ) {
@@ -1723,6 +1924,7 @@ impl Fds {
             Ok(Rc::new(RefCell::new(Pipe {
                 ino: NEXT_PIPE.fetch_add(1, Ordering::Relaxed),
                 bytes,
+                chunks: VecDeque::new(),
                 capacity: PIPE_BUF,
                 readers: 1,
                 writers: 1,
