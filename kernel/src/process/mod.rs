@@ -223,6 +223,9 @@ struct Task {
     tgid: usize,
     parent: usize,
     group: usize,
+    session: usize,
+    has_ctty: bool,
+    tty_read_expired: bool,
     creds: Creds,
     did_exec: bool,
     exit_signal: usize,
@@ -436,6 +439,16 @@ enum Wait {
         fd: usize,
         deadline: u64,
     },
+    TtyRead {
+        fd: usize,
+        min_bytes: usize,
+        timeout_ticks: u64,
+        deadline: Option<u64>,
+        seen_bytes: usize,
+        return_zero_on_timeout: bool,
+        vectors: Vec<(usize, usize)>,
+        cap: usize,
+    },
     Connect(usize),
     SocketWrite(usize),
     PipeWrite(usize),
@@ -470,6 +483,9 @@ impl Wait {
             Self::Futex(f) => f.deadline.is_some(),
             Self::SemOp(s) => s.deadline.is_some(),
             Self::TimedRead { .. } | Self::Until(..) | Self::SignalSet(_, _, Some(_)) => true,
+            Self::TtyRead { fd, deadline, .. } => {
+                deadline.is_some() || fds.get(*fd).is_ok_and(|f| f.has_external_wakeup())
+            }
             Self::Read(fd) | Self::Connect(fd) | Self::SocketWrite(fd) => {
                 fds.get(*fd).is_ok_and(|f| f.has_external_wakeup())
             }
@@ -537,6 +553,7 @@ struct Zombie {
     pid: usize,
     parent: usize,
     group: usize,
+    session: usize,
     did_exec: bool,
     exit_signal: usize,
     status: i32,
@@ -760,6 +777,61 @@ impl Scheduler {
                             true
                         } else {
                             false
+                        }
+                    }
+                    Wait::TtyRead {
+                        fd,
+                        min_bytes,
+                        timeout_ticks,
+                        deadline,
+                        seen_bytes,
+                        return_zero_on_timeout,
+                        ..
+                    } => {
+                        let file = task.fds.get(*fd).ok();
+                        let console = file
+                            .as_ref()
+                            .and_then(|f| f.node().ok())
+                            .and_then(|n| n.console_io());
+                        if let Some(tty) = console.and_then(|c| c.tty()) {
+                            if *return_zero_on_timeout {
+                                // VMIN=0, VTIME>0：任意字节到达即唤醒，超时无字节返回 0。
+                                if tty.read_ready_for(1) {
+                                    true
+                                } else if deadline.is_some_and(|d| hal::read_time() >= d) {
+                                    task.finish(0);
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else if *timeout_ticks == 0 {
+                                // 规范模式或 VMIN>0, VTIME=0：按 min(VMIN, count) 判断就绪。
+                                tty.read_ready_for(*min_bytes)
+                            } else {
+                                // VMIN>0, VTIME>0：收到首字节后启动并按新字节刷新字节间超时。
+                                let avail = tty.readable_bytes();
+                                let eof = tty.has_eof_front();
+                                if avail >= *min_bytes || eof {
+                                    true
+                                } else if avail > 0 {
+                                    let now = hal::read_time();
+                                    if deadline.is_none() || avail > *seen_bytes {
+                                        *seen_bytes = avail;
+                                        *deadline = Some(now.saturating_add(*timeout_ticks));
+                                        false
+                                    } else if deadline.is_some_and(|d| now >= d) {
+                                        task.tty_read_expired = true;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            }
+                        } else {
+                            // fd 已关闭或不再指向 TTY，唤醒重入 syscall 走错误路径。
+                            true
                         }
                     }
                     Wait::Connect(fd) => !task
@@ -1151,6 +1223,9 @@ impl Scheduler {
             tgid: if thread { task.tgid } else { pid },
             parent: if thread { task.parent } else { task.tgid },
             group: task.group,
+            session: task.session,
+            has_ctty: task.has_ctty,
+            tty_read_expired: false,
             creds: task.creds.clone(),
             did_exec: thread && task.did_exec,
             exit_signal: if thread {
@@ -1653,6 +1728,7 @@ impl Scheduler {
             pid: task.tgid,
             parent: task.parent,
             group: task.group,
+            session: task.session,
             did_exec: task.did_exec,
             exit_signal: task.exit_signal,
             status,
@@ -1662,9 +1738,41 @@ impl Scheduler {
         None
     }
 
+    pub(super) fn send_group_signal(
+        &mut self,
+        pgid: usize,
+        sig: usize,
+        running: Option<&mut Task>,
+    ) {
+        if pgid == 0 {
+            return;
+        }
+        let mut sent = alloc::collections::BTreeSet::new();
+        let info = signal::Info::kernel(sig);
+        for t in self
+            .ready
+            .iter_mut()
+            .chain(self.blocked.iter_mut().map(|(t, _)| t))
+            .chain(running)
+        {
+            if t.group == pgid && sent.insert(t.tgid) {
+                let _ = t.queue_group_signal(info);
+            }
+        }
+    }
+
+    fn poll_tty(&mut self) {
+        let (pgid, sigs) = runtime::poll_tty();
+        for sig in sigs {
+            self.send_group_signal(pgid, sig, None);
+        }
+    }
+
     fn run(&mut self) -> Result<i32> {
+        runtime::reset_tty();
         loop {
             crate::net::poll();
+            self.poll_tty();
             while self.wake(None) {}
             let Some(mut task) = self.ready.pop_front() else {
                 if !self.blocked.iter().any(|(task, w)| {
@@ -1703,6 +1811,7 @@ impl Scheduler {
                                     Wait::Futex(f) => f.deadline,
                                     Wait::SemOp(s) => s.deadline,
                                     Wait::TimedRead { deadline, .. } => Some(*deadline),
+                                    Wait::TtyRead { deadline, .. } => *deadline,
                                     Wait::Read(fd) => task
                                         .fds
                                         .get(*fd)
@@ -2109,6 +2218,9 @@ pub unsafe fn run(
         tgid: 1,
         parent: 0,
         group: 1,
+        session: 1,
+        has_ctty: true,
+        tty_read_expired: false,
         creds,
         did_exec: true,
         exit_signal: SIGCHLD,
