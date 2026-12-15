@@ -562,7 +562,7 @@ impl Memory {
         areas.get(i).is_some_and(|a| a.range.start < hi)
     }
 
-    fn is_range_covered(&self, start: usize, end: usize) -> bool {
+    fn first_uncovered_addr(&self, start: usize, end: usize) -> Option<usize> {
         let mut cur = start;
         let pages = self.pages.borrow();
         let areas = self.lazy_anon.borrow();
@@ -578,6 +578,12 @@ impl Memory {
                 ai += 1;
                 continue;
             }
+            while piter
+                .peek()
+                .is_some_and(|(vpn, _)| vpn.start_addr().0 < cur)
+            {
+                piter.next();
+            }
             if piter
                 .peek()
                 .is_some_and(|(vpn, _)| vpn.start_addr().0 == cur)
@@ -586,9 +592,13 @@ impl Memory {
                 cur += PAGE_SIZE;
                 continue;
             }
-            return false;
+            return Some(cur);
         }
-        true
+        None
+    }
+
+    fn is_range_covered(&self, start: usize, end: usize) -> bool {
+        self.first_uncovered_addr(start, end).is_none()
     }
 
     /// 从 `lazy_anon` 中移除 `[range.start, range.end)`；若将某区间一分为二，调用方须预先 `try_reserve(1)`。
@@ -1951,7 +1961,7 @@ impl Memory {
                 .get_mut()
                 .try_reserve(2)
                 .map_err(|_| ENOMEM)?;
-            self.sync_range(start, range.len(), true)?;
+            self.sync_range(start, range.len(), true, false)?;
             self.release(range.clone());
             self.prune_range(range.clone());
             self.insert_anon_area_reserved(AnonArea {
@@ -2009,7 +2019,7 @@ impl Memory {
             ));
         }
         // 页帧、Vec 容量和中间页表已经就绪。即使前面的分配或写回失败，旧映射仍在。
-        self.sync_range(start, range.len(), true)?;
+        self.sync_range(start, range.len(), true, false)?;
         for &(vpn, _) in &staged {
             if !self.table.get_mut().prepare_user_leaf(vpn) {
                 self.prune_range(start..vpn.start_addr().0 + PAGE_SIZE);
@@ -2069,7 +2079,13 @@ impl Memory {
             .is_some_and(|p| !p.frame.present())
     }
 
-    pub fn sync_range(&self, addr: usize, len: usize, holes_ok: bool) -> Result<()> {
+    pub fn sync_range(
+        &self,
+        addr: usize,
+        len: usize,
+        holes_ok: bool,
+        invalidate: bool,
+    ) -> Result<()> {
         let end = addr
             .checked_add(len)
             .filter(|v| *v <= USER_END)
@@ -2080,7 +2096,15 @@ impl Memory {
         let first = addr / PAGE_SIZE;
         let last = end.div_ceil(PAGE_SIZE);
         let end_aligned = last * PAGE_SIZE;
-        if !holes_ok && !self.is_range_covered(addr, end_aligned) {
+        let hole = if holes_ok {
+            None
+        } else {
+            self.first_uncovered_addr(addr, end_aligned)
+        };
+        if invalidate && self.range_locked_bytes(addr..hole.unwrap_or(end_aligned)) > 0 {
+            return Err(EBUSY);
+        }
+        if hole.is_some() {
             return Err(ENOMEM);
         }
         let pages = self.pages.borrow();
@@ -2311,7 +2335,7 @@ impl Memory {
             .try_reserve(1)
             .map_err(|_| ENOMEM)?;
         // 对齐 Linux munmap(2)：先尽力写回脏页，即使底层遇到 ENOSPC/EIO 也必须释放 VMA 与页表。
-        let _ = self.sync_range(addr, len, true);
+        let _ = self.sync_range(addr, len, true, false);
         self.release(addr..end);
         self.prune_range(addr..end);
         Ok(())
@@ -2571,7 +2595,7 @@ impl Memory {
                     .get_mut()
                     .try_reserve(1)
                     .map_err(|_| ENOMEM)?;
-                self.sync_range(old_addr + new_len, old_len - new_len, true)?;
+                self.sync_range(old_addr + new_len, old_len - new_len, true, false)?;
                 self.release(old_addr + new_len..old_end);
                 self.prune_range(old_addr + new_len..old_end);
             }
@@ -2718,10 +2742,10 @@ impl Memory {
             .map_err(|_| ENOMEM)?;
         // 参照 mmap 顺序：先完成旧尾部与固定目标区间的共享页写回，再为实体页分配目标叶表。
         if keep_end < old_end {
-            self.sync_range(keep_end, old_end - keep_end, true)?;
+            self.sync_range(keep_end, old_end - keep_end, true, false)?;
         }
         if fixed {
-            self.sync_range(dst_start, new_len, true)?;
+            self.sync_range(dst_start, new_len, true, false)?;
         }
         let leaves = moved_vpns
             .iter()
