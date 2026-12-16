@@ -48,6 +48,7 @@ M1 检查点（`basic` 双 libc 32/32 与原 11 组差距表）、`#95` 合规�
 ```text
 Focos/
 ├── README.md                          # 项目首页与模块导航
+├── LICENSE / LICENSE-CC-BY-SA-4.0     # 源码 Apache-2.0 与文档 CC-BY-SA 4.0 许可
 ├── AGENTS.md                          # 冲刺期开发、依赖复用与协作约定
 ├── Makefile                           # 构建、检查、QEMU 冒烟与官方测试入口
 ├── Cargo.toml / Cargo.lock            # Rust 工作区与依赖锁定
@@ -62,4 +63,4 @@ Focos/
 └── docs/                              # 上手指南、架构设计、路线、实验与参考资料
 ```
 
-固定约定：Rust 内核；FAT32 基础与缓存研究；硬件差异按架构、板级、驱动分层，通过统一接口提供给公共内核；公有 upstream + 成员 fork + PR；保持 `main` 可构建。GitHub 不能替代赛方 GitLab 提交；个人资料与凭据不入库。
+固定约定：Rust 内核；FAT32 基础与缓存研究；硬件差异按架构、板级、驱动分层，通过统一接口提供给公共内核；公有 upstream + 成员 fork + PR；保持 `main` 可构建。源码采用 [Apache-2.0](LICENSE) 开源许可，文档与规格采用 [CC-BY-SA 4.0](LICENSE-CC-BY-SA-4.0) 许可。GitHub 不能替代赛方 GitLab 提交；个人资料与凭据不入库。
