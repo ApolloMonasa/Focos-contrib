@@ -224,6 +224,7 @@ pub const CLONE_FILES: usize = 0x400;
 pub const CLONE_PIDFD: usize = 0x1000;
 pub const CLONE_NEWNS: usize = 0x0002_0000;
 pub const CLONE_NEWUSER: usize = 0x1000_0000;
+pub const CLONE_NEWPID: usize = 0x2000_0000;
 pub const CLONE_SYSVSEM: usize = 0x0004_0000;
 pub const CLONE_NEWUTS: usize = 0x0400_0000;
 pub const CLONE_NEWIPC: usize = 0x0800_0000;
