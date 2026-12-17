@@ -95,6 +95,7 @@ const SIGCHLD: usize = 17;
 
 #[derive(Clone)]
 struct FsContext {
+    root: Option<Arc<OpenFileDescription>>,
     cwd: Arc<OpenFileDescription>,
     umask: usize,
 }
@@ -801,7 +802,7 @@ struct Task {
     sched_reset_on_fork: bool,
     rr_ticks: i64,
     comm: [u8; 16],
-    exe_path: String,
+    exe_file: Arc<OpenFileDescription>,
     pdeathsig: i32,
     dumpable: u8,
     no_new_privs: bool,
@@ -856,6 +857,14 @@ impl Task {
         )
     }
 
+    pub(super) fn is_chrooted(&self) -> bool {
+        self.fs_context
+            .borrow()
+            .root
+            .as_ref()
+            .is_some_and(|r| self.mount_ns.topmost_root_identity().ok() != Some(r.mount_identity()))
+    }
+
     /// 统一 `ptrace_may_access` 门控（覆盖 `/proc`、`process_vm_rw`、`kcmp` 与僵尸目标）。
     pub(super) fn ptrace_may_access(
         &self,
@@ -901,13 +910,21 @@ impl Task {
     }
 
     fn vfs(&self) -> Vfs {
-        Vfs::from_namespace(self.mount_ns.clone())
+        Vfs::from_namespace_and_root(self.mount_ns.clone(), self.fs_context.borrow().root.clone())
     }
 
     // 每次从任务当前的挂载命名空间构建路径视图。
     fn volume(&self) -> BootVolume {
         BootVolume {
             vfs: self.vfs(),
+            files: self.files.clone(),
+        }
+    }
+
+    // 不带 chroot 根的挂载命名空间视图（供 memfd_create 等内部匿名后备文件使用）。
+    fn unrooted_volume(&self) -> BootVolume {
+        BootVolume {
+            vfs: Vfs::from_namespace(self.mount_ns.clone()),
             files: self.files.clone(),
         }
     }
@@ -970,21 +987,9 @@ impl Task {
             Some(node.clone())
         };
 
-        let name = raw.to_string();
-        let mut proc_path = None;
-        if let Some(dir) = &dir
-            && dir.belongs_to(&self.mount_ns)
-            && let Ok(path) = dir.directory_path(&self.mount_ns)
-            && (path == "/proc"
-                || path.starts_with("/proc/")
-                || (path == "/" && raw.starts_with("proc/")))
-        {
-            proc_path = Some(format!("{}/{name}", path.trim_end_matches('/')));
-        }
         Ok(TaskPath {
             dir,
-            name,
-            proc_path,
+            name: raw.to_string(),
         })
     }
 
@@ -997,36 +1002,11 @@ impl Task {
 struct TaskPath {
     dir: Option<Arc<OpenFileDescription>>,
     name: String,
-    proc_path: Option<String>,
 }
 
 impl TaskPath {
     fn base(&self) -> PathBase<'_> {
         self.dir.as_ref().map_or(PathBase::Root, PathBase::Dir)
-    }
-
-    fn proc_name(&self) -> &str {
-        self.proc_path.as_deref().unwrap_or(&self.name)
-    }
-
-    fn proc_exe_tgid(&self, self_tgid: usize) -> Option<usize> {
-        let mid = self
-            .proc_name()
-            .strip_prefix("/proc/")?
-            .strip_suffix("/exe")?;
-        if mid == "self" {
-            Some(self_tgid)
-        } else {
-            mid.parse().ok()
-        }
-    }
-
-    fn absolute(name: String) -> Self {
-        Self {
-            dir: None,
-            name,
-            proc_path: None,
-        }
     }
 }
 
@@ -1744,6 +1724,9 @@ impl Scheduler {
             return Err(EPERM);
         }
         let child_user_ns = if new_user_ns {
+            if task.is_chrooted() {
+                return Err(EPERM);
+            }
             UserNamespace::new_child(&task.user_ns, task.creds.euid, task.creds.egid)?
         } else {
             task.user_ns.clone()
@@ -1912,6 +1895,10 @@ impl Scheduler {
             let mut ctx = task.fs_context.borrow().clone();
             if new_mount_ns {
                 ctx.cwd = mount_ns.rebind_cwd(&task.mount_ns, &ctx.cwd);
+                ctx.root = ctx
+                    .root
+                    .as_ref()
+                    .map(|r| mount_ns.rebind_cwd(&task.mount_ns, r));
             }
             Rc::new(RefCell::new(ctx))
         };
@@ -1984,7 +1971,7 @@ impl Scheduler {
             sched_reset_on_fork: false,
             rr_ticks: self.timer.slice() as i64,
             comm: task.comm,
-            exe_path: task.exe_path.clone(),
+            exe_file: task.exe_file.clone(),
             pdeathsig: 0,
             dumpable: task.dumpable,
             no_new_privs: task.no_new_privs,
@@ -2820,7 +2807,7 @@ impl Scheduler {
 struct Program {
     memory: Memory,
     context: UserContext,
-    exe_path: String,
+    exe_file: Arc<OpenFileDescription>,
     comm: [u8; 16],
     creds: Creds,
     dumpable: u8,
@@ -2866,7 +2853,7 @@ fn load_program(
             return Ok(Program {
                 memory,
                 context,
-                exe_path: file.path_hint().to_string(),
+                exe_file: file.description(),
                 comm,
                 creds,
                 dumpable,
@@ -2929,7 +2916,7 @@ pub unsafe fn run(
     let Program {
         mut memory,
         context,
-        exe_path,
+        exe_file,
         comm,
         creds,
         dumpable,
@@ -2988,7 +2975,11 @@ pub unsafe fn run(
         context,
         memory: Rc::new(RefCell::new(memory)),
         fds,
-        fs_context: Rc::new(RefCell::new(FsContext { cwd, umask: 0o022 })),
+        fs_context: Rc::new(RefCell::new(FsContext {
+            root: None,
+            cwd,
+            umask: 0o022,
+        })),
         dead_threads: Rc::default(),
         stack_limit: init_stack_limit,
         rlimits: init_rlimits,
@@ -3009,7 +3000,7 @@ pub unsafe fn run(
         sched_reset_on_fork: false,
         rr_ticks: sched.timer.slice() as i64,
         comm,
-        exe_path,
+        exe_file,
         pdeathsig: 0,
         dumpable,
         no_new_privs: false,
