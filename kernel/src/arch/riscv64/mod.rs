@@ -5,7 +5,7 @@ use core::arch::{asm, global_asm};
 mod irq;
 pub mod trap;
 
-global_asm!(include_str!("entry.S"));
+global_asm!(include_str!("entry.S"), image_text_offset = const crate::platform::IMAGE_TEXT_OFFSET);
 
 pub use irq::{local_irqs_enabled, with_local_irqs_disabled};
 
@@ -15,7 +15,7 @@ pub const MACHINE_NAME: &str = "riscv64";
 pub const USER_HWCAP: usize = (1 << 8) | (1 << 12) | 1 | (1 << 5) | (1 << 3) | (1 << 2);
 
 /// 通过 OpenSBI 控制台输出一个字节。
-pub fn console_putchar(byte: u8) {
+pub fn sbi_console_putchar(byte: u8) {
     // SAFETY: 在 S 模式调用 OpenSBI legacy console putchar，无指针参数。
     unsafe {
         asm!(
@@ -29,7 +29,7 @@ pub fn console_putchar(byte: u8) {
 }
 
 /// 从 SBI 控制台非阻塞读取一个字节。
-pub fn console_try_read() -> Option<u8> {
+pub fn sbi_console_try_read() -> Option<u8> {
     let value: isize;
     // SBI legacy console_getchar 以 -1 表示当前无输入，没有指针参数。
     unsafe {
@@ -97,6 +97,7 @@ pub fn flush_tlb_addr(va: usize) {
 
 /// 请求固件正常或失败关机；不支持关机时停机等待。
 pub fn shutdown(failed: bool) -> ! {
+    let _ = crate::hal::console_flush();
     // SAFETY: SBI SRST 的类型 0 为关机，原因 0/1 分别为正常/失败。
     unsafe {
         asm!(

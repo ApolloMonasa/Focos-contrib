@@ -238,7 +238,15 @@ fn set_deadline(deadline: u64) {
         asm!("ecall", inlateout("a0") deadline as usize => error,
         lateout("a1") _, in("a6") 0usize, in("a7") 0x54494d45usize, options(nostack));
     }
-    assert_eq!(error, 0, "SBI TIME.set_timer failed");
+    if error == -2 {
+        // SAFETY: legacy SBI set_timer accepts the same absolute tick in a0.
+        unsafe {
+            asm!("ecall", inlateout("a0") deadline as usize => _,
+                lateout("a1") _, in("a7") 0usize, options(nostack));
+        }
+    } else {
+        assert_eq!(error, 0, "SBI TIME.set_timer failed");
+    }
 }
 
 pub struct Timer {

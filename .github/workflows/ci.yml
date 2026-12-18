@@ -33,7 +33,9 @@ jobs:
       - name: Install pinned Rust
         run: rustup toolchain install 1.99.0 --profile minimal --component rustfmt --component clippy --target riscv64gc-unknown-none-elf --no-self-update
       - name: Verify build, tests, devices, and user processes
-        run: make check
+        run: |
+          make check
+          make vf2-smoke
       - name: Keep boot evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

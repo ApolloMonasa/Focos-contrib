@@ -16,7 +16,7 @@ FocOS（读作 Focus）是 Rust `no_std` 操作系统。我们要在 VisionFive2
 
 `main` 已完成 **M0 底座瘦身重构**（[PR #69](https://github.com/MindScrath/Focos/pull/69)）并接入 **官方 RISC-V 测试入口**（[PR #64](https://github.com/MindScrath/Focos/pull/64)）：
 
-- **启动与平台**：QEMU RISC-V 启动、SBI 输出与关机、可嵌套本核中断开关（`with_local_irqs_disabled`）及 CI。2026-11-05 的首次 VisionFive2 启动证据见 [PR #16](https://github.com/MindScrath/Focos/pull/16)，它不代表自有 UART/SD 已完成。
+- **启动与平台**：默认构建 QEMU RISC-V，`make vf2` 生成 VisionFive2 的 U-Boot 启动镜像。内核接管 UART 轮询收发，`make vf2-smoke` 在 QEMU 上验证 VisionFive2 构建的串口和定时中断。真板步骤及本次验证状态见 [VisionFive2 冷启动](docs/visionfive2.md)。
 - **内存与分页（M0）**：引入 `buddy_system_allocator`（32 MiB 内核全局堆）、`fdt`、`spin`、`bitflags`；通过 DTB 动态读取物理 RAM 与时钟基频，实现 $O(1)$ 页帧分配与简洁 Sv39 页表（2 MiB 大页加速、高地址 MMIO 映射、支持 `copy_from_user`/`copy_to_user`）。运行 `make check` 可同时验证 `128M` 与 `1G` 启动。
 - **块设备、公共缓存与驱动**：已有统一 512 字节 `BlockDevice` trait、内存盘（[HAL-001](specs/HAL-001.md)）、位于具体驱动之上的架构无关写穿 LRU 公共块缓存 `BlockCache`（[PR #111](https://github.com/MindScrath/Focos/pull/111)，`kernel/src/block/cache.rs`，同一实现开关支持 `B0` 直通与 `B1` 固定容量缓存，默认 `512` 块 = `256 KiB` 数据预算，支持启动参数 `focos.bcache=<块数>` 与 `/sys/block/<dev>/{stats,cache_blocks,reset}` 在线配置、冷重置及遥测）及 QEMU VirtIO-MMIO 块设备驱动（[PR #71](https://github.com/MindScrath/Focos/pull/71)，`drivers/virtio_blk.rs`，基于 `virtio-drivers`，含主机向控制器提交读/写/flush/字节/失败计数与固定 DMA 中转预算统计）；已归档 QEMU FAT32 7 轮交错对照与容量消融数据及标准库重绘脚本（[性能实验](docs/benchmarks.md)），VisionFive2 SD 驱动（`#3`）与真板缓存复测待 M3 推进。
 - **官方测试入口与 M1 差距表（#8）**：宿主入口 [scripts/official_test.py](scripts/official_test.py) 支持无参默认 `basic` 与 `--groups`/`--suites` 多组串行执行，客体由静态 `/sbin/init` 与 `/sbin/runner` 在每组独立子进程 `MountNamespace` 中装配私有 `/tmp`、`/dev/shm`、`/var/tmp` 并完成组间进程与挂载清理；已完成 12 组官方判分器核对与 [M1 原 11 组 + LTP 实测差距表](docs/reference/m1-gap-report.md)（[TEST-001](specs/TEST-001.md)）。
@@ -56,7 +56,7 @@ Focos/
 ├── kernel/                            # Rust no_std 内核
 │   ├── Cargo.toml / build.rs          # 内核构建与平台配置
 │   └── src/                           # arch / platform / drivers / mm / block / fs / hal / sched / net（回环）/ process（用户进程、管道与 I/O 等待）
-├── user/                              # 静态用户态入口 init、runner、fatbench 与共用 Linux ABI
+├── user/                              # 静态用户态入口 init、runner、fatbench、boardcheck 与共用 Linux ABI
 ├── scripts/                           # 官方测试入口（official_test.py）、LTP 扫描（ltp_scan.py）、FAT32 缓存实验/绘图与 QEMU 冒烟脚本
 ├── specs/                             # 用户进程 CORE-001、测试入口 TEST-001 与区域赛范围 REGION-001 等
 ├── tests/                             # 往届测例清单、固定来源与用户态验收程序（含 ELF 测试解释器）

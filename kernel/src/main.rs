@@ -51,18 +51,7 @@ impl SerialBackend for KernelSerial {
     }
 
     fn write_bytes(&self, data: &[u8]) {
-        // OpenSBI legacy console_putchar 遇 '\n' 会自动前置 '\r'，
-        // 若上层 ONLCR 已输出 "\r\n"，此处折叠为单次 '\n' 避免串口出现 "\r\r\n"。
-        let mut i = 0;
-        while i < data.len() {
-            if data[i] == b'\r' && data.get(i + 1) == Some(&b'\n') {
-                hal::console_write_bytes(b"\n");
-                i += 2;
-            } else {
-                hal::console_write_bytes(&data[i..i + 1]);
-                i += 1;
-            }
-        }
+        let _ = hal::console_write_raw_bytes(data);
     }
 }
 
@@ -238,12 +227,12 @@ compile_error!("FocOS currently supports only riscv64; LoongArch is a future mil
 
 /// 内核早期启动入口：初始化堆、解析 DTB 动态内存、初始化 O(1) 页帧分配与 Sv39 页表。
 #[unsafe(no_mangle)]
-extern "C" fn kernel_main(_hart_id: usize, dtb_start: usize) -> ! {
+extern "C" fn kernel_main(hart_id: usize, dtb_start: usize) -> ! {
     // SAFETY: 单核启动早期初始化全局静态堆，仅调用一次。
     unsafe { mm::init_heap() };
 
     // SAFETY: entry.S 保持 a1 为 OpenSBI 传入的设备树地址，当前恒等访问有效。
-    let boot = unsafe { platform::probe_boot_info(dtb_start) };
+    let boot = unsafe { platform::probe_boot_info(hart_id, dtb_start) };
     BOOT_TIMEBASE_HZ.store(boot.timebase_hz, Ordering::Relaxed);
     process::runtime::init(boot.random_seed, boot.realtime, boot.timebase_hz);
     net::init(boot.timebase_hz);
@@ -263,8 +252,51 @@ extern "C" fn kernel_main(_hart_id: usize, dtb_start: usize) -> ! {
     );
 
     // SAFETY: 单核关中断，按实际链接段与 DTB RAM 上界建立内核 Sv39 页表并激活。
-    let root_ppn =
-        unsafe { mm::init_kernel_paging(boot.code, boot.rodata, boot.writable, boot.ram.end) };
+    let root_ppn = unsafe {
+        mm::init_kernel_paging(boot.code, boot.rodata, boot.writable, boot.paging_ram_end)
+    };
+    let result = boot
+        .uart
+        .map(|uart| {
+            // SAFETY: Paging is active and the resource was discovered from the board's DTB.
+            unsafe { hal::init_console_uart(uart, boot.timebase_hz) }.map(|()| uart)
+        })
+        .transpose();
+    let uart = match result {
+        Ok(Some(uart)) => Some(uart),
+        Ok(None) if platform::REQUIRE_OWN_UART => {
+            panic!("[{}] uart init failed: missing DTB UART", boot.platform)
+        }
+        Err(err) if platform::REQUIRE_OWN_UART => {
+            panic!("[{}] uart init failed: {err:?}", boot.platform)
+        }
+        result => {
+            hal::console_write_fmt(format_args!(
+                "[{}] uart init failed: {result:?}; using SBI console\n",
+                boot.platform
+            ));
+            None
+        }
+    };
+    hal::console_write_fmt(format_args!(
+        "FocOS board: platform={} hart={} dtb=[{:#x}, {:#x})\n",
+        boot.platform, boot.boot_hart_id, boot.dtb_range.start, boot.dtb_range.end,
+    ));
+    if let Some(uart) = uart {
+        hal::console_write_fmt(format_args!(
+            "FocOS uart: compat={} base={:#x} size={:#x} shift={} width={} clocks={} resets={} irq=masked\n",
+            uart.compatible,
+            uart.base_pa,
+            uart.size,
+            uart.reg_shift,
+            uart.reg_io_width,
+            uart.has_clocks_prop,
+            uart.has_resets_prop,
+        ));
+    }
+    if !boot.sdio_mmio.is_empty() {
+        hal::console_write_fmt(format_args!("FocOS sdio-mmio: {:x?}\n", boot.sdio_mmio));
+    }
     // SAFETY: 启动 hart 已有有效栈及内核恒等映射，此时 SIE 仍关闭。
     unsafe { hal::install_traps() };
     if boot

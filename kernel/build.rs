@@ -2,21 +2,42 @@ use std::{env, fs, path::Path, path::PathBuf, process::Command};
 
 fn main() {
     println!("cargo::rerun-if-changed=src/platform/qemu_riscv64/linker.ld");
+    println!("cargo::rerun-if-changed=src/platform/visionfive2/linker.ld");
+    println!("cargo::rerun-if-env-changed=FOCOS_PLATFORM");
     println!("cargo::rerun-if-changed=../user");
     println!("cargo::rerun-if-env-changed=CARGO_TARGET_DIR");
-    println!("cargo::rustc-check-cfg=cfg(focos_platform, values(\"qemu_riscv64\"))");
+    println!(
+        "cargo::rustc-check-cfg=cfg(focos_platform, values(\"qemu_riscv64\", \"visionfive2\"))"
+    );
 
     let target = env::var("TARGET").expect("Cargo must provide TARGET");
     let target_os = env::var("CARGO_CFG_TARGET_OS").expect("Cargo must provide target OS");
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo must provide OUT_DIR"));
-    let mut rootfs = Newc::default();
+    let platform = match env::var("FOCOS_PLATFORM") {
+        Ok(platform) => platform,
+        Err(env::VarError::NotPresent) => "qemu_riscv64".into(),
+        Err(err) => panic!("invalid FOCOS_PLATFORM: {err}"),
+    };
+    assert!(
+        matches!(platform.as_str(), "qemu_riscv64" | "visionfive2"),
+        "unknown FOCOS_PLATFORM={platform:?}; expected qemu_riscv64 or visionfive2"
+    );
     if target_os == "none" {
         assert_eq!(
             target, "riscv64gc-unknown-none-elf",
             "unsupported bare-metal target: {target}; expected riscv64gc-unknown-none-elf"
         );
-        println!("cargo::rustc-cfg=focos_platform=\"qemu_riscv64\"");
-        println!("cargo::warning=FocOS platform: qemu_riscv64");
+    }
+    println!("cargo::rustc-cfg=focos_platform=\"{platform}\"");
+    println!("cargo::warning=FocOS platform: {platform}");
+
+    let mut rootfs = Newc::default();
+    if target_os == "none" {
+        let manifest_dir =
+            env::var("CARGO_MANIFEST_DIR").expect("Cargo must provide manifest directory");
+        println!(
+            "cargo::rustc-link-arg-bin=focos-kernel=-T{manifest_dir}/src/platform/{platform}/linker.ld"
+        );
 
         let target_dir = env::var_os("CARGO_TARGET_DIR").map_or_else(
             || {
@@ -53,6 +74,7 @@ fn main() {
             ("init", "sbin/init"),
             ("runner", "sbin/runner"),
             ("fatbench", "sbin/fatbench"),
+            ("boardcheck", "sbin/boardcheck"),
         ] {
             let binary = out.join(name);
             compile_user(name, &target, &binary);

@@ -112,17 +112,33 @@ fn run() -> InitResult<i32> {
         .map_err(|e| ("parse /proc/cmdline", e))?;
     let (options, command) = process::split_words(&words[..len]);
     let user_init = process::option(options, b"focos.user-init=");
+    let path = user_init.unwrap_or(c"/sbin/runner");
+    let mut args = [c""; process::MAX_WORDS];
+    args[0] = path;
+    let forward = if user_init.is_some() {
+        command.unwrap_or_default()
+    } else {
+        &[]
+    };
+    args[1..1 + forward.len()].copy_from_slice(forward);
     if !fs::path_exists(c"/dev/vda").map_err(|e| ("stat /dev/vda", e))? {
-        if user_init.is_some()
-            || [
-                b"focos.suites=".as_slice(),
-                b"focos.groups=",
-                b"focos.exec-suite=",
-            ]
-            .iter()
-            .any(|option| process::option(options, option).is_some())
+        if [
+            b"focos.suites=".as_slice(),
+            b"focos.groups=",
+            b"focos.exec-suite=",
+        ]
+        .iter()
+        .any(|option| process::option(options, option).is_some())
         {
             return Err(("/dev/vda absent for explicitly requested command", ENOENT));
+        }
+        if let Some(path) = user_init {
+            if !fs::path_exists(path).map_err(|e| ("stat user init", e))? {
+                return Err(("/dev/vda absent for explicitly requested command", ENOENT));
+            }
+            let code = run_child(path, &args[..1 + forward.len()]);
+            reap_remaining()?;
+            return code;
         }
         print(1, format_args!("init: /dev/vda absent, nothing to run\n"));
         return Ok(0);
@@ -136,15 +152,6 @@ fn run() -> InitResult<i32> {
         mount_contest()?;
     }
 
-    let path = user_init.unwrap_or(c"/sbin/runner");
-    let mut args = [c""; process::MAX_WORDS];
-    args[0] = path;
-    let forward = if user_init.is_some() {
-        command.unwrap_or_default()
-    } else {
-        &[]
-    };
-    args[1..1 + forward.len()].copy_from_slice(forward);
     let mut code = report(run_child(path, &args[..1 + forward.len()]));
     if report(reap_remaining().map(|()| 0)) != 0 {
         code = 1;

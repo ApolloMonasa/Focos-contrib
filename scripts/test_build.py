@@ -23,14 +23,18 @@ class PlatformBuildTests(unittest.TestCase):
              "-o", str(cls.build_script)], cwd=ROOT, check=True,
         )
 
-    def run_build_script(self, target, target_os):
+    def run_build_script(self, target, target_os, platform=None):
         """提供 Cargo 的目标环境变量，返回构建脚本的退出状态及输出。"""
         with tempfile.TemporaryDirectory() as directory:
             target_dir = pathlib.Path(directory)
             out = target_dir / "out"
             out.mkdir()
             environment = os.environ.copy()
+            environment.pop("FOCOS_PLATFORM", None)
+            if platform is not None:
+                environment["FOCOS_PLATFORM"] = platform
             environment.update(
+                CARGO_MANIFEST_DIR=str(ROOT / "kernel"),
                 TARGET=target, CARGO_CFG_TARGET_OS=target_os,
                 CARGO_TARGET_DIR=str(target_dir), OUT_DIR=str(out),
             )
@@ -45,7 +49,7 @@ class PlatformBuildTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('cargo::rustc-cfg=focos_platform="qemu_riscv64"', result.stdout)
         self.assertIn(
-            'cargo::rustc-check-cfg=cfg(focos_platform, values("qemu_riscv64"))',
+            'cargo::rustc-check-cfg=cfg(focos_platform, values("qemu_riscv64", "visionfive2"))',
             result.stdout,
         )
         self.assertIn("FocOS platform: qemu_riscv64", result.stdout)
@@ -60,12 +64,23 @@ class PlatformBuildTests(unittest.TestCase):
                 self.assertIn(target, result.stderr)
                 self.assertNotIn("cargo::rustc-cfg=focos_platform=", result.stdout)
 
-    def test_host_build_does_not_select_a_board(self):
-        """开发机库测试正常构建，不启用板级静态资源或输出 QEMU 选择。"""
+    def test_host_build_skips_bare_metal_linker(self):
         result = self.run_build_script("x86_64-unknown-linux-gnu", "linux")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn("cargo::rustc-cfg=focos_platform=", result.stdout)
-        self.assertNotIn("FocOS platform:", result.stdout)
+        self.assertIn('cargo::rustc-cfg=focos_platform="qemu_riscv64"', result.stdout)
+        self.assertNotIn("cargo::rustc-link-arg-bin=", result.stdout)
+
+    def test_explicit_visionfive2_selects_its_linker(self):
+        result = self.run_build_script("riscv64gc-unknown-none-elf", "none", "visionfive2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('cargo::rustc-cfg=focos_platform="visionfive2"', result.stdout)
+        self.assertIn(f"cargo::rustc-link-arg-bin=focos-kernel=-T{ROOT}/kernel/src/platform/visionfive2/linker.ld",
+                      result.stdout)
+
+    def test_invalid_platform_is_rejected(self):
+        result = self.run_build_script("riscv64gc-unknown-none-elf", "none", "invalid")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('unknown FOCOS_PLATFORM="invalid"', result.stderr)
 
 
 if __name__ == "__main__":
