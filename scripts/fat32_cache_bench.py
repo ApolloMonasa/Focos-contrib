@@ -178,6 +178,8 @@ def interleaved_schedule(rounds, b0_blocks, b1_blocks):
 
 
 def capacity_schedule(rounds, capacities):
+    if not capacities:
+        return
     for number in range(1, rounds + 1):
         shift = (number - 1) % len(capacities)
         for blocks in capacities[shift:] + capacities[:shift]:
@@ -201,8 +203,9 @@ def parse_serial(serial):
     """Retain completion boundaries, including for concatenated serial captures."""
     batch = []
     for line in serial.splitlines():
-        if line.startswith("FATBENCH_RESULT "):
-            batch.append(json.loads(line.removeprefix("FATBENCH_RESULT ")))
+        stripped = line.lstrip()
+        if stripped.startswith("FATBENCH_RESULT "):
+            batch.append(json.loads(stripped.removeprefix("FATBENCH_RESULT ")))
         elif line.strip() == "FATBENCH_DONE":
             if not batch:
                 raise ValueError("FATBENCH_DONE without results")
@@ -365,7 +368,7 @@ def execute(args, image, image_meta):
             supplied = json.loads(args.serial_metadata.read_text(encoding="utf-8"))
             for field in ("git_sha", "git_dirty", "kernel_elf_sha256", "fatbench_elf_sha256",
                           "rustc_version", "cpu_smp", "memory_limit", "timebase_hz",
-                          "medium_controller", "cache_layer_controls"):
+                          "board_note", "medium", "medium_controller", "cache_layer_controls"):
                 if field in supplied:
                     metadata[field] = supplied[field]
     else:

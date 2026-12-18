@@ -39,9 +39,11 @@ booti 0x60000000 - ${fdtcontroladdr}
 - `make check` 通过（121 项 Rust 单测、98 项 Python 单测、251/251 差分契约检查）。变基前另用 Alpine RISC-V Linux `6.18.63-0-lts` 跑完五组差分测试，251 项结果零差异。
 - **2026-12-18 VisionFive2 8 GiB 真板冷启动实测通过**（代码提交 `3fdfbfa50ff996753b01bacb3f4ba562b7241166`，`focos-vf2.bin` SHA-256 `e618130741949ff14e57fe6a5c42f34408a55dbc37743b6abefa6e606e45a146`，`focos-vf2.elf` SHA-256 `4d46c1053fa9ff84f4fe95708f929a098b6ce63fd1f7a74d50c5190cce2f0701`，固件 OpenSBI `VF2_515_v3.6.1` + U-Boot `2021.10`）：U-Boot `booti` 从 `0x60000000` 重定位至 `0x80200000`，启动 hart 1 接管 `snps,dw-apb-uart@0x10000000`（`shift=2, width=4, irq=masked`）并探测到 `sdio-mmio: [16010000, 16020000]`，完成 `timer: pending masked and delivered`、`BOARDCHECK_TIMER_OK delta_ns=30042750`、自有 UART 交互输入回显 `BOARDCHECK_UART_RX:vf2-uart-ping`、定时抢占 `preemptions=1`、`BOARDCHECK_PASS` 与唯一一行 `FOCOS_BOOT_OK`。完整脱敏串口节选见 [真板冷启动证据](evidence/BOARD-001-20261218.txt)。
 
-## #3 SD 读写验收（待上板运行归档）
+## #3 SD 读写验收（2026-12-18 真板实测）
 
-新版镜像由内核 `dw_mshc` 驱动接管 SD 卡。串口应打印控制器地址、扇区数、寻址模式和总线宽度。空槽跳过。驱动轮询 FIFO 直接传输（PIO），关闭 DMA，全程 `INTMASK=0`，`driver_buffer_bytes=0`。每次 CMD24 写完等待 DAT0 释放，`flush` 再检查 DATA_BUSY 和 CMD13，确认卡无错误、已就绪且处于传输态。这里没有断电保护保证。
+VisionFive2 8 GiB 在 `0ab7f62` 上通过整盘和 p3 裸写保护检查。p5 写入并同步 24,576 字节，断开 Type-C 与 USB-TTL 5 秒后冷启动，只读挂载并逐字节校验通过。`focos-vf2.bin` 的 SHA-256 为 `a07e7299ccd10dda52656e6d32bb82a08043ebe4d059faf2d37a6a39a742cfb0`。见 [SD 与 FAT32 真板证据](evidence/IO-FS-001-20261218.txt) 和 #9 [性能实验](benchmarks.md)。
+
+镜像由内核 `dw_mshc` 驱动接管 SD 卡。串口打印控制器地址、扇区数、寻址模式和总线宽度。空槽跳过。驱动轮询 FIFO 直接传输（PIO），关闭 DMA，全程 `INTMASK=0`，`driver_buffer_bytes=0`。每次 CMD24 写完等待 DAT0 释放，`flush` 再检查 DATA_BUSY 和 CMD13，确认卡无错误、已就绪且处于传输态。这里没有断电保护保证。
 
 整盘 `/dev/mmcblk0` 永远只读。GPT 头和表项数组均须通过 CRC32，失败不回退到 MBR。传统 MBR 仅识别主分区。节点按原槽号编号，p1 到 p4 永远只读，其余默认只读。只有 `focos.sd-rw-part=5` 这样的显式参数才开放对应分区。非法值、重复指定或小于 5 会停止启动。默认从内嵌 CPIO 启动。另可用 `root=/dev/mmcblk0p6` 指定已有的 Ext4 根卷。
 
@@ -50,14 +52,18 @@ booti 0x60000000 - ${fdtcontroladdr}
 把新镜像放到 p3，每次上电打断 U-Boot 后执行以下三行。后续两次启动只替换第一行。
 
 ```text
-setenv bootargs "focos.user-init=/sbin/sdcheck -- --mode=readonly --boot-fat=/dev/mmcblk0p3"
+setenv bootargs "focos.user-init=/sbin/sdcheck -- --mode=readonly"
 fatload mmc 1:3 0x60000000 focos-vf2.bin
 booti 0x60000000 - ${fdtcontroladdr}
 ```
 
-核对分区列表、`SDCHECK_BOOTFAT_OK size=...` 和 `SDCHECK_READONLY_PASS`。程序尝试向整盘和 p3 写回原扇区，要求写入被拒且控制器写提交为零。省略参数时也会检查存在的 p3。
+`sdcheck` 枚举分区后尝试向整盘和 p3 写回原扇区，要求写入被拒且控制器写提交为零。省略 `--boot-fat` 仍会尝试挂载存在的 p3。本次显式指定 `--boot-fat=/dev/mmcblk0p3`，StarFive 官方 100 MiB p3 为 FAT16，U-Boot 能加载镜像，但 FocOS 只支持 FAT32，挂载返回 `EINVAL`，本次只读程序未完整通过。
+
+仅当目标分区是 FAT32 且根目录有 `focos-vf2.bin` 时，才用 `--boot-fat=/dev/mmcblk0pN` 检查镜像头，预期出现 `SDCHECK_BOOTFAT_OK` 和 `SDCHECK_READONLY_PASS`。本次在 `mmcblk0p5` 上用下述 `verify-fat32` 验证只读挂载。
 
 ### 专用 p5 写入与重启读回
+
+本次 p5 为写入基准镜像的 264 MiB FAT32 分区。下列 256 MiB 空卷示例仅供单独验证持久化，已有测试卷可直接跳到写入步骤。
 
 仅在已备份的测试卡上操作。先在 Linux 用 `lsblk -o NAME,SIZE,MODEL,FSTYPE,MOUNTPOINTS` 核实卡并卸载各分区。以下假定读卡器为 `/dev/mmcblk0`。先用 `sudo sgdisk -p /dev/mmcblk0` 确认 GPT 的第 5 槽为空且有至少 256 MiB 连续空闲空间。若布局不符就停止，不能格式化已有分区。
 
