@@ -290,3 +290,19 @@ pub fn wait4_options(pid: i32, status: &mut i32, options: usize) -> Result<usize
         [pid as usize, status as *mut i32 as usize, options, 0, 0],
     )
 }
+
+pub fn rename(old: &CStr, new: &CStr) -> Result<usize> {
+    call(
+        38,
+        [
+            AT_FDCWD,
+            old.as_ptr() as usize,
+            AT_FDCWD,
+            new.as_ptr() as usize,
+            0,
+        ],
+    )
+}
+pub fn fsync(fd: usize) -> Result<usize> {
+    call(82, [fd, 0, 0, 0, 0])
+}

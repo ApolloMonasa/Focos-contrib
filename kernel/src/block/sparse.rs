@@ -405,3 +405,122 @@ impl BlockDevice for SparseBlockDevice {
         Ok(())
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionInfo {
+    pub number: usize,
+    pub start_block: u64,
+    pub block_count: u64,
+}
+type Partition = (PartitionInfo, Arc<dyn SharedBlockDevice>);
+
+pub(super) fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for b in bytes {
+        crc ^= u32::from(*b);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb88320 & 0u32.wrapping_sub(crc & 1));
+        }
+    }
+    !crc
+}
+fn le32(b: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes(b[i..i + 4].try_into().unwrap())
+}
+fn le64(b: &[u8], i: usize) -> u64 {
+    u64::from_le_bytes(b[i..i + 8].try_into().unwrap())
+}
+
+/// 保留磁盘槽号。保护性 MBR 只允许进入 GPT 校验路径。
+pub fn probe_partitions(dev: &Arc<dyn SharedBlockDevice>) -> Result<Vec<Partition>, BlockError> {
+    let mut parts: Vec<Partition> = Vec::new();
+    let blocks = dev.block_count();
+    if blocks < 2 {
+        return Ok(parts);
+    }
+    let mut m = [0; BLOCK_SIZE];
+    dev.read_block(0, &mut m)?;
+    if m[510..] != [0x55, 0xaa] || &m[82..90] == b"FAT32   " {
+        return Ok(parts);
+    }
+    let mut add = |number, start: u64, count: u64| -> Result<(), BlockError> {
+        let Some(end) = start.checked_add(count) else {
+            return Ok(());
+        };
+        if start == 0
+            || count == 0
+            || end > blocks
+            || parts
+                .iter()
+                .any(|(p, _)| start < p.start_block + p.block_count && end > p.start_block)
+        {
+            return Ok(());
+        }
+        parts.push((
+            PartitionInfo {
+                number,
+                start_block: start,
+                block_count: count,
+            },
+            Arc::new(PartitionBlockDevice::new(dev.clone(), start, count)?),
+        ));
+        Ok(())
+    };
+    let entries = m[446..510].as_chunks::<16>().0.iter();
+    if !entries.clone().any(|e| e[4] == 0xee) {
+        for (i, e) in entries.enumerate() {
+            if !matches!(e[4], 0 | 5 | 15 | 0x85) {
+                add(i + 1, le32(e, 8).into(), le32(e, 12).into())?;
+            }
+        }
+        return Ok(parts);
+    }
+    if blocks < 3 {
+        return Ok(parts);
+    }
+    let mut h = [0; BLOCK_SIZE];
+    dev.read_block(1, &mut h)?;
+    let size = le32(&h, 12) as usize;
+    let expected = le32(&h, 16);
+    h[16..20].fill(0);
+    if &h[..8] != b"EFI PART"
+        || !(92..=BLOCK_SIZE).contains(&size)
+        || crc32(&h[..size]) != expected
+        || le64(&h, 24) != 1
+    {
+        return Ok(parts);
+    }
+    let (first, last, lba) = (le64(&h, 40), le64(&h, 48), le64(&h, 72));
+    let (n, stride) = (le32(&h, 80) as usize, le32(&h, 84) as usize);
+    if !(1..=128).contains(&n)
+        || !(128..=BLOCK_SIZE).contains(&stride)
+        || !stride.is_multiple_of(8)
+        || lba < 2
+        || first > last
+        || last >= blocks
+    {
+        return Ok(parts);
+    }
+    let bytes = n * stride;
+    let sectors = bytes.div_ceil(BLOCK_SIZE);
+    if lba
+        .checked_add(sectors as u64)
+        .is_none_or(|end| end > first)
+    {
+        return Ok(parts);
+    }
+    let mut table = alloc::vec![0;sectors*BLOCK_SIZE];
+    for (i, sector) in table.as_chunks_mut::<BLOCK_SIZE>().0.iter_mut().enumerate() {
+        dev.read_block(lba + i as u64, sector)?;
+    }
+    if crc32(&table[..bytes]) != le32(&h, 88) {
+        return Ok(parts);
+    }
+    for (i, e) in table[..bytes].chunks_exact(stride).enumerate() {
+        let (a, b) = (le64(e, 32), le64(e, 40));
+        if e[..16] != [0; 16] && a >= first && b >= a && b <= last {
+            add(i + 1, a, b - a + 1)?;
+        }
+    }
+    Ok(parts)
+}

@@ -38,3 +38,38 @@ booti 0x60000000 - ${fdtcontroladdr}
 - `make vf2-smoke` 在双 hart QEMU virt 上运行 VisionFive2 ELF，核对定时中断和串口收发，并校验裸镜像的加载字节及 U-Boot 重定位地址。日志位于 `target/evidence/vf2-qemu-sim.log`。
 - `make check` 通过（121 项 Rust 单测、98 项 Python 单测、251/251 差分契约检查）。变基前另用 Alpine RISC-V Linux `6.18.63-0-lts` 跑完五组差分测试，251 项结果零差异。
 - **2026-12-18 VisionFive2 8 GiB 真板冷启动实测通过**（代码提交 `3fdfbfa50ff996753b01bacb3f4ba562b7241166`，`focos-vf2.bin` SHA-256 `e618130741949ff14e57fe6a5c42f34408a55dbc37743b6abefa6e606e45a146`，`focos-vf2.elf` SHA-256 `4d46c1053fa9ff84f4fe95708f929a098b6ce63fd1f7a74d50c5190cce2f0701`，固件 OpenSBI `VF2_515_v3.6.1` + U-Boot `2021.10`）：U-Boot `booti` 从 `0x60000000` 重定位至 `0x80200000`，启动 hart 1 接管 `snps,dw-apb-uart@0x10000000`（`shift=2, width=4, irq=masked`）并探测到 `sdio-mmio: [16010000, 16020000]`，完成 `timer: pending masked and delivered`、`BOARDCHECK_TIMER_OK delta_ns=30042750`、自有 UART 交互输入回显 `BOARDCHECK_UART_RX:vf2-uart-ping`、定时抢占 `preemptions=1`、`BOARDCHECK_PASS` 与唯一一行 `FOCOS_BOOT_OK`。完整脱敏串口节选见 [真板冷启动证据](evidence/BOARD-001-20261218.txt)。
+
+## #3 SD 读写验收（待上板运行归档）
+
+新版镜像由内核 `dw_mshc` 驱动接管 SD 卡。串口应打印控制器地址、扇区数、寻址模式和总线宽度。空槽跳过。驱动轮询 FIFO 直接传输（PIO），关闭 DMA，全程 `INTMASK=0`，`driver_buffer_bytes=0`。每次 CMD24 写完等待 DAT0 释放，`flush` 再检查 DATA_BUSY 和 CMD13，确认卡无错误、已就绪且处于传输态。这里没有断电保护保证。
+
+整盘 `/dev/mmcblk0` 永远只读。GPT 头和表项数组均须通过 CRC32，失败不回退到 MBR。传统 MBR 仅识别主分区。节点按原槽号编号，p1 到 p4 永远只读，其余默认只读。只有 `focos.sd-rw-part=5` 这样的显式参数才开放对应分区。非法值、重复指定或小于 5 会停止启动。默认从内嵌 CPIO 启动。另可用 `root=/dev/mmcblk0p6` 指定已有的 Ext4 根卷。
+
+### 先只读核对启动盘
+
+把新镜像放到 p3，每次上电打断 U-Boot 后执行以下三行。后续两次启动只替换第一行。
+
+```text
+setenv bootargs "focos.user-init=/sbin/sdcheck -- --mode=readonly --boot-fat=/dev/mmcblk0p3"
+fatload mmc 1:3 0x60000000 focos-vf2.bin
+booti 0x60000000 - ${fdtcontroladdr}
+```
+
+核对分区列表、`SDCHECK_BOOTFAT_OK size=...` 和 `SDCHECK_READONLY_PASS`。程序尝试向整盘和 p3 写回原扇区，要求写入被拒且控制器写提交为零。省略参数时也会检查存在的 p3。
+
+### 专用 p5 写入与重启读回
+
+仅在已备份的测试卡上操作。先在 Linux 用 `lsblk -o NAME,SIZE,MODEL,FSTYPE,MOUNTPOINTS` 核实卡并卸载各分区。以下假定读卡器为 `/dev/mmcblk0`。先用 `sudo sgdisk -p /dev/mmcblk0` 确认 GPT 的第 5 槽为空且有至少 256 MiB 连续空闲空间。若布局不符就停止，不能格式化已有分区。
+
+```sh
+sudo sgdisk -n 5:0:+256M -t 5:0700 -c 5:FOCOS_TEST /dev/mmcblk0
+sudo partprobe /dev/mmcblk0
+lsblk -o NAME,SIZE,PARTLABEL,MOUNTPOINTS /dev/mmcblk0
+```
+
+确认 p5 是刚创建、未挂载的 256 MiB FOCOS_TEST 后，执行 `sudo mkfs.fat -F 32 -n FOCOS_TEST /dev/mmcblk0p5`。安全弹出并插回板上。
+
+1. 写入时用 `setenv bootargs "focos.sd-rw-part=5 focos.user-init=/sbin/sdcheck -- --mode=write-fat32 --dev=mmcblk0p5"`。等到 `SDCHECK_FAT32_WRITE_SYNC_OK dev=mmcblk0p5 bytes=24576` 和 `FOCOS_BOOT_OK` 后断电。
+2. 重新上电，用 `setenv bootargs "focos.user-init=/sbin/sdcheck -- --mode=verify-fat32 --dev=mmcblk0p5"`。程序冷重置缓存、只读挂载并逐字节校验。保存含 `SDCHECK_FAT32_VERIFY_OK dev=mmcblk0p5 bytes=24576`、退出码和启动完成标志的串口日志，并记录两次使用的镜像摘要。
+
+`make vf2-smoke` 需要宿主提供 `mkfs.ext4` 和 `mkfs.fat`。它用两次独立 QEMU 启动验证临时 VirtIO FAT32 盘 `vda2` 的文件持久化，不能验证 JH7110 的时钟、引脚和 SD 控制器。

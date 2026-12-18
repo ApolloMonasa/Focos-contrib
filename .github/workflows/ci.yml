@@ -29,7 +29,7 @@ jobs:
           printf 'https://mirrors.edge.kernel.org/ubuntu/\tpriority:1\nhttps://archive.ubuntu.com/ubuntu/\tpriority:2\nhttps://security.ubuntu.com/ubuntu/\tpriority:3\n' | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
           apt_options=(-o Acquire::Retries=1 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15)
           sudo apt "${apt_options[@]}" -o APT::Update::Error-Mode=any update
-          sudo apt "${apt_options[@]}" install -y --no-install-recommends qemu-system-misc e2fsprogs
+          sudo apt "${apt_options[@]}" install -y --no-install-recommends qemu-system-misc e2fsprogs dosfstools
       - name: Install pinned Rust
         run: rustup toolchain install 1.99.0 --profile minimal --component rustfmt --component clippy --target riscv64gc-unknown-none-elf --no-self-update
       - name: Verify build, tests, devices, and user processes

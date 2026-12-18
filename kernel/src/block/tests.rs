@@ -627,3 +627,80 @@ fn fat32_over_block_cache_reduces_submissions_and_exhibits_cyclic_thrashing_belo
     assert!(large.1 <= (FAT_CHAIN_SECTORS + 1) as u64);
     assert!(large.1 * 10 < bypass.1);
 }
+
+#[test]
+fn gpt_slots_bounds_and_checksums() {
+    use super::{probe_partitions, sparse::crc32};
+    assert_eq!(crc32(b"123456789"), 0xcbf43926);
+    let d: Arc<dyn SharedBlockDevice> =
+        Arc::new(MutexBlockDevice::new(SparseBlockDevice::new(100, 5), false));
+    let mut m = [0; 512];
+    m[510..].copy_from_slice(&[85, 170]);
+    m[450] = 0xee;
+    m[454] = 1;
+    m[458] = 99;
+    d.write_block(0, &m).unwrap();
+    let mut t = [0; 1024];
+    for (i, a, b) in [
+        (2, 10, 20),
+        (3, 20, 25),
+        (4, 30, 39),
+        (5, 40, 99),
+        (6, 4, 8),
+    ] {
+        let e = &mut t[i * 136..];
+        e[0] = 1;
+        e[32] = a;
+        e[40] = b;
+    }
+    let mut h = [0; 512];
+    h[..8].copy_from_slice(b"EFI PART");
+    h[12] = 92;
+    h[24] = 1;
+    h[40] = 5;
+    h[48] = 95;
+    h[72] = 2;
+    h[80] = 7;
+    h[84] = 136;
+    h[88..92].copy_from_slice(&crc32(&t[..952]).to_le_bytes());
+    let crc = crc32(&h[..92]);
+    h[16..20].copy_from_slice(&crc.to_le_bytes());
+    d.write_block(1, &h).unwrap();
+    d.write_block(2, &t[..512]).unwrap();
+    d.write_block(3, &t[512..]).unwrap();
+    let parts = probe_partitions(&d).unwrap();
+    assert_eq!(parts.len(), 2);
+    assert_eq!((parts[0].0.number, parts[0].1.block_count()), (3, 11));
+    assert_eq!(parts[1].0.number, 5);
+    h[20] ^= 1;
+    d.write_block(1, &h).unwrap();
+    assert!(probe_partitions(&d).unwrap().is_empty());
+    h[20] ^= 1;
+    d.write_block(1, &h).unwrap();
+    t[951] ^= 1;
+    d.write_block(3, &t[512..]).unwrap();
+    assert!(probe_partitions(&d).unwrap().is_empty());
+}
+#[test]
+fn mbr_slots_and_superfloppy() {
+    let d: Arc<dyn SharedBlockDevice> =
+        Arc::new(MutexBlockDevice::new(SparseBlockDevice::new(100, 1), false));
+    let mut m = [0; 512];
+    m[510..].copy_from_slice(&[85, 170]);
+    for (e, (ty, a, n)) in
+        m[446..510]
+            .chunks_exact_mut(16)
+            .zip([(5, 1, 9), (12, 10, 20), (12, 29, 20), (12, 99, 2)])
+    {
+        e[4] = ty;
+        e[8] = a;
+        e[12] = n;
+    }
+    d.write_block(0, &m).unwrap();
+    let p = super::probe_partitions(&d).unwrap();
+    assert_eq!(p.len(), 1);
+    assert_eq!(p[0].0.number, 2);
+    m[82..90].copy_from_slice(b"FAT32   ");
+    d.write_block(0, &m).unwrap();
+    assert!(super::probe_partitions(&d).unwrap().is_empty());
+}
