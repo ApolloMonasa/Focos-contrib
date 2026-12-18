@@ -386,6 +386,25 @@ pub fn pid_id_map_read(pid: Option<u64>, is_gid: bool) -> Result<String, FsError
     .unwrap_or(Err(FsError::NotFound))
 }
 
+pub fn pid_ns_id(pid: Option<u64>, name: &str) -> Result<u64, FsError> {
+    with_active_proc_view(|scheduler, caller| {
+        let target_tgid = match pid {
+            None => caller.tgid,
+            Some(p) => usize::try_from(p).map_err(|_| FsError::NotFound)?,
+        };
+        let target = find_live_target(scheduler, caller, target_tgid).ok_or(FsError::NotFound)?;
+        match name {
+            "uts" => Ok(target.uts_ns.borrow().ns_id()),
+            "ipc" => Ok(target.ipc_ns.borrow().ns_id()),
+            "net" => Ok(target.net_ns.ns_id()),
+            "pid" => Ok(target.pid_ns.ns_id()),
+            "mnt" => Ok(0xE000_0000u64.wrapping_add(target.mount_ns.id())),
+            _ => Err(FsError::NotFound),
+        }
+    })
+    .unwrap_or(Err(FsError::NotFound))
+}
+
 pub fn pid_user_ns_id(pid: Option<u64>) -> Result<u64, FsError> {
     with_active_proc_view(|scheduler, caller| {
         let target_tgid = match pid {
@@ -719,28 +738,66 @@ impl CgroupTaskBridge for RuntimeCgroupBridge {
         tgid_exists(tgid)
     }
 
-    fn current_fs_creds(&self) -> Option<(crate::fs::FsCreds, bool)> {
+    fn resolve_pid(&self, pid: usize) -> Option<usize> {
+        with_active_proc_view(|_, caller| caller.pid_ns.global_of(pid)).flatten()
+    }
+
+    fn format_pid(&self, global_tgid: usize) -> Option<usize> {
         with_active_proc_view(|_, caller| {
-            (
+            let vpid = caller.pid_ns.vpid_of(global_tgid);
+            (vpid != 0).then_some(vpid)
+        })
+        .flatten()
+    }
+
+    fn kill_processes(&self, targets: &[usize]) -> Result<(), FsError> {
+        with_active_proc_view(|scheduler, caller| {
+            for &id in targets {
+                if id != 1
+                    && let Some(target) = find_live_target(scheduler, caller, id)
+                {
+                    let _ = target.queue_group_signal(
+                        super::signal::Info::kernel(super::abi::SIGKILL).with_force_init(),
+                    );
+                }
+            }
+        })
+        .ok_or(FsError::PermissionDenied)
+    }
+
+    fn opener_root(&self) -> Option<u64> {
+        with_active_proc_view_opener(|_, caller, o| {
+            o.map_or_else(|| caller.cgroup_root_id(), |c| c.cgroup_root)
+        })
+        .flatten()
+    }
+    fn current_fs_creds(&self) -> Option<(crate::fs::FsCreds, bool)> {
+        with_active_proc_view_opener(|_, caller, opener| match opener {
+            Some(o) => (
+                o.fs.clone(),
+                o.user_ns.is_root() && o.cap_effective & super::abi::CAP_SYS_ADMIN != 0,
+            ),
+            None => (
                 caller.fs_creds(),
                 caller.has_init_cap(super::abi::CAP_SYS_ADMIN),
-            )
+            ),
         })
     }
 
     fn can_move_target(&self, tgid: usize) -> Result<(), FsError> {
-        with_active_proc_view(|scheduler, caller| {
-            if caller.has_init_cap(super::abi::CAP_SYS_ADMIN) {
+        with_active_proc_view_opener(|scheduler, caller, opener| {
+            let o = opener.cloned().unwrap_or_else(|| caller.opener_creds());
+            if o.user_ns.is_root() && o.cap_effective & super::abi::CAP_SYS_ADMIN != 0 {
                 return Ok(());
             }
             let target = find_live_target(scheduler, caller, tgid).ok_or(FsError::NoSuchProcess)?;
-            if caller.creds.euid == target.creds.uid || caller.creds.euid == target.creds.suid {
+            if o.euid == target.creds.uid || o.euid == target.creds.suid {
                 Ok(())
             } else {
                 Err(FsError::PermissionDenied)
             }
         })
-        .unwrap_or(Ok(()))
+        .unwrap_or(Err(FsError::PermissionDenied))
     }
 }
 
@@ -755,7 +812,7 @@ pub fn cgroup_hierarchy() -> Arc<CgroupHierarchy> {
 pub fn cgroups_text() -> String {
     let count = cgroup_hierarchy().cgroup_count();
     format!(
-        "#subsys_name\thierarchy\tnum_cgroups\tenabled\npids\t0\t{count}\t1\nmemory\t0\t{count}\t1\ncpu\t0\t{count}\t1\n"
+        "#subsys_name\thierarchy\tnum_cgroups\tenabled\npids\t0\t{count}\t1\nmemory\t0\t{count}\t1\ncpu\t0\t{count}\t1\ncpuset\t0\t{count}\t1\n"
     )
 }
 
@@ -773,5 +830,25 @@ pub fn pid_cgroup_path(pid: Option<u64>) -> Result<String, FsError> {
             tgid
         }
     };
-    Ok(cgroup_hierarchy().path_of_process(tgid))
+    let h = cgroup_hierarchy();
+    Ok(
+        match with_active_proc_view(|_, caller| caller.cgroup_root.clone()).flatten() {
+            Some(root) => h.relative_path(tgid, &root),
+            None => h.path_of_process(tgid),
+        },
+    )
+}
+
+pub fn queues_max(new: Option<usize>) -> Result<usize, FsError> {
+    with_active_proc_view(|_, caller| {
+        let mut ipc = caller.ipc_ns.borrow_mut();
+        if let Some(n) = new {
+            if !caller.has_init_cap(super::abi::CAP_SYS_ADMIN) {
+                return Err(FsError::PermissionDenied);
+            }
+            ipc.queues_max = Some(n);
+        }
+        Ok(ipc.queues_max.unwrap_or(256))
+    })
+    .unwrap_or(Err(FsError::PermissionDenied))
 }

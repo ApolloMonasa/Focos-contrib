@@ -7,6 +7,7 @@ mod filemap;
 mod files;
 mod futex;
 mod memory;
+mod mqueue;
 mod poll;
 mod rt_prio;
 pub mod runtime;
@@ -261,11 +262,16 @@ pub(super) struct IdMapExtent {
     pub count: u32,
 }
 
-static NEXT_USER_NS_ID: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0xF000_0001);
+static NEXT_NS_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0xF000_0001);
+
+pub(super) fn alloc_ns_id() -> u64 {
+    NEXT_NS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+}
 
 #[derive(Clone)]
 pub(super) struct OpenerCreds {
+    pub cgroup_root: Option<u64>,
+    pub fs: FsCreds,
     pub euid: u32,
     pub egid: u32,
     pub cap_effective: u64,
@@ -291,7 +297,7 @@ impl UserNamespace {
             count: u32::MAX,
         }];
         Rc::new(Self {
-            id: NEXT_USER_NS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+            id: alloc_ns_id(),
             level: 0,
             parent: None,
             owner_uid: 0,
@@ -313,7 +319,7 @@ impl UserNamespace {
             return Err(EPERM);
         }
         Ok(Rc::new(Self {
-            id: NEXT_USER_NS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+            id: alloc_ns_id(),
             level: parent.level + 1,
             parent: Some(parent.clone()),
             owner_uid,
@@ -699,6 +705,7 @@ struct DeadThreads {
 const MAX_PID_NS_LEVEL: usize = 32;
 
 pub(super) struct PidNamespace {
+    ns_id: u64,
     level: usize,
     parent: Option<Rc<PidNamespace>>,
     next_vpid: Cell<usize>,
@@ -711,6 +718,7 @@ pub(super) struct PidNamespace {
 impl PidNamespace {
     fn root() -> Rc<Self> {
         Rc::new(Self {
+            ns_id: alloc_ns_id(),
             level: 0,
             parent: None,
             next_vpid: Cell::new(2),
@@ -726,6 +734,7 @@ impl PidNamespace {
             return Err(ENOSPC);
         }
         Ok(Rc::new(Self {
+            ns_id: alloc_ns_id(),
             level: parent.level + 1,
             parent: Some(parent.clone()),
             next_vpid: Cell::new(1),
@@ -734,6 +743,10 @@ impl PidNamespace {
             child_reaper_tgid: Cell::new(None),
             dead: Cell::new(false),
         }))
+    }
+
+    pub(super) fn ns_id(&self) -> u64 {
+        self.ns_id
     }
 
     pub(super) fn is_root(&self) -> bool {
@@ -864,6 +877,7 @@ impl PidNamespace {
 
 #[derive(Clone)]
 struct UtsNamespace {
+    ns_id: u64,
     nodename: [u8; 65],
     domainname: [u8; 65],
     user_ns: Rc<UserNamespace>,
@@ -874,6 +888,7 @@ impl UtsNamespace {
         let mut nodename = [0u8; 65];
         nodename[..5].copy_from_slice(b"focos");
         Self {
+            ns_id: alloc_ns_id(),
             nodename,
             domainname: [0u8; 65],
             user_ns,
@@ -882,17 +897,42 @@ impl UtsNamespace {
 
     fn clone_in(&self, user_ns: Rc<UserNamespace>) -> Self {
         Self {
+            ns_id: alloc_ns_id(),
             nodename: self.nodename,
             domainname: self.domainname,
             user_ns,
         }
     }
+
+    fn ns_id(&self) -> u64 {
+        self.ns_id
+    }
 }
 
-#[derive(Default)]
 struct IpcNamespace {
+    ns_id: u64,
+    queues_max: Option<usize>,
+    queues: BTreeMap<alloc::string::String, mqueue::Queue>,
     sysv: sysv_ipc::SysvIpcTable,
     shm: Rc<shm::ShmTable>,
+}
+
+impl Default for IpcNamespace {
+    fn default() -> Self {
+        Self {
+            ns_id: alloc_ns_id(),
+            queues_max: None,
+            queues: BTreeMap::new(),
+            sysv: sysv_ipc::SysvIpcTable::default(),
+            shm: Rc::new(shm::ShmTable::default()),
+        }
+    }
+}
+
+impl IpcNamespace {
+    fn ns_id(&self) -> u64 {
+        self.ns_id
+    }
 }
 
 impl Drop for IpcNamespace {
@@ -904,21 +944,30 @@ impl Drop for IpcNamespace {
 
 struct NetNamespace {
     id: u64,
+    ns_id: u64,
 }
 
 impl NetNamespace {
     fn root() -> Self {
-        Self { id: 0 }
+        Self {
+            id: 0,
+            ns_id: alloc_ns_id(),
+        }
     }
 
     fn new_isolated() -> Self {
         Self {
             id: crate::net::alloc_namespace_id(),
+            ns_id: alloc_ns_id(),
         }
     }
 
     fn id(&self) -> u64 {
         self.id
+    }
+
+    fn ns_id(&self) -> u64 {
+        self.ns_id
     }
 }
 
@@ -940,6 +989,7 @@ struct Task {
     did_exec: bool,
     exit_signal: usize,
     files: Rc<ProcessFiles>,
+    cgroup_root: Option<Arc<[u64]>>,
     mount_ns: Arc<MountNamespace>,
     pid_ns: Rc<PidNamespace>,
     pid_ns_for_children: Rc<PidNamespace>,
@@ -1061,8 +1111,14 @@ impl Task {
         target_uid_triple == [my_uid; 3] && target_gid_triple == [my_gid; 3]
     }
 
+    fn cgroup_root_id(&self) -> Option<u64> {
+        self.cgroup_root.as_deref()?.first().copied()
+    }
+
     pub(super) fn opener_creds(&self) -> OpenerCreds {
         OpenerCreds {
+            cgroup_root: self.cgroup_root_id(),
+            fs: self.fs_creds(),
             euid: self.creds.euid,
             egid: self.creds.egid,
             cap_effective: self.creds.cap_effective,
@@ -1184,6 +1240,11 @@ impl TaskPath {
 }
 
 enum Wait {
+    Mq {
+        queue: mqueue::Queue,
+        send: bool,
+        deadline: Option<u64>,
+    },
     Read(usize),
     TimedRead {
         fd: usize,
@@ -1231,6 +1292,7 @@ impl Wait {
     fn external_wakeup(&self, fds: &Fds) -> bool {
         match self {
             Self::Futex(f) => f.deadline.is_some(),
+            Self::Mq { deadline, .. } => deadline.is_some(),
             Self::SemOp(s) => s.deadline.is_some(),
             Self::TimedRead { .. } | Self::Until(..) | Self::SignalSet(_, _, Some(_)) => true,
             Self::TtyRead { fd, deadline, .. } => {
@@ -1314,7 +1376,29 @@ struct Zombie {
     user_ns: Rc<UserNamespace>,
 }
 
+// 打开时固定命名空间，目标退出或随后 unshare 不改变句柄。
+#[derive(Clone)]
+enum Namespace {
+    Uts(Rc<RefCell<UtsNamespace>>),
+    Ipc(Rc<RefCell<IpcNamespace>>),
+    Net(Rc<NetNamespace>),
+    Pid(Rc<PidNamespace>),
+    Mount(Arc<MountNamespace>),
+}
+
+impl Namespace {
+    fn ns_id(&self) -> u64 {
+        match self {
+            Self::Uts(n) => n.borrow().ns_id(),
+            Self::Ipc(n) => n.borrow().ns_id(),
+            Self::Net(n) => n.ns_id(),
+            Self::Pid(n) => n.ns_id(),
+            Self::Mount(n) => 0xE000_0000u64.wrapping_add(n.id()),
+        }
+    }
+}
 struct Scheduler {
+    async_files: BTreeMap<u64, signal::AsyncFile>,
     timer: Timer,
     ready: RunQueue<Task>,
     blocked: Vec<(Task, Wait)>,
@@ -1449,6 +1533,7 @@ impl Scheduler {
     }
 
     fn wake(&mut self, mut running: Option<&mut Task>) -> bool {
+        self.notify_async_files(running.as_deref());
         let mut i = 0;
         let mut wrote = self.flush_parent_notices(running.as_deref());
         let mut timer_updates = signal::TimerUpdates::default();
@@ -1511,6 +1596,20 @@ impl Scheduler {
                 true
             } else {
                 match wait {
+                    Wait::Mq {
+                        queue,
+                        send,
+                        deadline,
+                    } => {
+                        if queue.borrow().ready(*send) {
+                            true
+                        } else if deadline.is_some_and(|d| hal::read_time() >= d) {
+                            task.finish(-ETIMEDOUT);
+                            true
+                        } else {
+                            false
+                        }
+                    }
                     Wait::Read(fd) => !task.fds.get(*fd).is_ok_and(|f| !f.read_ready()),
                     Wait::TimedRead { fd, deadline } => {
                         // 数据和定时器同时就绪时先重试读取。超时直接结束系统调用，
@@ -1871,6 +1970,7 @@ impl Scheduler {
                 | abi::CLONE_FS
                 | abi::CLONE_FILES
                 | abi::CLONE_PIDFD
+                | abi::CLONE_NEWCGROUP
                 | abi::CLONE_NEWNS
                 | abi::CLONE_NEWPID
                 | abi::CLONE_NEWUSER
@@ -1895,7 +1995,12 @@ impl Scheduler {
         {
             return Err(EINVAL);
         }
-        if (new_mount_ns || new_pid_ns || new_uts_ns || new_ipc_ns || new_net_ns)
+        if (flags & abi::CLONE_NEWCGROUP != 0
+            || new_mount_ns
+            || new_pid_ns
+            || new_uts_ns
+            || new_ipc_ns
+            || new_net_ns)
             && !new_user_ns
             && !task.ns_capable(&task.user_ns, abi::CAP_SYS_ADMIN)
         {
@@ -2126,6 +2231,11 @@ impl Scheduler {
             child_creds.securebits = 0;
         }
         let child = Task {
+            cgroup_root: if flags & abi::CLONE_NEWCGROUP != 0 {
+                Some(runtime::cgroup_hierarchy().namespace_root(task.tgid))
+            } else {
+                task.cgroup_root.clone()
+            },
             pid,
             tgid: if thread { task.tgid } else { pid },
             parent: if thread { task.parent } else { task.tgid },
@@ -2960,6 +3070,7 @@ impl Scheduler {
                                 match w {
                                     Wait::Until(d, _) | Wait::SignalSet(_, _, Some(d)) => Some(*d),
                                     Wait::Futex(f) => f.deadline,
+                                    Wait::Mq { deadline, .. } => *deadline,
                                     Wait::SemOp(s) => s.deadline,
                                     Wait::TimedRead { deadline, .. } => Some(*deadline),
                                     Wait::TtyRead { deadline, .. } => *deadline,
@@ -3363,6 +3474,7 @@ pub unsafe fn run(
     runtime::cgroup_hierarchy().reset();
     let _ = runtime::cgroup_hierarchy().try_register_process(1, None);
     let mut sched = Scheduler {
+        async_files: BTreeMap::new(),
         timer: Timer::start(frequency),
         ready: RunQueue::new(),
         blocked: Vec::new(),
@@ -3373,6 +3485,7 @@ pub unsafe fn run(
     };
     let root_pid_ns = PidNamespace::root();
     let init = Task {
+        cgroup_root: None,
         pid: 1,
         tgid: 1,
         parent: 0,

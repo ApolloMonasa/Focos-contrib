@@ -1099,6 +1099,19 @@ fn proc_exposes_sys_constants_maps_and_fd_symlinks() {
     let vfs = Vfs::new(tmpfs(1));
     vfs.mount("/proc", Arc::new(ProcFs::new(Arc::new(Provider))))
         .unwrap();
+    let ns = vfs
+        .open("/", "/proc/42/ns/uts", OpenFlags::PATH, 0)
+        .unwrap();
+    let reopened = ns.reopen_proc_namespace(false).unwrap();
+    assert_eq!(ns.identity(), reopened.identity());
+    assert_eq!(ns.read(&mut [0; 1]), Err(FsError::BadFd));
+    assert_eq!(reopened.read(&mut [0; 1]), Ok(0));
+    let maps = vfs.open("/", "/proc/42/maps", OpenFlags::PATH, 0).unwrap();
+    assert!(matches!(
+        maps.reopen_proc_namespace(false),
+        Err(FsError::InvalidInput)
+    ));
+
     let read = |path, creds: &FsCreds| {
         let file = vfs.open_as("/", path, OpenFlags::RDONLY, 0, creds).unwrap();
         let mut text = [0; 256];
@@ -2122,6 +2135,48 @@ fn inotify_tracks_create_modify_rename_delete_oneshot_and_unmount() {
 }
 
 #[test]
+fn cgroup_namespace_root_survives_removal_and_releases_last_reference() {
+    use crate::fs::{CgroupFs, CgroupHierarchy};
+    let hierarchy = Arc::new(CgroupHierarchy::default());
+    hierarchy.try_register_process(1, None).unwrap();
+    let vfs = Vfs::new(tmpfs(1));
+    vfs.mkdir("/", "/cg", 0o755).unwrap();
+    vfs.mount("/cg", CgroupFs::new(hierarchy.clone())).unwrap();
+    let move_to = |path: &str| {
+        let file = vfs.open("/", path, OpenFlags::WRONLY, 0).unwrap();
+        assert_eq!(file.write(b"1").unwrap(), 1);
+    };
+    vfs.mkdir("/", "/cg/a", 0o755).unwrap();
+    vfs.mkdir("/", "/cg/a/b", 0o755).unwrap();
+    move_to("/cg/a/b/cgroup.procs");
+    let root = hierarchy.namespace_root(1);
+    let inherited = root.clone();
+    let weak = Arc::downgrade(&root);
+    drop(root);
+    move_to("/cg/cgroup.procs");
+    vfs.rmdir("/", "/cg/a/b").unwrap();
+    vfs.rmdir("/", "/cg/a").unwrap();
+    assert_eq!(hierarchy.relative_path(1, &inherited), "/../..");
+    // 删除次数超过存活节点上限，同名目录不能与旧观察根混淆。
+    for _ in 0..1024 {
+        vfs.mkdir("/", "/cg/a", 0o755).unwrap();
+        move_to("/cg/a/cgroup.procs");
+        let temporary = hierarchy.namespace_root(1);
+        let probe = Arc::downgrade(&temporary);
+        assert_eq!(hierarchy.relative_path(1, &inherited), "/../../a");
+        move_to("/cg/cgroup.procs");
+        vfs.rmdir("/", "/cg/a").unwrap();
+        assert_eq!(hierarchy.relative_path(1, &temporary), "/..");
+        drop(temporary);
+        assert!(probe.upgrade().is_none());
+        assert_eq!(hierarchy.cgroup_count(), 1);
+    }
+    drop(inherited);
+    assert!(weak.upgrade().is_none());
+    vfs.umount("/cg").unwrap();
+}
+
+#[test]
 fn cgroupfs_hierarchy_controllers_pids_and_memory_limits() {
     use crate::fs::{CGROUP2_SUPER_MAGIC, CgroupFs, CgroupHierarchy};
     use alloc::string::String;
@@ -2148,14 +2203,24 @@ fn cgroupfs_hierarchy_controllers_pids_and_memory_limits() {
         f.write(text.as_bytes()).unwrap()
     };
 
-    assert_eq!(read_str("/cgroup/cgroup.controllers"), "pids memory cpu\n");
-    write_str("/cgroup/cgroup.subtree_control", "+pids +memory +cpu");
+    assert_eq!(
+        read_str("/cgroup/cgroup.controllers"),
+        "pids memory cpu cpuset\n"
+    );
+    write_str(
+        "/cgroup/cgroup.subtree_control",
+        "+pids +memory +cpu +cpuset",
+    );
     assert_eq!(
         read_str("/cgroup/cgroup.subtree_control"),
-        "pids memory cpu\n"
+        "pids memory cpu cpuset\n"
     );
 
     vfs.mkdir("/", "/cgroup/child", 0o755).unwrap();
+    assert_eq!(read_str("/cgroup/child/cpuset.cpus"), "\n");
+    write_str("/cgroup/child/cpuset.cpus", "0");
+    assert_eq!(read_str("/cgroup/child/cpuset.cpus"), "0\n");
+    assert_eq!(read_str("/cgroup/child/cpuset.mems.effective"), "0\n");
     write_str("/cgroup/child/cgroup.procs", "1\n");
     assert_eq!(hierarchy.path_of_process(1), "/child");
     assert_eq!(read_str("/cgroup/child/pids.current"), "1\n");
@@ -2235,7 +2300,7 @@ fn cgroupfs_hierarchy_controllers_pids_and_memory_limits() {
     assert_eq!(read_str("/cgroup/child/cgroup.procs"), "1\n2\n");
     assert_eq!(
         read_str("/cgroup/tmp_259/cgroup.controllers"),
-        "pids memory cpu\n"
+        "pids memory cpu cpuset\n"
     );
     for i in 0..260u32 {
         let path = alloc::format!("/cgroup/tmp_{i}");
@@ -2244,9 +2309,17 @@ fn cgroupfs_hierarchy_controllers_pids_and_memory_limits() {
 
     hierarchy.unregister_process(2);
     assert_eq!(read_str("/cgroup/child/memory.current"), "0\n");
+    let removed_root = hierarchy.namespace_root(1);
     write_str("/cgroup/cgroup.procs", "1\n");
     assert_eq!(hierarchy.path_of_process(1), "/");
     vfs.rmdir("/", "/cgroup/child").unwrap();
+    // 命名空间根子组被 rmdir 后，relative_path 仍应回溯为 /.. 而不是拼出 //other。
+    assert_eq!(hierarchy.relative_path(1, &removed_root), "/..");
+    vfs.mkdir("/", "/cgroup/other", 0o755).unwrap();
+    write_str("/cgroup/other/cgroup.procs", "1\n");
+    assert_eq!(hierarchy.relative_path(1, &removed_root), "/../other");
+    write_str("/cgroup/cgroup.procs", "1\n");
+    vfs.rmdir("/", "/cgroup/other").unwrap();
     vfs.umount("/cgroup").unwrap();
 }
 

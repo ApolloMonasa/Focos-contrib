@@ -110,8 +110,31 @@ fn exit(code: usize) -> ! {
 }
 
 #[panic_handler]
-fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
-    write(2, b"user: assertion failed\n");
+fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    write(2, b"user: assertion failed");
+    if let Some(location) = info.location() {
+        let mut line = location.line();
+        let mut digits = [0u8; 10];
+        let mut i = digits.len();
+        while line != 0 {
+            i -= 1;
+            digits[i] = b'0' + (line % 10) as u8;
+            line /= 10;
+        }
+        write(2, b" at ");
+        write(
+            2,
+            location
+                .file()
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or("init.rs")
+                .as_bytes(),
+        );
+        write(2, b":");
+        write(2, &digits[i..]);
+    }
+    write(2, b"\n");
     exit(111)
 }
 
@@ -1387,7 +1410,8 @@ fn check_mount_namespace() {
             assert_eq!(call(147, 65534, 65534, 65534), 0);
             assert_eq!(call(220, NEWNS | CLONE_FS | 17, 0, 0), -22);
             assert_eq!(call(220, NEWNS | 17, 0, 0), -1);
-            assert_eq!(call(97, NEWNS | (1 << 25), 0, 0), -22);
+            assert_eq!(call(97, NEWNS | (1 << 62), 0, 0), -22);
+            assert_eq!(call(97, NEWNS | (1 << 25), 0, 0), -1);
             assert_eq!(call(97, NEWNS, 0, 0), -1);
             assert_eq!(umount(dst), -1);
             exit(0);
@@ -8894,6 +8918,36 @@ fn check_loop_device() {
     );
 }
 
+fn format_fd_cstr(num: usize, out: &mut [u8; 16]) -> usize {
+    let mut tmp = [0u8; 16];
+    let mut len = 0usize;
+    let mut x = num;
+    if x == 0 {
+        tmp[0] = b'0';
+        len = 1;
+    } else {
+        while x > 0 {
+            tmp[len] = b'0' + (x % 10) as u8;
+            x /= 10;
+            len += 1;
+        }
+        tmp[..len].reverse();
+    }
+    out[..len].copy_from_slice(&tmp[..len]);
+    out[len] = 0;
+    len
+}
+
+fn proc_fd_path(fd: usize) -> [u8; 32] {
+    let mut path = [0; 32];
+    let prefix = b"/proc/self/fd/";
+    let mut digits = [0; 16];
+    let len = format_fd_cstr(fd, &mut digits);
+    path[..prefix.len()].copy_from_slice(prefix);
+    path[prefix.len()..prefix.len() + len].copy_from_slice(&digits[..len]);
+    path
+}
+
 fn check_procfs_unify() {
     const AT_FDCWD: usize = (-100isize) as usize;
     const O_RDONLY: usize = 0;
@@ -9250,25 +9304,7 @@ fn check_procfs_unify() {
     assert!(found_f && found_p && found_e);
 
     // 借助 fd_dir 相对路径 readlinkat 校验三类 fd 目标
-    let format_fd_cstr = |num: usize, out: &mut [u8; 16]| -> usize {
-        let mut tmp = [0u8; 16];
-        let mut len = 0usize;
-        let mut x = num;
-        if x == 0 {
-            tmp[0] = b'0';
-            len = 1;
-        } else {
-            while x > 0 {
-                tmp[len] = b'0' + (x % 10) as u8;
-                x /= 10;
-                len += 1;
-            }
-            tmp[..len].reverse();
-        }
-        out[..len].copy_from_slice(&tmp[..len]);
-        out[len] = 0;
-        len
-    };
+
     let mut name_buf = [0u8; 16];
     let mut link_buf = [0u8; 128];
 
@@ -9617,12 +9653,7 @@ fn check_procfs_unify() {
     );
     assert_eq!(call(NR_CLOSE, pipe_opath as usize, 0, 0), 0);
     // chdir("/proc/self/fd/<pipe>") 返回 -ENOTDIR (-20)，statfs 成功，truncate 返 -EINVAL (-22)
-    let mut pipe_abs = [0u8; 32];
-    let prefix = b"/proc/self/fd/";
-    pipe_abs[..prefix.len()].copy_from_slice(prefix);
-    let plen = format_fd_cstr(p[0] as usize, &mut name_buf);
-    pipe_abs[prefix.len()..prefix.len() + plen].copy_from_slice(&name_buf[..plen]);
-    pipe_abs[prefix.len() + plen] = 0;
+    let pipe_abs = proc_fd_path(p[0] as usize);
     assert_eq!(call(NR_CHDIR, pipe_abs.as_ptr() as usize, 0, 0), -20);
     let mut sfs_buf = [0u8; 120];
     assert_eq!(
@@ -12783,7 +12814,296 @@ fn check_tmpfs_page_store() {
     );
 }
 
+fn check_posix_mq() {
+    const MQ_OPEN: usize = 180;
+    const MQ_UNLINK: usize = 181;
+    const MQ_TIMEDSEND: usize = 182;
+    const MQ_TIMEDRECEIVE: usize = 183;
+    const NEWIPC: usize = 0x0800_0000;
+
+    let ns = call(
+        56,
+        (-100isize) as usize,
+        c"/proc/self/ns/ipc".as_ptr() as usize,
+        0,
+    );
+    assert!(ns >= 0);
+    assert_eq!(read(ns as usize, &mut [0; 1]), 0);
+    let name = c"focos-test".as_ptr() as usize;
+    let attr = [0usize, 3, 8, 0, 0, 0, 0, 0];
+    let fd = syscall(MQ_OPEN, [name, 0x8c2, 0o600, attr.as_ptr() as usize, 0, 0]);
+    assert!(fd >= 0);
+    let fd = fd as usize;
+    assert_eq!(call(25, fd, 1, 0), 1);
+    assert_eq!(call(97, NEWIPC, 0, 0), 0);
+    assert_eq!(call(MQ_OPEN, name, 0, 0), -2);
+    assert_eq!(call(268, ns as usize, 0x0400_0000, 0), -22);
+    assert_eq!(call(268, ns as usize, NEWIPC, 0), 0);
+    assert_eq!(call(57, ns as usize, 0, 0), 0);
+    assert_eq!(call(MQ_UNLINK, name, 0, 0), 0);
+    assert_eq!(call(MQ_OPEN, name, 0, 0), -2);
+
+    // unlink 后 fd 仍然可用。优先级相同时先入先出。
+    let send = |byte: u8, priority: usize| {
+        syscall(
+            MQ_TIMEDSEND,
+            [fd, &byte as *const u8 as usize, 1, priority, 0, 0],
+        )
+    };
+    assert_eq!(send(1, 2), 0);
+    assert_eq!(send(2, 8), 0);
+    assert_eq!(send(3, 8), 0);
+    assert_eq!(send(4, 8), -11);
+    let mut buf = [0u8; 8];
+    let mut priority = 0u32;
+    for (expected, p) in [(2, 8), (3, 8), (1, 2)] {
+        assert_eq!(
+            syscall(
+                MQ_TIMEDRECEIVE,
+                [
+                    fd,
+                    buf.as_mut_ptr() as usize,
+                    8,
+                    &mut priority as *mut u32 as usize,
+                    0,
+                    0
+                ]
+            ),
+            1
+        );
+        assert_eq!((buf[0], priority), (expected, p));
+    }
+    assert_eq!(call(25, fd, 4, 0), 0);
+    let expired = [0u64; 2];
+    assert_eq!(
+        syscall(
+            MQ_TIMEDRECEIVE,
+            [
+                fd,
+                buf.as_mut_ptr() as usize,
+                8,
+                0,
+                expired.as_ptr() as usize,
+                0
+            ]
+        ),
+        -110
+    );
+    let pid = fork();
+    assert!(pid >= 0);
+    if pid == 0 {
+        assert_eq!(send(7, 1), 0);
+        exit(0)
+    }
+    assert_eq!(call(MQ_TIMEDRECEIVE, fd, buf.as_mut_ptr() as usize, 8), 1);
+    assert_eq!(buf[0], 7);
+    assert_eq!(wait(pid), 0);
+
+    // mq_notify：SIGEV_SIGNAL 搭配 signo=0 返回 -EINVAL(-22)；close_range 关闭队列 fd 时自动注销通知。
+    const MQ_NOTIFY: usize = 184;
+    const NR_CLOSE_RANGE: usize = 436;
+    let bad_sigev = [0u8; 64]; // sigev_notify=0 (SIGEV_SIGNAL), sigev_signo=0
+    assert_eq!(call(MQ_NOTIFY, fd, bad_sigev.as_ptr() as usize, 0), -22);
+    let mut ok_sigev = [0u8; 64];
+    ok_sigev[8..12].copy_from_slice(&10u32.to_le_bytes()); // SIGUSR1
+    assert_eq!(call(MQ_NOTIFY, fd, ok_sigev.as_ptr() as usize, 0), 0);
+    assert_eq!(call(NR_CLOSE_RANGE, fd, fd, 0), 0);
+
+    // /proc/*/ns/* st_ino 为实例唯一 ID，unshare 后变化且旧 fd fstat 不变；O_PATH 跨进程受 ptrace 门控。
+    let mut st_self = [0u8; 128];
+    let mut st_fd = [0u8; 128];
+    let mut st_after = [0u8; 128];
+    let mut st_old_fd = [0u8; 128];
+    assert_eq!(
+        syscall(
+            79,
+            [
+                (-100isize) as usize,
+                c"/proc/self/ns/uts".as_ptr() as usize,
+                st_self.as_mut_ptr() as usize,
+                0,
+                0,
+                0
+            ]
+        ),
+        0
+    );
+    let uts_fd = call(
+        56,
+        (-100isize) as usize,
+        c"/proc/self/ns/uts".as_ptr() as usize,
+        0,
+    );
+    assert!(uts_fd >= 0);
+    assert_eq!(call(80, uts_fd as usize, st_fd.as_mut_ptr() as usize, 0), 0);
+    let ino_before = u64::from_le_bytes(st_self[8..16].try_into().unwrap());
+    let ino_fd = u64::from_le_bytes(st_fd[8..16].try_into().unwrap());
+    assert_eq!(ino_before, ino_fd);
+
+    let ns_child = fork();
+    assert!(ns_child >= 0);
+    if ns_child == 0 {
+        // unshare(CLONE_NEWUTS) 后 /proc/self/ns/uts 的 st_ino 变化，旧 fd 保持原 st_ino。
+        assert_eq!(call(97, 0x0400_0000, 0, 0), 0);
+        assert_eq!(
+            syscall(
+                79,
+                [
+                    (-100isize) as usize,
+                    c"/proc/self/ns/uts".as_ptr() as usize,
+                    st_after.as_mut_ptr() as usize,
+                    0,
+                    0,
+                    0
+                ]
+            ),
+            0
+        );
+        assert_eq!(
+            call(80, uts_fd as usize, st_old_fd.as_mut_ptr() as usize, 0),
+            0
+        );
+        let ino_after = u64::from_le_bytes(st_after[8..16].try_into().unwrap());
+        let ino_old = u64::from_le_bytes(st_old_fd[8..16].try_into().unwrap());
+        assert_ne!(ino_after, ino_before);
+        assert_eq!(ino_old, ino_before);
+        // 魔法链接指向打开时固定的 UTS 空间，即使当前任务已切换空间。
+        let path = proc_fd_path(uts_fd as usize);
+        let link = path.as_ptr() as usize;
+        let cwd_fd = (-100isize) as usize;
+        assert_eq!(
+            syscall(79, [cwd_fd, link, st_fd.as_mut_ptr() as usize, 0, 0, 0]),
+            0
+        );
+        assert_eq!(&st_fd[8..16], &ino_before.to_le_bytes());
+        assert_eq!(call(56, cwd_fd, link, 1), -13);
+        assert_eq!(call(56, cwd_fd, link, 0x10000), -20);
+        let direct = call(56, cwd_fd, link, 0);
+        assert!(direct >= 0);
+        assert_eq!(call(80, direct as usize, st_fd.as_mut_ptr() as usize, 0), 0);
+        assert_eq!(&st_fd[8..16], &ino_before.to_le_bytes());
+        assert_eq!(call(57, direct as usize, 0, 0), 0);
+        let path_fd = call(56, cwd_fd, link, 0x20_0000);
+        assert!(path_fd >= 0);
+        assert_eq!(call(268, path_fd as usize, 0, 0), -9);
+        let path_link = proc_fd_path(path_fd as usize);
+        let link2 = path_link.as_ptr() as usize;
+        assert_eq!(call(48, cwd_fd, link2, 4), 0);
+        assert_eq!(call(48, cwd_fd, link2, 2), -13);
+        let reopened = call(56, cwd_fd, link2, 0x80000);
+        assert!(reopened >= 0);
+        assert_eq!(call(57, path_fd as usize, 0, 0), 0);
+        assert_eq!(call(25, reopened as usize, 1, 0), 1);
+        assert_eq!(read(reopened as usize, &mut [0; 1]), 0);
+        assert_eq!(
+            call(80, reopened as usize, st_fd.as_mut_ptr() as usize, 0),
+            0
+        );
+        assert_eq!(&st_fd[8..16], &ino_before.to_le_bytes());
+        assert_eq!(call(268, reopened as usize, 0x0400_0000, 0), 0);
+        assert_eq!(call(57, reopened as usize, 0, 0), 0);
+        assert_eq!(
+            syscall(
+                79,
+                [
+                    cwd_fd,
+                    c"/proc/self/ns/uts".as_ptr() as usize,
+                    st_after.as_mut_ptr() as usize,
+                    0,
+                    0,
+                    0
+                ]
+            ),
+            0
+        );
+        assert_eq!(&st_after[8..16], &ino_before.to_le_bytes());
+        assert_eq!(call(57, uts_fd as usize, 0, 0), 0);
+
+        // setns(CLONE_NEWNS) 切回原挂载空间后 cwd 重绑至 "/"。
+        let orig_mnt = call(
+            56,
+            (-100isize) as usize,
+            c"/proc/self/ns/mnt".as_ptr() as usize,
+            0,
+        );
+        assert!(orig_mnt >= 0);
+        // 先验证根目录的真实打开/关闭可见，再检查 setns 和替换 cwd 都不触发事件。
+        let watch = call(26, 0x800, 0, 0);
+        assert!(watch >= 0);
+        let root = c"/".as_ptr() as usize;
+        assert!(call(27, watch as usize, root, 0x20 | 0x10) >= 0);
+        let control = call(56, cwd_fd, root, 0x10000);
+        assert!(control >= 0);
+        assert_eq!(call(57, control as usize, 0, 0), 0);
+        let mut events = [0; 128];
+        assert!(read(watch as usize, &mut events) >= 32);
+        assert_eq!(call(97, 0x0002_0000, 0, 0), 0);
+        assert_eq!(call(268, orig_mnt as usize, 0x0002_0000, 0), 0);
+        let mut cwd = [0u8; 64];
+        assert!(call(17, cwd.as_mut_ptr() as usize, cwd.len(), 0) > 0);
+        assert_eq!(&cwd[..2], b"/\0");
+        assert_eq!(call(49, root, 0, 0), 0);
+        assert_eq!(read(watch as usize, &mut events), -11);
+        assert_eq!(call(57, watch as usize, 0, 0), 0);
+        assert_eq!(call(57, orig_mnt as usize, 0, 0), 0);
+
+        // 非特权用户 O_PATH 打开 /proc/1/ns/uts 应返 -EACCES(-13)。
+        assert_eq!(call(146, 1000, 0, 0), 0);
+        assert_eq!(
+            call(
+                56,
+                (-100isize) as usize,
+                c"/proc/1/ns/uts".as_ptr() as usize,
+                0x200000,
+            ),
+            -13
+        );
+        exit(0);
+    }
+    assert_eq!(wait(ns_child), 0);
+    assert_eq!(call(57, uts_fd as usize, 0, 0), 0);
+
+    // F_SETSIG + signalfd：验证 ssi_band 与 ssi_fd 正确填充。
+    let sfd_child = fork();
+    assert!(sfd_child >= 0);
+    if sfd_child == 0 {
+        let mut pfds = [0i32; 2];
+        assert_eq!(call(59, pfds.as_mut_ptr() as usize, 0, 0), 0);
+        let rfd = pfds[0] as usize;
+        let wfd = pfds[1] as usize;
+        let mask: u64 = 1u64 << (10 - 1); // SIGUSR1
+        assert_eq!(
+            syscall(135, [0, &mask as *const u64 as usize, 0, 8, 0, 0]),
+            0
+        );
+        let sfd = call(74, (-1isize) as usize, &mask as *const u64 as usize, 8);
+        assert!(sfd >= 0);
+        let mypid = call(172, 0, 0, 0) as usize;
+        assert_eq!(call(25, rfd, 8, mypid), 0); // F_SETOWN
+        assert_eq!(call(25, rfd, 10, 10), 0); // F_SETSIG = SIGUSR1
+        assert_eq!(call(25, rfd, 4, 0x2000), 0); // O_ASYNC
+        let byte = 0x5au8;
+        assert_eq!(call(64, wfd, &byte as *const u8 as usize, 1), 1);
+        let mut ssi = [0u8; 128];
+        assert_eq!(read(sfd as usize, &mut ssi), 128);
+        let ssi_signo = u32::from_le_bytes(ssi[0..4].try_into().unwrap());
+        let ssi_code = i32::from_le_bytes(ssi[8..12].try_into().unwrap());
+        let ssi_fd = i32::from_le_bytes(ssi[20..24].try_into().unwrap());
+        let ssi_band = u32::from_le_bytes(ssi[28..32].try_into().unwrap());
+        assert_eq!(ssi_signo, 10);
+        assert_eq!(ssi_code, 1); // POLL_IN
+        assert_eq!(ssi_fd, rfd as i32);
+        assert_eq!(ssi_band, 0x41);
+        assert_eq!(call(57, sfd as usize, 0, 0), 0);
+        assert_eq!(call(57, rfd, 0, 0), 0);
+        assert_eq!(call(57, wfd, 0, 0), 0);
+        exit(0);
+    }
+    assert_eq!(wait(sfd_child), 0);
+}
+
 fn check_namespaces_uts_ipc_net() {
+    check_posix_mq();
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct SockAddrIn {
@@ -14344,10 +14664,13 @@ fn check_cgroupfs() {
     assert_eq!(stfs[0], CGROUP2_SUPER_MAGIC);
 
     let n = read_text(c"/tmp/cg2/cgroup.controllers", &mut buf);
-    assert_eq!(&buf[..n], b"pids memory cpu\n");
-    write_text(c"/tmp/cg2/cgroup.subtree_control", b"+pids +memory +cpu");
+    assert_eq!(&buf[..n], b"pids memory cpu cpuset\n");
+    write_text(
+        c"/tmp/cg2/cgroup.subtree_control",
+        b"+pids +memory +cpu +cpuset",
+    );
     let n = read_text(c"/tmp/cg2/cgroup.subtree_control", &mut buf);
-    assert_eq!(&buf[..n], b"pids memory cpu\n");
+    assert_eq!(&buf[..n], b"pids memory cpu cpuset\n");
 
     assert_eq!(
         call(
@@ -14358,6 +14681,15 @@ fn check_cgroupfs() {
         ),
         0
     );
+
+    let n = read_text(c"/tmp/cg2/sub/cpuset.cpus", &mut buf);
+    assert_eq!(&buf[..n], b"\n");
+    write_text(c"/tmp/cg2/sub/cpuset.cpus", b"0");
+    write_text(c"/tmp/cg2/sub/cpuset.mems", b"0");
+    let n = read_text(c"/tmp/cg2/sub/cpuset.cpus.effective", &mut buf);
+    assert_eq!(&buf[..n], b"0\n");
+    let n = read_text(c"/tmp/cg2/sub/cpuset.mems", &mut buf);
+    assert_eq!(&buf[..n], b"0\n");
 
     let child = fork();
     assert!(child >= 0);
@@ -14501,6 +14833,33 @@ fn check_cgroupfs() {
         ),
         0
     );
+    // 在原空间打开迁移文件。观察根删除后，fork 仍继承原来的相对路径。
+    let holder = fork();
+    if holder == 0 {
+        let dir = c"/tmp/cg2/deleted".as_ptr() as usize;
+        assert_eq!(call(NR_MKDIRAT, AT_FDCWD, dir, 0o755), 0);
+        let fd = call(
+            NR_OPENAT,
+            AT_FDCWD,
+            c"/tmp/cg2/cgroup.procs".as_ptr() as usize,
+            O_WRONLY,
+        );
+        assert!(fd >= 0);
+        write_text(c"/tmp/cg2/deleted/cgroup.procs", b"0\n");
+        assert_eq!(call(97, 0x0200_0000, 0, 0), 0);
+        assert_eq!(write(fd as usize, b"0\n"), 2);
+        assert_eq!(call(NR_CLOSE, fd as usize, 0, 0), 0);
+        assert_eq!(call(NR_UNLINKAT, AT_FDCWD, dir, AT_REMOVEDIR), 0);
+        let inherited = fork();
+        if inherited == 0 {
+            let n = read_text(c"/proc/self/cgroup", &mut buf);
+            assert_eq!(&buf[..n], b"0::/..\n");
+            exit(0);
+        }
+        assert_eq!(wait(inherited), 0);
+        exit(0);
+    }
+    assert_eq!(wait(holder), 0);
     assert_eq!(call(NR_UMOUNT2, c"/tmp/cg2".as_ptr() as usize, 0, 0), 0);
     assert_eq!(
         call(

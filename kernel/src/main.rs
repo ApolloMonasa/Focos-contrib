@@ -177,6 +177,9 @@ impl ProcStateProvider for KernelProcProvider {
         process::runtime::pid_setgroups_read(pid)
     }
 
+    fn queues_max(&self, new: Option<usize>) -> Result<usize, focos_kernel::fs::FsError> {
+        process::runtime::queues_max(new)
+    }
     fn pid_setgroups_write(
         &self,
         pid: Option<u64>,
@@ -187,6 +190,14 @@ impl ProcStateProvider for KernelProcProvider {
 
     fn pid_user_ns_id(&self, pid: Option<u64>) -> Result<u64, focos_kernel::fs::FsError> {
         process::runtime::pid_user_ns_id(pid)
+    }
+
+    fn pid_ns_id(
+        &self,
+        pid: Option<u64>,
+        name: &str,
+    ) -> Result<Option<u64>, focos_kernel::fs::FsError> {
+        process::runtime::pid_ns_id(pid, name).map(Some)
     }
 
     fn pid_fd_magic_target(

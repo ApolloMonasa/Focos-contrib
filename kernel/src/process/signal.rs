@@ -21,9 +21,32 @@ pub(super) struct Info {
     overrun: i32,
     value: usize,
     force_init: bool,
+    is_poll: bool,
 }
 
 impl Info {
+    pub(super) fn message(sig: usize, sender: usize, uid: u32, value: usize) -> Self {
+        Self {
+            code: -3,
+            sender,
+            uid,
+            value,
+            ..Self::kernel(sig)
+        }
+    }
+    pub(super) fn poll(sig: usize, read: bool, fd: usize) -> Self {
+        Self {
+            code: if read { 1 } else { 2 },
+            sender: if read { 0x41 } else { 0x104 },
+            value: fd,
+            is_poll: true,
+            ..Self::kernel(sig)
+        }
+    }
+    pub fn with_force_init(mut self) -> Self {
+        self.force_init = true;
+        self
+    }
     pub fn kernel(sig: usize) -> Self {
         Self {
             sig,
@@ -34,6 +57,7 @@ impl Info {
             overrun: 0,
             value: 0,
             force_init: false,
+            is_poll: false,
         }
     }
     pub fn timer(sig: usize, timer_id: i32, overrun: i32, value: usize) -> Self {
@@ -46,6 +70,7 @@ impl Info {
             overrun,
             value,
             force_init: false,
+            is_poll: false,
         }
     }
     pub fn child(sig: usize, pid: usize, uid: u32, status: i32) -> Self {
@@ -67,6 +92,7 @@ impl Info {
             overrun: 0,
             value: value as usize,
             force_init: false,
+            is_poll: false,
         }
     }
     pub fn fault(sig: usize, address: usize) -> Self {
@@ -79,6 +105,7 @@ impl Info {
             overrun: 0,
             value: address,
             force_init: false,
+            is_poll: false,
         }
     }
     pub fn to_signalfd_siginfo(self) -> abi::SignalfdSiginfo {
@@ -92,6 +119,9 @@ impl Info {
             out.ssi_overrun = self.overrun as u32;
             out.ssi_int = self.value as i32;
             out.ssi_ptr = self.value as u64;
+        } else if self.is_poll {
+            out.ssi_band = self.sender as u32;
+            out.ssi_fd = self.value as i32;
         } else if matches!(self.sig, 4 | 5 | 7 | 8 | 11) && self.code > 0 {
             out.ssi_addr = self.value as u64;
         } else if self.sig == super::SIGCHLD {
@@ -115,6 +145,10 @@ impl Info {
             buf[16..20].copy_from_slice(&tid.to_le_bytes());
             buf[20..24].copy_from_slice(&self.overrun.to_le_bytes());
             buf[24..32].copy_from_slice(&self.value.to_le_bytes());
+        } else if self.is_poll {
+            // POLL_IN/POLL_OUT: si_band (16..24, long), si_fd (24..28, int)
+            buf[16..24].copy_from_slice(&(self.sender as i64).to_le_bytes());
+            buf[24..28].copy_from_slice(&(self.value as i32).to_le_bytes());
         } else if matches!(self.sig, 4 | 5 | 7 | 8 | 11) && self.code > 0 {
             buf[16..24].copy_from_slice(&self.value.to_le_bytes());
         } else {
@@ -1147,6 +1181,7 @@ impl Scheduler {
             overrun: 0,
             value,
             force_init: false,
+            is_poll: false,
         };
         let mut found = false;
         let mut sent = BTreeSet::new();
@@ -1583,5 +1618,142 @@ impl Scheduler {
         }
         self.withdraw_posix_timer_signals(task, timerid);
         Ok(0)
+    }
+}
+
+pub(super) const O_ASYNC: usize = 0x2000;
+
+// 弱引用使最后一个描述符关闭时管道立即释放。dup/fork 共用打开文件的登记。
+pub(super) struct AsyncFile {
+    file: alloc::rc::Weak<super::fd::OpenFile>,
+    owner: Option<(usize, bool, u32, u32)>,
+    generation: u64,
+    fd: usize,
+    sig: usize,
+}
+
+impl Scheduler {
+    pub(super) fn async_fcntl(
+        &mut self,
+        task: &Task,
+        fd: usize,
+        cmd: usize,
+        arg: usize,
+    ) -> Result<usize> {
+        let file = task.fds.get(fd)?;
+        if file.is_path_only() {
+            return Err(EBADF);
+        }
+        if cmd == 8 && arg as i32 != 0 {
+            let pid = arg as i32;
+            if pid == i32::MIN {
+                return Err(EINVAL);
+            }
+            let global = task
+                .pid_ns
+                .global_of(pid.unsigned_abs() as usize)
+                .ok_or(ESRCH)?;
+            if !self.live().chain(core::iter::once(task)).any(|t| {
+                if pid < 0 {
+                    t.group == global
+                } else {
+                    t.tgid == global || t.pid == global
+                }
+            }) {
+                return Err(ESRCH);
+            }
+        }
+        let id = file.ofd_id();
+        if cmd == 4 && arg & O_ASYNC == 0 && !self.async_files.contains_key(&id) {
+            file.set_flags(arg);
+            return Ok(0);
+        }
+        let generation = file.pipe_event().map_or(0, |x| x.0);
+        let entry = self.async_files.entry(id).or_insert_with(|| AsyncFile {
+            file: alloc::rc::Rc::downgrade(&file),
+            owner: None,
+            generation,
+            fd,
+            sig: 0,
+        });
+        match cmd {
+            4 => {
+                if file.flags() & O_ASYNC == 0 {
+                    entry.generation = generation;
+                    entry.fd = fd;
+                }
+                file.set_flags(arg);
+            }
+            8 => {
+                let pid = arg as i32;
+                entry.owner = if pid == 0 {
+                    None
+                } else {
+                    let global = task
+                        .pid_ns
+                        .global_of(pid.unsigned_abs() as usize)
+                        .ok_or(ESRCH)?;
+                    Some((global, pid < 0, task.creds.uid, task.creds.euid))
+                };
+            }
+            9 => {
+                return Ok(entry.owner.map_or(0, |(id, group, ..)| {
+                    let pid = task.pid_ns.vpid_of(id);
+                    if group { pid.wrapping_neg() } else { pid }
+                }));
+            }
+            10 if arg <= 64 => entry.sig = arg,
+            11 => return Ok(entry.sig),
+            _ => return Err(EINVAL),
+        }
+        Ok(0)
+    }
+
+    pub(super) fn notify_async_files(&mut self, running: Option<&Task>) {
+        if self.async_files.is_empty() {
+            return;
+        }
+        let mut watches = core::mem::take(&mut self.async_files);
+        watches.retain(|_, w| {
+            let Some(file) = w.file.upgrade() else {
+                return false;
+            };
+            let Some((generation, read)) = file.pipe_event() else {
+                return true;
+            };
+            if core::mem::replace(&mut w.generation, generation) == generation
+                || file.flags() & O_ASYNC == 0
+            {
+                return true;
+            }
+            let Some((id, group, uid, euid)) = w.owner else {
+                return true;
+            };
+            let info = if w.sig == 0 {
+                Info::kernel(29)
+            } else {
+                Info::poll(w.sig, read, w.fd)
+            };
+            let mut sent = BTreeSet::new();
+            for t in self.live().chain(running) {
+                let matched = if group {
+                    t.group == id
+                } else {
+                    t.tgid == id || t.pid == id
+                };
+                if matched
+                    && !sent.contains(&t.tgid)
+                    && (euid == 0
+                        || [uid, euid]
+                            .iter()
+                            .any(|u| *u == t.creds.uid || *u == t.creds.suid))
+                {
+                    sent.insert(t.tgid);
+                    let _ = t.queue_group_signal(info);
+                }
+            }
+            true
+        });
+        self.async_files = watches;
     }
 }

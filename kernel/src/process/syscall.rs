@@ -34,6 +34,90 @@ const SO_RCVTIMEO_OLD: usize = 20;
 const SO_RCVTIMEO_NEW: usize = 66;
 
 impl Scheduler {
+    fn detach_undo(task: &mut Task) {
+        if Rc::strong_count(&task.sem_undo_id) == 1 {
+            task.ipc_ns
+                .borrow_mut()
+                .sysv
+                .on_undo_exit(*task.sem_undo_id, task.tgid);
+        }
+        // 使用独立高位计数器，避免消耗 PID 空间或与 fork 的 PID 号冲突。
+        static NEXT_UNSHARE_UNDO_ID: core::sync::atomic::AtomicUsize =
+            core::sync::atomic::AtomicUsize::new(1 << 40);
+        let next_id = NEXT_UNSHARE_UNDO_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        task.sem_undo_id = Rc::new(next_id);
+    }
+    fn join_namespace(task: &mut Task, fd: usize, kind: usize) -> Result<usize> {
+        use super::Namespace::*;
+        let f = task.fds.get(fd)?;
+        if f.is_path_only() {
+            return Err(EBADF);
+        }
+        let ns = f.namespace.borrow().clone().ok_or(EINVAL)?;
+        let expected = match &ns {
+            Uts(_) => abi::CLONE_NEWUTS,
+            Ipc(_) => abi::CLONE_NEWIPC,
+            Net(_) => abi::CLONE_NEWNET,
+            Pid(_) => abi::CLONE_NEWPID,
+            Mount(_) => abi::CLONE_NEWNS,
+        };
+        if kind != 0 && kind != expected {
+            return Err(EINVAL);
+        }
+        // 尚未为所有命名空间保存所属 user_ns，只允许初始空间管理员加入。
+        if !task.has_init_cap(abi::CAP_SYS_ADMIN) {
+            return Err(EPERM);
+        }
+        match ns {
+            Uts(n) => task.uts_ns = n,
+            Net(n) => task.net_ns = n,
+            Ipc(n) => {
+                if Rc::strong_count(&task.sem_undo_id) > 1 {
+                    return Err(EINVAL);
+                }
+                Self::detach_undo(task);
+                task.ipc_ns = n;
+            }
+            Pid(n) => {
+                if !task.pid_ns.is_same_or_ancestor_of(&n) {
+                    return Err(EINVAL);
+                }
+                task.pid_ns_for_children = n;
+            }
+            Mount(n) => {
+                if !task.has_init_cap(abi::CAP_SYS_CHROOT) || task.is_chrooted() {
+                    return Err(EPERM);
+                }
+                if Rc::strong_count(&task.fs_context) > 1 {
+                    return Err(EINVAL);
+                }
+                let new_cwd = crate::fs::Vfs::from_namespace(n.clone())
+                    .open_as(
+                        PathBase::Root,
+                        "/",
+                        crate::fs::OpenFlags::PATH | crate::fs::OpenFlags::DIRECTORY,
+                        0,
+                        &FsCreds::root(),
+                    )
+                    .map_err(FsError::to_errno)?;
+                let mut ctx = task.fs_context.borrow_mut();
+                ctx.cwd = new_cwd;
+                ctx.root = None;
+                task.mount_ns = n;
+            }
+        }
+        Ok(0)
+    }
+
+    fn on_closed_file(task: &Task, file: &super::fd::OpenFile) {
+        if let Ok(q) = file.mq() {
+            q.borrow_mut().cancel(task);
+        }
+        if let Ok(node) = file.node() {
+            task.files.locks.release_inode(task.tgid, node.identity());
+        }
+    }
+
     pub(super) fn syscall(
         &mut self,
         task: &mut Task,
@@ -49,6 +133,8 @@ impl Scheduler {
             task.creds.fsgid,
         );
         let result = match number {
+            nr::SETNS => Self::join_namespace(task, a, b)?,
+            nr::MQ_OPEN..=nr::MQ_GETSETATTR => return self.mqueue(task, number, args),
             nr::GETCWD => {
                 // getcwd
                 let fs_ctx = task.fs_context.borrow();
@@ -165,18 +251,17 @@ impl Scheduler {
             }
             nr::DUP => task.fds.dup(a)?,
             nr::DUP3 => {
-                let replaced = (a != b)
-                    .then(|| task.fds.get(b).ok())
-                    .flatten()
-                    .and_then(|f| f.node().ok().map(|n| n.identity()));
+                let replaced = (a != b).then(|| task.fds.get(b).ok()).flatten();
                 let fd = task.fds.dup3(a, b, c)?;
-                if let Some(key) = replaced {
-                    task.files.locks.release_inode(task.tgid, key);
+                if let Some(file) = replaced {
+                    Self::on_closed_file(task, &file);
                 }
                 fd
             }
             nr::FCNTL => {
-                if matches!(b, 5..=7) {
+                if matches!(b, 8..=11) || (b == 4 && task.fds.get(a)?.is_pipe()) {
+                    self.async_fcntl(task, a, b, c)?
+                } else if matches!(b, 5..=7) {
                     return self.fcntl_record_lock(task, a, b, c);
                 } else {
                     task.fds
@@ -368,6 +453,7 @@ impl Scheduler {
                 const SUPPORTED: usize = abi::CLONE_FS
                     | abi::CLONE_FILES
                     | abi::CLONE_SYSVSEM
+                    | abi::CLONE_NEWCGROUP
                     | abi::CLONE_NEWNS
                     | abi::CLONE_NEWUTS
                     | abi::CLONE_NEWIPC
@@ -389,7 +475,12 @@ impl Scheduler {
                 {
                     return Err(EINVAL);
                 }
-                if (new_mount_ns || new_pid_ns || new_uts_ns || new_ipc_ns || new_net_ns)
+                if (a & abi::CLONE_NEWCGROUP != 0
+                    || new_mount_ns
+                    || new_pid_ns
+                    || new_uts_ns
+                    || new_ipc_ns
+                    || new_net_ns)
                     && !new_user_ns
                     && !task.ns_capable(&task.user_ns, abi::CAP_SYS_ADMIN)
                 {
@@ -436,6 +527,9 @@ impl Scheduler {
                     task.creds.cap_bset = abi::CAP_FULL_SET;
                     task.creds.securebits = 0;
                 }
+                if a & abi::CLONE_NEWCGROUP != 0 {
+                    task.cgroup_root = Some(runtime::cgroup_hierarchy().namespace_root(task.tgid));
+                }
                 if let Some(pid_ns) = next_pid_ns {
                     task.pid_ns_for_children = pid_ns;
                 }
@@ -444,18 +538,7 @@ impl Scheduler {
                     task.uts_ns = Rc::new(RefCell::new(cloned));
                 }
                 if a & (abi::CLONE_SYSVSEM | abi::CLONE_NEWIPC) != 0 {
-                    if Rc::strong_count(&task.sem_undo_id) == 1 {
-                        task.ipc_ns
-                            .borrow_mut()
-                            .sysv
-                            .on_undo_exit(*task.sem_undo_id, task.tgid);
-                    }
-                    // 使用独立高位计数器，避免消耗 PID 空间或与 fork 的 PID 号冲突。
-                    static NEXT_UNSHARE_UNDO_ID: core::sync::atomic::AtomicUsize =
-                        core::sync::atomic::AtomicUsize::new(1 << 40);
-                    let next_id =
-                        NEXT_UNSHARE_UNDO_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                    task.sem_undo_id = Rc::new(next_id);
+                    Self::detach_undo(task);
                 }
                 if new_ipc_ns {
                     task.ipc_ns = Rc::new(RefCell::new(super::IpcNamespace::default()));
@@ -1181,11 +1264,35 @@ impl Scheduler {
                 }) {
                     Ok(new_fd) => {
                         if let Ok(opened) = task.fds.get(new_fd)
-                            && opened
-                                .node()
-                                .is_ok_and(|n| n.stats().is_ok_and(|st| st.magic == 0x9fa0))
+                            && let Ok(desc) = opened.any_node()
+                            && let Ok(st) = desc.stats()
+                            && matches!(st.magic, 0x9fa0 | crate::fs::CGROUP2_SUPER_MAGIC)
                         {
                             opened.set_opener(task.opener_creds());
+                            if st.magic == 0x9fa0
+                                && let Some((pid, name)) =
+                                    crate::fs::vfs::pseudo::namespace_handle(desc.identity().1)
+                            {
+                                use super::Namespace::*;
+                                let target = match self.check_proc_ptrace_read(
+                                    task,
+                                    pid.map_or(task.tgid, |p| p as usize),
+                                ) {
+                                    Ok(t) => t,
+                                    Err(e) => {
+                                        task.fds.close(new_fd)?;
+                                        return Err(e);
+                                    }
+                                };
+                                *opened.namespace.borrow_mut() = Some(match name {
+                                    "uts" => Uts(target.uts_ns.clone()),
+                                    "ipc" => Ipc(target.ipc_ns.clone()),
+                                    "pid" => Pid(target.pid_ns.clone()),
+                                    "net" => Net(target.net_ns.clone()),
+                                    "mnt" => Mount(target.mount_ns.clone()),
+                                    _ => unreachable!(),
+                                });
+                            }
                         }
                         new_fd
                     }
@@ -1201,18 +1308,15 @@ impl Scheduler {
                 }
             }
             nr::CLOSE => {
-                if let Ok(file) = task.fds.get(a)
-                    && let Ok(node) = file.node()
-                {
-                    task.files.locks.release_inode(task.tgid, node.identity());
-                }
+                let file = task.fds.get(a)?;
                 task.fds.close(a)?;
+                Self::on_closed_file(task, &file);
                 let _ = task.files.mappings.reap();
                 0
             }
             nr::CLOSE_RANGE => {
-                for key in task.fds.close_range(a, b, c)? {
-                    task.files.locks.release_inode(task.tgid, key);
+                for file in task.fds.close_range(a, b, c)? {
+                    Self::on_closed_file(task, &file);
                 }
                 let _ = task.files.mappings.reap();
                 0
@@ -3131,8 +3235,8 @@ impl Scheduler {
                     action.handler == 1
                 });
                 task.fds = task.fds.fork_copy();
-                for key in task.fds.on_exec() {
-                    task.files.locks.release_inode(task.tgid, key);
+                for file in task.fds.on_exec() {
+                    Self::on_closed_file(task, &file);
                 }
                 return Ok(Action::Exec);
             }
