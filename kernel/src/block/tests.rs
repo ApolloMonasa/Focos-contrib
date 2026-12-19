@@ -629,16 +629,25 @@ fn fat32_over_block_cache_reduces_submissions_and_exhibits_cyclic_thrashing_belo
 }
 
 fn gpt_disk(entries: &[(usize, u64, u64)]) -> Arc<dyn SharedBlockDevice> {
+    gpt_disk_with_layout(entries, 999, 5, 950)
+}
+
+fn gpt_disk_with_layout(
+    entries: &[(usize, u64, u64)],
+    alt: u32,
+    first: u8,
+    last: u64,
+) -> Arc<dyn SharedBlockDevice> {
     use super::sparse::crc32;
     let d: Arc<dyn SharedBlockDevice> = Arc::new(MutexBlockDevice::new(
-        SparseBlockDevice::new(1000, 8),
+        SparseBlockDevice::new(u64::from(alt) + 1, 8),
         false,
     ));
     let mut m = [0; 512];
     m[510..].copy_from_slice(&[85, 170]);
     m[450] = 0xee;
     m[454] = 1;
-    m[458..462].copy_from_slice(&999u32.to_le_bytes());
+    m[458..462].copy_from_slice(&alt.to_le_bytes());
     d.write_block(0, &m).unwrap();
     let mut t = [0; 1024];
     for &(number, a, b) in entries {
@@ -651,8 +660,9 @@ fn gpt_disk(entries: &[(usize, u64, u64)]) -> Arc<dyn SharedBlockDevice> {
     h[..8].copy_from_slice(b"EFI PART");
     h[12] = 92;
     h[24] = 1;
-    h[40] = 5;
-    h[48..56].copy_from_slice(&950u64.to_le_bytes());
+    h[32..40].copy_from_slice(&u64::from(alt).to_le_bytes());
+    h[40] = first;
+    h[48..56].copy_from_slice(&last.to_le_bytes());
     h[72] = 2;
     h[80] = 7;
     h[84] = 136;
@@ -663,6 +673,59 @@ fn gpt_disk(entries: &[(usize, u64, u64)]) -> Arc<dyn SharedBlockDevice> {
     d.write_block(2, &t[..512]).unwrap();
     d.write_block(3, &t[512..]).unwrap();
     d
+}
+
+#[test]
+fn gpt_backup_region_overlap_keeps_partitions_read_only() {
+    use super::{probe_partition_table, sd_card_nodes, sparse::crc32};
+
+    // Seven 136-byte entries reserve sectors 253 and 254 before the backup header.
+    for last in [255, 253, 252] {
+        let raw = gpt_disk_with_layout(&[(5, 220, last)], 255, 34, last);
+        let mut backup = [0; BLOCK_SIZE];
+        raw.read_block(1, &mut backup).unwrap();
+        backup[24..32].copy_from_slice(&255u64.to_le_bytes());
+        backup[32..40].copy_from_slice(&1u64.to_le_bytes());
+        backup[72..80].copy_from_slice(&253u64.to_le_bytes());
+        let seal = |h: &mut [u8; BLOCK_SIZE]| {
+            h[16..20].fill(0);
+            let crc = crc32(&h[..92]);
+            h[16..20].copy_from_slice(&crc.to_le_bytes());
+        };
+        seal(&mut backup);
+        raw.write_block(255, &backup).unwrap();
+
+        let writable = last == 252;
+        let table = probe_partition_table(&raw).unwrap();
+        assert_eq!(table.partitions.len(), 1);
+        assert_eq!(table.allow_write, writable);
+        let (nodes, allowed) = sd_card_nodes(&raw, 0, Some(5)).unwrap();
+        assert_eq!(allowed, writable);
+        let (name, p5) = &nodes[1];
+        assert_eq!(name, "mmcblk0p5");
+        assert_eq!(p5.read_only(), !writable);
+        assert_eq!(
+            p5.write_block(last - 220, &[0xaa; BLOCK_SIZE]),
+            if writable {
+                Ok(())
+            } else {
+                Err(BlockError::Io)
+            }
+        );
+        let mut actual = [0; BLOCK_SIZE];
+        raw.read_block(255, &mut actual).unwrap();
+        assert_eq!(actual, backup);
+
+        if writable {
+            backup[16] ^= 1;
+            raw.write_block(255, &backup).unwrap();
+            assert!(!probe_partition_table(&raw).unwrap().allow_write);
+            backup[72..80].copy_from_slice(&last.to_le_bytes());
+            seal(&mut backup);
+            raw.write_block(255, &backup).unwrap();
+            assert!(!probe_partition_table(&raw).unwrap().allow_write);
+        }
+    }
 }
 
 #[test]

@@ -1,68 +1,6 @@
 # 实验记录速查
 
-入门步骤与 QEMU 流水线基线数据见 [性能实验](../benchmarks.md)。
-
-## VisionFive2 8 GiB SD 真板实测结果（`0ab7f62`，`git_dirty=false`）
-
-2026-12-18，热点随机读整轮耗时从 5.25 秒降至 0.81 秒。顺序读的收益来自复用 FAT 表扇区，17 块后增加容量几乎无收益。
-
-单核访问同一张 SDHC 卡的 FAT32 p5（264 MiB）。每个负载只读重挂载并打开 4 MiB 的 `/corpus.bin`，冷重置公共块缓存和计数，单线程执行 1,024 次 4 KiB `pread64`，种子 `0x202612080009cafe`。无预热、应用缓存、FAT 链缓存或驱动预读。卡内缓存不可控。`DwMshc` 轮询传输（PIO），驱动缓冲 0 B。软件缓冲预算 **B0 = 0 B**（直通），**B1 = 278,528 B**（512 块写穿缓存，256 KiB 数据 + 16 KiB 哈希/LRU 元数据 + 0 B 驱动缓冲）。
-
-### 7 轮 AB/BA 交错对照
-
-两表均为跨轮中位数（四分位距 IQR）。p50 是每轮单请求延迟的中位数。读提交按主机向控制器发出的请求计。
-
-| 负载 | 配置 | 整轮 ms | p50 µs | 读提交次数 |
-|---|---|---:|---:|---:|
-| hot_random | B0 | 5251.685（1.851625） | 5079.0（1.875） | 17408（0.0） |
-| hot_random | B1 | 814.7685（0.208125） | 429.25（0.0） | 1145（0.0） |
-| uniform_random | B0 | 5479.6705（2.4705） | 5360.75（2.25） | 17408（0.0） |
-| uniform_random | B1 | 2853.7165（1.636） | 2933.25（1.875） | 7713（0.0） |
-| sequential | B0 | 5480.38425（2.7655） | 5417.75（3.375） | 17408（0.0） |
-| sequential | B1 | 2891.3415（1.34075） | 2777.75（1.25） | 8201（0.0） |
-
-### 9 点 × 7 轮容量轮转
-
-每轮起点前移一项。以下整轮耗时单位为 ms，采用这次启动的 0 块结果作基线。
-
-| 块数 | hot_random | uniform_random | sequential |
-|---:|---:|---:|---:|
-| 0 | 5243.8585（1.41825） | 5430.56125（1.043375） | 5431.203（0.753375） |
-| 4 | 5251.07675（0.48075） | 5436.609（1.110625） | 5437.27425（1.311125） |
-| 8 | 5252.43075（1.025） | 5437.94675（1.028125） | 5438.09775（0.99025） |
-| 16 | 5253.0445（0.9305） | 5438.5465（1.284375） | 5439.2215（1.513625） |
-| 17 | 2828.2735（0.325875） | 2974.755（0.470625） | 2890.29675（0.297875） |
-| 64 | 2556.3155（0.4305） | 2958.141（0.647375） | 2890.16125（0.5365） |
-| 256 | 1287.38875（0.28375） | 2910.13275（0.801375） | 2890.79825（0.44275） |
-| 512 | 811.73675（0.095） | 2828.64725（0.529） | 2890.56325（0.37） |
-| 1024 | 807.04375（0.206125） | 2650.2515（0.237875） | 2891.49125（0.548125） |
-
-每次访问 9 个 FAT 扇区和 8 个数据扇区。0 块直通，4、8、16 块时最近最少使用（LRU）策略循环逐出，均为零命中、17,408 次读提交。16 块比直通多约 8–9 ms。到 17 块时，9 个 FAT 扇区能常驻，三种负载的读提交依次降至 7,985、8,193、8,201。热点读在 256 到 512 块间仍有明显改善，增至 1,024 块仅再省约 4.7 ms。均匀随机读仍受益，顺序读始终需读完 8,192 个数据扇区。
-
-### 复现实测与导入
-
-使用[真板证据](../evidence/IO-FS-001-20261218.txt)所列镜像和分区。两次进入 U-Boot，分别执行以下两组命令，将串口保存到 `target/evidence/vf2-fatbench-ab.log` 和 `target/evidence/vf2-fatbench-curve.log`。
-
-```text
-mmc dev 1
-fatload mmc 1:3 0x60000000 focos-vf2.bin
-setenv bootargs "focos.user-init=/sbin/fatbench -- --dev=mmcblk0p5 --ab-rounds=7 --b0=0 --b1=512"
-booti 0x60000000 - ${fdtcontroladdr}
-
-mmc dev 1
-fatload mmc 1:3 0x60000000 focos-vf2.bin
-setenv bootargs "focos.user-init=/sbin/fatbench -- --dev=mmcblk0p5 --schedule=0,4,8,16,17,64,256,512,1024 --curve-rounds=7"
-booti 0x60000000 - ${fdtcontroladdr}
-```
-
-在仓库根目录用两份本地原始日志和 `target/vf2/serial-metadata.json` 导入。元数据字段见 JSON 中的 `protocol_metadata`。已有归档时只需最后一条命令重绘。
-
-```sh
-python3 -B scripts/fat32_cache_bench.py --out-dir docs/data/fat32-cache-visionfive2 --from-serial-log target/evidence/vf2-fatbench-ab.log --curve-serial-log target/evidence/vf2-fatbench-curve.log --serial-metadata target/vf2/serial-metadata.json
-python3 -B scripts/plot_fat32_cache.py --input docs/data/fat32-cache-visionfive2/results.json --out-dir docs/figures
-```
-
-[results.json](../data/fat32-cache-visionfive2/results.json) · [rounds.csv](../data/fat32-cache-visionfive2/rounds.csv) · [对照图](../figures/fat32-cache-visionfive2-comparison.svg) · [容量曲线](../figures/fat32-cache-visionfive2-capacity-curve.svg)
+入门步骤、VisionFive2 8 GiB SD 真板实测结果与 QEMU 流水线基线数据见 [性能实验](../benchmarks.md)（真板串口节选见 [SD 与 FAT32 真板证据](../evidence/IO-FS-001-20261218.txt)）。
 
 ## 对照设置
 

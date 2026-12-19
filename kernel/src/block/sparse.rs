@@ -474,6 +474,7 @@ fn overlaps(a: &Range<u128>, b: &Range<u128>) -> bool {
 fn partition_table(
     dev: &Arc<dyn SharedBlockDevice>,
     entries: &[Entry],
+    backup_ok: bool,
 ) -> Result<PartitionTable, BlockError> {
     let mut partitions = Vec::new();
     let mut has_overlap = false;
@@ -507,12 +508,58 @@ fn partition_table(
     Ok(PartitionTable {
         partitions,
         has_overlap,
-        allow_write: !has_overlap && !has_invalid,
+        allow_write: backup_ok && !has_overlap && !has_invalid,
     })
 }
 
 pub fn probe_partitions(dev: &Arc<dyn SharedBlockDevice>) -> Result<Vec<Partition>, BlockError> {
     Ok(probe_partition_table(dev)?.partitions)
+}
+
+/// 校验 GPT 头，返回表项数组的总字节数和单项长度。
+fn gpt_entry_layout(h: &mut [u8; BLOCK_SIZE], current: u64) -> Option<(usize, usize)> {
+    let size = le32(h, 12) as usize;
+    let expected = le32(h, 16);
+    h[16..20].fill(0);
+    let (n, stride) = (le32(h, 80) as usize, le32(h, 84) as usize);
+    if &h[..8] != b"EFI PART"
+        || !(92..=BLOCK_SIZE).contains(&size)
+        || crc32(&h[..size]) != expected
+        || le64(h, 24) != current
+        || !(1..=128).contains(&n)
+        || !(128..=BLOCK_SIZE).contains(&stride)
+        || !stride.is_multiple_of(8)
+    {
+        return None;
+    }
+    Some((n * stride, stride))
+}
+
+fn backup_layout_ok(
+    dev: &Arc<dyn SharedBlockDevice>,
+    alt: u64,
+    last: u64,
+    sectors: u64,
+) -> Result<bool, BlockError> {
+    let blocks = dev.block_count();
+    // 即使没有备份头签名，也要按主表大小预留备份表项和头。
+    if alt >= blocks || last.checked_add(sectors).is_none_or(|end| end >= alt) {
+        return Ok(false);
+    }
+    let mut h = [0; BLOCK_SIZE];
+    dev.read_block(alt, &mut h)?;
+    if &h[..8] != b"EFI PART" {
+        return Ok(true);
+    }
+    let Some((bytes, _)) = gpt_entry_layout(&mut h, alt) else {
+        return Ok(false);
+    };
+    let lba = le64(&h, 72);
+    Ok(le64(&h, 32) == 1
+        && lba > last
+        && lba
+            .checked_add(bytes.div_ceil(BLOCK_SIZE) as u64)
+            .is_some_and(|end| end <= blocks && (alt < lba || alt >= end)))
 }
 
 /// 保留磁盘槽号。保护性 MBR 只允许进入 GPT 校验路径。
@@ -545,35 +592,21 @@ pub fn probe_partition_table(
                 extended: matches!(e[4], 5 | 15 | 0x85),
             });
         }
-        return partition_table(dev, &candidates);
+        return partition_table(dev, &candidates, true);
     }
     if blocks < 3 {
         return Ok(PartitionTable::default());
     }
     let mut h = [0; BLOCK_SIZE];
     dev.read_block(1, &mut h)?;
-    let size = le32(&h, 12) as usize;
-    let expected = le32(&h, 16);
-    h[16..20].fill(0);
-    if &h[..8] != b"EFI PART"
-        || !(92..=BLOCK_SIZE).contains(&size)
-        || crc32(&h[..size]) != expected
-        || le64(&h, 24) != 1
-    {
+    let Some((bytes, stride)) = gpt_entry_layout(&mut h, 1) else {
         return Ok(PartitionTable::default());
-    }
+    };
+    let alt = le64(&h, 32);
     let (first, last, lba) = (le64(&h, 40), le64(&h, 48), le64(&h, 72));
-    let (n, stride) = (le32(&h, 80) as usize, le32(&h, 84) as usize);
-    if !(1..=128).contains(&n)
-        || !(128..=BLOCK_SIZE).contains(&stride)
-        || !stride.is_multiple_of(8)
-        || lba < 2
-        || first > last
-        || last >= blocks
-    {
+    if lba < 2 || first > last || last >= blocks {
         return Ok(PartitionTable::default());
     }
-    let bytes = n * stride;
     let sectors = bytes.div_ceil(BLOCK_SIZE);
     if lba
         .checked_add(sectors as u64)
@@ -600,7 +633,8 @@ pub fn probe_partition_table(
             extended: false,
         });
     }
-    partition_table(dev, &candidates)
+    let backup_ok = backup_layout_ok(dev, alt, last, sectors as u64)?;
+    partition_table(dev, &candidates, backup_ok)
 }
 
 type SharedDisk = Arc<dyn SharedBlockDevice>;
