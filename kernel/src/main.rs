@@ -470,23 +470,23 @@ fn sd_nodes(
         let raw: Arc<dyn SharedBlockDevice> = Arc::new(
             CachedBlockDevice::new(sd, false, bcache_blocks).expect("init sd block cache"),
         );
-        nodes.push((
-            format!("mmcblk{i}"),
-            Arc::new(ReadOnlySharedBlockDevice(raw.clone())),
-        ));
-        match focos_kernel::block::probe_partitions(&raw) {
-            Ok(parts) => {
-                for (info, part) in parts {
-                    let dev = if i == 0 && rw == Some(info.number) {
-                        part
-                    } else {
-                        Arc::new(ReadOnlySharedBlockDevice(part))
-                    };
-                    nodes.push((format!("mmcblk{i}p{}", info.number), dev));
+        match focos_kernel::block::sd_card_nodes(&raw, i, rw) {
+            Ok((card, allow_write)) => {
+                if i == 0 && rw.is_some() && !allow_write {
+                    hal::console_write_fmt(format_args!(
+                        "mmcblk0: invalid or overlapping partition table, ignoring focos.sd-rw-part\n"
+                    ));
                 }
+                nodes.extend(card);
             }
             Err(e) => {
-                hal::console_write_fmt(format_args!("mmcblk{i}: partition read failed {e:?}\n"))
+                nodes.push((
+                    format!("mmcblk{i}"),
+                    Arc::new(ReadOnlySharedBlockDevice(raw)),
+                ));
+                hal::console_write_fmt(format_args!(
+                    "mmcblk{i}: partition read failed {e:?}, disk read-only\n"
+                ))
             }
         }
     }
@@ -576,23 +576,14 @@ fn run_ext4_root(
     frequency: u64,
 ) {
     let clock = FsClock::new(kernel_fs_timespec);
-    let (_, node) = blocks
-        .iter_mut()
-        .find(|(name, _)| name == root)
+    let (root_disk, protected_root) = focos_kernel::block::protect_root_device(&mut blocks, root)
         .expect("missing requested root disk");
-    let root_disk = node.clone();
     let ro = root_disk.read_only();
     let fs = Arc::new(Ext4Filesystem::new(
-        Ext4Fs::mount_with_clock(ArcBlockDevice(root_disk.clone()), clock, ro)
+        Ext4Fs::mount_with_clock(ArcBlockDevice(root_disk), clock, ro)
             .expect("Ext4 boot volume mount failed"),
     ));
-    // 根卷在线期间允许读取裸盘，原始写入只能经过根文件系统。
-    *node = if ro {
-        root_disk
-    } else {
-        Arc::new(ReadOnlySharedBlockDevice(root_disk))
-    };
-    let vfs = Vfs::with_clock_and_root_device(fs.clone(), clock, Some(node));
+    let vfs = Vfs::with_clock_and_root_device(fs.clone(), clock, Some(&protected_root));
     mount_boot_filesystems(&vfs, blocks, bootargs, total_kib);
     run_ext4_init(&vfs, bootargs, frequency);
     vfs.umount_all_non_root().expect("unmount submounts");

@@ -628,37 +628,31 @@ fn fat32_over_block_cache_reduces_submissions_and_exhibits_cyclic_thrashing_belo
     assert!(large.1 * 10 < bypass.1);
 }
 
-#[test]
-fn gpt_slots_bounds_and_checksums() {
-    use super::{probe_partitions, sparse::crc32};
-    assert_eq!(crc32(b"123456789"), 0xcbf43926);
-    let d: Arc<dyn SharedBlockDevice> =
-        Arc::new(MutexBlockDevice::new(SparseBlockDevice::new(100, 5), false));
+fn gpt_disk(entries: &[(usize, u64, u64)]) -> Arc<dyn SharedBlockDevice> {
+    use super::sparse::crc32;
+    let d: Arc<dyn SharedBlockDevice> = Arc::new(MutexBlockDevice::new(
+        SparseBlockDevice::new(1000, 8),
+        false,
+    ));
     let mut m = [0; 512];
     m[510..].copy_from_slice(&[85, 170]);
     m[450] = 0xee;
     m[454] = 1;
-    m[458] = 99;
+    m[458..462].copy_from_slice(&999u32.to_le_bytes());
     d.write_block(0, &m).unwrap();
     let mut t = [0; 1024];
-    for (i, a, b) in [
-        (2, 10, 20),
-        (3, 20, 25),
-        (4, 30, 39),
-        (5, 40, 99),
-        (6, 4, 8),
-    ] {
-        let e = &mut t[i * 136..];
+    for &(number, a, b) in entries {
+        let e = &mut t[(number - 1) * 136..];
         e[0] = 1;
-        e[32] = a;
-        e[40] = b;
+        e[32..40].copy_from_slice(&a.to_le_bytes());
+        e[40..48].copy_from_slice(&b.to_le_bytes());
     }
     let mut h = [0; 512];
     h[..8].copy_from_slice(b"EFI PART");
     h[12] = 92;
     h[24] = 1;
     h[40] = 5;
-    h[48] = 95;
+    h[48..56].copy_from_slice(&950u64.to_le_bytes());
     h[72] = 2;
     h[80] = 7;
     h[84] = 136;
@@ -668,18 +662,37 @@ fn gpt_slots_bounds_and_checksums() {
     d.write_block(1, &h).unwrap();
     d.write_block(2, &t[..512]).unwrap();
     d.write_block(3, &t[512..]).unwrap();
+    d
+}
+
+#[test]
+fn gpt_slots_bounds_and_checksums() {
+    use super::{probe_partitions, sparse::crc32};
+    assert_eq!(crc32(b"123456789"), 0xcbf43926);
+    let d = gpt_disk(&[
+        (3, 10, 20),
+        (4, 20, 25),
+        (5, 30, 39),
+        (6, 40, 999),
+        (7, 4, 8),
+    ]);
     let parts = probe_partitions(&d).unwrap();
-    assert_eq!(parts.len(), 2);
-    assert_eq!((parts[0].0.number, parts[0].1.block_count()), (3, 11));
-    assert_eq!(parts[1].0.number, 5);
+    assert_eq!(parts.len(), 1);
+    assert_eq!((parts[0].0.number, parts[0].1.block_count()), (5, 10));
+    let mut h = [0; 512];
+    let mut t = [0; 512];
+    d.read_block(1, &mut h).unwrap();
+    d.read_block(3, &mut t).unwrap();
     h[20] ^= 1;
     d.write_block(1, &h).unwrap();
     assert!(probe_partitions(&d).unwrap().is_empty());
+    assert!(!super::probe_partition_table(&d).unwrap().allow_write);
     h[20] ^= 1;
     d.write_block(1, &h).unwrap();
-    t[951] ^= 1;
-    d.write_block(3, &t[512..]).unwrap();
+    t[0] ^= 1;
+    d.write_block(3, &t).unwrap();
     assert!(probe_partitions(&d).unwrap().is_empty());
+    assert!(!super::probe_partition_table(&d).unwrap().allow_write);
 }
 #[test]
 fn mbr_slots_and_superfloppy() {
@@ -690,7 +703,7 @@ fn mbr_slots_and_superfloppy() {
     for (e, (ty, a, n)) in
         m[446..510]
             .chunks_exact_mut(16)
-            .zip([(5, 1, 9), (12, 10, 20), (12, 29, 20), (12, 99, 2)])
+            .zip([(5, 1, 9), (12, 10, 20), (12, 29, 20), (12, 99, 1)])
     {
         e[4] = ty;
         e[8] = a;
@@ -699,8 +712,103 @@ fn mbr_slots_and_superfloppy() {
     d.write_block(0, &m).unwrap();
     let p = super::probe_partitions(&d).unwrap();
     assert_eq!(p.len(), 1);
-    assert_eq!(p[0].0.number, 2);
+    assert_eq!(p[0].0.number, 4);
+    // 扩展分区覆盖 p2，越界的 p3 覆盖 p4。
+    m[446 + 12] = 10;
+    m[446 + 2 * 16 + 8] = 98;
+    d.write_block(0, &m).unwrap();
+    let table = super::probe_partition_table(&d).unwrap();
+    assert!(table.has_overlap && !table.allow_write && table.partitions.is_empty());
     m[82..90].copy_from_slice(b"FAT32   ");
     d.write_block(0, &m).unwrap();
     assert!(super::probe_partitions(&d).unwrap().is_empty());
+}
+
+#[test]
+fn gpt_overlap_blocks_the_entire_chain_and_disables_writes() {
+    let raw = gpt_disk(&[(3, 100, 199), (4, 190, 299), (5, 250, 349), (6, 400, 499)]);
+    let table = super::probe_partition_table(&raw).unwrap();
+    assert!(table.has_overlap && !table.allow_write);
+    assert_eq!(table.partitions.len(), 1);
+    assert_eq!(table.partitions[0].0.number, 6);
+    for requested in [5, 6] {
+        let (nodes, allowed) = super::sd_card_nodes(&raw, 0, Some(requested)).unwrap();
+        assert!(!allowed);
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].0, "mmcblk0");
+        assert_eq!(nodes[1].0, "mmcblk0p6");
+        assert_eq!(
+            nodes[1].1.write_block(0, &[1; BLOCK_SIZE]),
+            Err(BlockError::Io)
+        );
+    }
+    for other in [(6, 200, 299), (4, 190, 999), (4, 4, u64::MAX)] {
+        let raw = gpt_disk(&[(5, 250, 349), other]);
+        let table = super::probe_partition_table(&raw).unwrap();
+        assert!(table.has_overlap && !table.allow_write && table.partitions.is_empty());
+    }
+    for invalid in [(4, 400, 999), (4, 300, 200)] {
+        let raw = gpt_disk(&[(5, 250, 349), invalid]);
+        let table = super::probe_partition_table(&raw).unwrap();
+        assert!(!table.has_overlap && !table.allow_write);
+        assert_eq!(table.partitions.len(), 1);
+        assert!(
+            super::sd_card_nodes(&raw, 0, Some(5)).unwrap().0[1]
+                .1
+                .read_only()
+        );
+    }
+}
+
+#[test]
+fn clean_gpt_only_allows_explicit_first_card_data_partition() {
+    let raw = gpt_disk(&[
+        (1, 10, 19),
+        (2, 20, 29),
+        (3, 30, 39),
+        (4, 40, 49),
+        (5, 50, 59),
+    ]);
+    for (card, requested) in [(0, Some(5)), (1, Some(5)), (0, Some(4)), (0, None)] {
+        let (nodes, allowed) = super::sd_card_nodes(&raw, card, requested).unwrap();
+        assert!(allowed);
+        assert_eq!(nodes.len(), 6);
+        for (name, dev) in nodes {
+            let writable = name == "mmcblk0p5" && requested == Some(5);
+            assert_eq!(dev.read_only(), !writable);
+            assert_eq!(
+                dev.write_block(0, &[1; BLOCK_SIZE]),
+                if writable {
+                    Ok(())
+                } else {
+                    Err(BlockError::Io)
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn root_slice_protects_parent_and_only_overlapping_children() {
+    for root in ["vdb", "vda2"] {
+        let disk: Arc<dyn SharedBlockDevice> =
+            Arc::new(MutexBlockDevice::new(SparseBlockDevice::new(100, 5), false));
+        let slice = |start, count| -> Arc<dyn SharedBlockDevice> {
+            Arc::new(PartitionBlockDevice::new(disk.clone(), start, count).unwrap())
+        };
+        let mut blocks = [
+            ("vdb", disk.clone()),
+            ("vda2", slice(10, 40)),
+            ("p5", slice(60, 30)),
+            ("alias", slice(10, 40)),
+        ];
+        let (mounted, protected) = super::protect_root_device(&mut blocks, root).unwrap();
+        assert!(!mounted.read_only());
+        assert!(blocks[0].1.read_only() && blocks[1].1.read_only() && blocks[3].1.read_only());
+        assert_eq!(blocks[2].1.read_only(), root == "vdb");
+        if root == "vda2" {
+            assert!(Arc::ptr_eq(&blocks[3].1, &protected));
+            blocks[2].1.write_block(0, &[1; BLOCK_SIZE]).unwrap();
+        }
+    }
 }

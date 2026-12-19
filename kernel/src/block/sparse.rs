@@ -2,8 +2,11 @@
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::ops::Range;
 use spin::Mutex;
 
 use super::{
@@ -13,6 +16,15 @@ use super::{
 
 /// 线程安全的共享块设备接口，供 `/dev` 块节点与挂载文件系统共用。
 pub trait SharedBlockDevice: Send + Sync {
+    /// 底层设备标识、绝对起始块和块数。切片与只读包装沿用底层标识。
+    fn storage_extent(&self) -> (usize, u64, u64) {
+        (
+            core::ptr::from_ref(self).cast::<()>() as usize,
+            0,
+            self.block_count(),
+        )
+    }
+
     fn read_only(&self) -> bool;
     fn block_count(&self) -> u64;
     fn read_block(&self, block: u64, buffer: &mut [u8]) -> Result<(), BlockError>;
@@ -168,6 +180,10 @@ impl BlockDevice for ArcBlockDevice {
 pub struct ReadOnlySharedBlockDevice(pub Arc<dyn SharedBlockDevice>);
 
 impl SharedBlockDevice for ReadOnlySharedBlockDevice {
+    fn storage_extent(&self) -> (usize, u64, u64) {
+        self.0.storage_extent()
+    }
+
     fn read_only(&self) -> bool {
         true
     }
@@ -233,6 +249,11 @@ impl PartitionBlockDevice {
 }
 
 impl SharedBlockDevice for PartitionBlockDevice {
+    fn storage_extent(&self) -> (usize, u64, u64) {
+        let (id, base, _) = self.inner.storage_extent();
+        (id, base + self.start_block, self.block_count)
+    }
+
     fn read_only(&self) -> bool {
         self.inner.read_only()
     }
@@ -412,7 +433,7 @@ pub struct PartitionInfo {
     pub start_block: u64,
     pub block_count: u64,
 }
-type Partition = (PartitionInfo, Arc<dyn SharedBlockDevice>);
+pub type Partition = (PartitionInfo, Arc<dyn SharedBlockDevice>);
 
 pub(super) fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = !0u32;
@@ -431,52 +452,103 @@ fn le64(b: &[u8], i: usize) -> u64 {
     u64::from_le_bytes(b[i..i + 8].try_into().unwrap())
 }
 
-/// 保留磁盘槽号。保护性 MBR 只允许进入 GPT 校验路径。
+#[derive(Default)]
+pub struct PartitionTable {
+    pub partitions: Vec<Partition>,
+    pub has_overlap: bool,
+    pub allow_write: bool,
+}
+
+// 统一为半开区间，GPT 的末块即使为 u64::MAX 也能保留。
+struct Entry {
+    number: usize,
+    blocks: Range<u128>,
+    in_bounds: bool,
+    extended: bool,
+}
+
+fn overlaps(a: &Range<u128>, b: &Range<u128>) -> bool {
+    !a.is_empty() && !b.is_empty() && a.start < b.end && b.start < a.end
+}
+
+fn partition_table(
+    dev: &Arc<dyn SharedBlockDevice>,
+    entries: &[Entry],
+) -> Result<PartitionTable, BlockError> {
+    let mut partitions = Vec::new();
+    let mut has_overlap = false;
+    let mut has_invalid = false;
+    for entry in entries {
+        // 越界、扩展和已判冲突的表项仍可能覆盖其他分区。
+        let conflict = entries
+            .iter()
+            .any(|other| other.number != entry.number && overlaps(&entry.blocks, &other.blocks));
+        has_overlap |= conflict;
+        has_invalid |= !entry.in_bounds;
+        if conflict || !entry.in_bounds || entry.extended {
+            continue;
+        }
+        let start_block = entry.blocks.start as u64;
+        let block_count = (entry.blocks.end - entry.blocks.start) as u64;
+        let part: Arc<dyn SharedBlockDevice> = Arc::new(PartitionBlockDevice::new(
+            dev.clone(),
+            start_block,
+            block_count,
+        )?);
+        partitions.push((
+            PartitionInfo {
+                number: entry.number,
+                start_block,
+                block_count,
+            },
+            part,
+        ));
+    }
+    Ok(PartitionTable {
+        partitions,
+        has_overlap,
+        allow_write: !has_overlap && !has_invalid,
+    })
+}
+
 pub fn probe_partitions(dev: &Arc<dyn SharedBlockDevice>) -> Result<Vec<Partition>, BlockError> {
-    let mut parts: Vec<Partition> = Vec::new();
+    Ok(probe_partition_table(dev)?.partitions)
+}
+
+/// 保留磁盘槽号。保护性 MBR 只允许进入 GPT 校验路径。
+pub fn probe_partition_table(
+    dev: &Arc<dyn SharedBlockDevice>,
+) -> Result<PartitionTable, BlockError> {
     let blocks = dev.block_count();
     if blocks < 2 {
-        return Ok(parts);
+        return Ok(PartitionTable::default());
     }
     let mut m = [0; BLOCK_SIZE];
     dev.read_block(0, &mut m)?;
     if m[510..] != [0x55, 0xaa] || &m[82..90] == b"FAT32   " {
-        return Ok(parts);
+        return Ok(PartitionTable::default());
     }
-    let mut add = |number, start: u64, count: u64| -> Result<(), BlockError> {
-        let Some(end) = start.checked_add(count) else {
-            return Ok(());
-        };
-        if start == 0
-            || count == 0
-            || end > blocks
-            || parts
-                .iter()
-                .any(|(p, _)| start < p.start_block + p.block_count && end > p.start_block)
-        {
-            return Ok(());
-        }
-        parts.push((
-            PartitionInfo {
-                number,
-                start_block: start,
-                block_count: count,
-            },
-            Arc::new(PartitionBlockDevice::new(dev.clone(), start, count)?),
-        ));
-        Ok(())
-    };
+    let mut candidates = Vec::new();
     let entries = m[446..510].as_chunks::<16>().0.iter();
     if !entries.clone().any(|e| e[4] == 0xee) {
         for (i, e) in entries.enumerate() {
-            if !matches!(e[4], 0 | 5 | 15 | 0x85) {
-                add(i + 1, le32(e, 8).into(), le32(e, 12).into())?;
+            if e[4] == 0 {
+                continue;
             }
+            let start = u64::from(le32(e, 8));
+            let count = u64::from(le32(e, 12));
+            let end = start + count;
+            candidates.push(Entry {
+                number: i + 1,
+                blocks: u128::from(start)..u128::from(end),
+                in_bounds: start > 0 && count > 0 && end <= blocks,
+                extended: matches!(e[4], 5 | 15 | 0x85),
+            });
         }
-        return Ok(parts);
+        return partition_table(dev, &candidates);
     }
     if blocks < 3 {
-        return Ok(parts);
+        return Ok(PartitionTable::default());
     }
     let mut h = [0; BLOCK_SIZE];
     dev.read_block(1, &mut h)?;
@@ -488,7 +560,7 @@ pub fn probe_partitions(dev: &Arc<dyn SharedBlockDevice>) -> Result<Vec<Partitio
         || crc32(&h[..size]) != expected
         || le64(&h, 24) != 1
     {
-        return Ok(parts);
+        return Ok(PartitionTable::default());
     }
     let (first, last, lba) = (le64(&h, 40), le64(&h, 48), le64(&h, 72));
     let (n, stride) = (le32(&h, 80) as usize, le32(&h, 84) as usize);
@@ -499,7 +571,7 @@ pub fn probe_partitions(dev: &Arc<dyn SharedBlockDevice>) -> Result<Vec<Partitio
         || first > last
         || last >= blocks
     {
-        return Ok(parts);
+        return Ok(PartitionTable::default());
     }
     let bytes = n * stride;
     let sectors = bytes.div_ceil(BLOCK_SIZE);
@@ -507,20 +579,96 @@ pub fn probe_partitions(dev: &Arc<dyn SharedBlockDevice>) -> Result<Vec<Partitio
         .checked_add(sectors as u64)
         .is_none_or(|end| end > first)
     {
-        return Ok(parts);
+        return Ok(PartitionTable::default());
     }
     let mut table = alloc::vec![0;sectors*BLOCK_SIZE];
     for (i, sector) in table.as_chunks_mut::<BLOCK_SIZE>().0.iter_mut().enumerate() {
         dev.read_block(lba + i as u64, sector)?;
     }
     if crc32(&table[..bytes]) != le32(&h, 88) {
-        return Ok(parts);
+        return Ok(PartitionTable::default());
     }
     for (i, e) in table[..bytes].chunks_exact(stride).enumerate() {
-        let (a, b) = (le64(e, 32), le64(e, 40));
-        if e[..16] != [0; 16] && a >= first && b >= a && b <= last {
-            add(i + 1, a, b - a + 1)?;
+        if e[..16] == [0; 16] {
+            continue;
+        }
+        let (start, end) = (le64(e, 32), le64(e, 40));
+        candidates.push(Entry {
+            number: i + 1,
+            blocks: u128::from(start)..u128::from(end) + 1,
+            in_bounds: start >= first && end >= start && end <= last,
+            extended: false,
+        });
+    }
+    partition_table(dev, &candidates)
+}
+
+type SharedDisk = Arc<dyn SharedBlockDevice>;
+type CardNodes = Vec<(String, SharedDisk)>;
+
+/// 返回设备节点和分区表是否允许按启动参数开放写入。
+pub fn sd_card_nodes(
+    raw: &SharedDisk,
+    card_index: usize,
+    rw_part: Option<usize>,
+) -> Result<(CardNodes, bool), BlockError> {
+    let mut nodes = CardNodes::new();
+    nodes.push((
+        format!("mmcblk{card_index}"),
+        Arc::new(ReadOnlySharedBlockDevice(raw.clone())),
+    ));
+    let table = probe_partition_table(raw)?;
+    for (info, part) in table.partitions {
+        let writable = card_index == 0
+            && info.number >= 5
+            && table.allow_write
+            && rw_part == Some(info.number);
+        let dev = if writable {
+            part
+        } else {
+            Arc::new(ReadOnlySharedBlockDevice(part))
+        };
+        nodes.push((format!("mmcblk{card_index}p{}", info.number), dev));
+    }
+    Ok((nodes, table.allow_write))
+}
+
+fn extents_overlap(
+    (id, start, count): (usize, u64, u64),
+    (other, base, len): (usize, u64, u64),
+) -> bool {
+    let start = u128::from(start);
+    let base = u128::from(base);
+    id == other
+        && overlaps(
+            &(start..start + u128::from(count)),
+            &(base..base + u128::from(len)),
+        )
+}
+
+/// 文件系统保留原设备。裸设备别名共享 VFS 挂载标识，所有交叠节点只读。
+pub fn protect_root_device<S: AsRef<str>>(
+    blocks: &mut [(S, SharedDisk)],
+    root: &str,
+) -> Option<(SharedDisk, SharedDisk)> {
+    let root_disk = blocks
+        .iter()
+        .find(|(name, _)| name.as_ref() == root)?
+        .1
+        .clone();
+    let root_extent = root_disk.storage_extent();
+    let protected_root: SharedDisk = if root_disk.read_only() {
+        root_disk.clone()
+    } else {
+        Arc::new(ReadOnlySharedBlockDevice(root_disk.clone()))
+    };
+    for (_, dev) in blocks {
+        let extent = dev.storage_extent();
+        if Arc::ptr_eq(dev, &root_disk) || extent == root_extent {
+            *dev = protected_root.clone();
+        } else if !dev.read_only() && extents_overlap(extent, root_extent) {
+            *dev = Arc::new(ReadOnlySharedBlockDevice(dev.clone()));
         }
     }
-    Ok(parts)
+    Some((root_disk, protected_root))
 }

@@ -12,9 +12,10 @@ pub use cache::{
 };
 pub use memory::MemoryDisk;
 pub use sparse::{
-    ArcBlockDevice, CachedBlockDevice, MutexBlockDevice, PartitionBlockDevice, PartitionInfo,
-    ReadOnlySharedBlockDevice, SharedBlockDevice, SparseBlockDevice, probe_mbr_partition,
-    probe_partitions,
+    ArcBlockDevice, CachedBlockDevice, MutexBlockDevice, Partition, PartitionBlockDevice,
+    PartitionInfo, PartitionTable, ReadOnlySharedBlockDevice, SharedBlockDevice, SparseBlockDevice,
+    probe_mbr_partition, probe_partition_table, probe_partitions, protect_root_device,
+    sd_card_nodes,
 };
 /// 块大小固定为 512 字节
 pub const BLOCK_SIZE: usize = 512;

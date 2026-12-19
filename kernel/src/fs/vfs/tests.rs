@@ -2452,3 +2452,42 @@ fn chroot_bounds_absolute_paths_symlinks_dotdot_and_getcwd() {
         Some(FsError::NotFound)
     );
 }
+
+#[test]
+fn root_disk_aliases_share_mount_identity_and_reject_raw_writes() {
+    use crate::block::{CachedBlockDevice, SharedBlockDevice, protect_root_device};
+    let disk = || -> Arc<dyn SharedBlockDevice> {
+        Arc::new(CachedBlockDevice::new(SparseBlockDevice::new(100, 5), false, 2).unwrap())
+    };
+    for root in ["vdb", "vda2"] {
+        let vdb = disk();
+        let mut blocks = vec![
+            (alloc::string::String::from("vda"), disk()),
+            ("vdb".into(), vdb.clone()),
+            ("vda2".into(), vdb),
+        ];
+        let (mounted, protected) = protect_root_device(&mut blocks, root).unwrap();
+        mounted.write_block(0, &[1; BLOCK_SIZE]).unwrap();
+        blocks[0].1.write_block(0, &[2; BLOCK_SIZE]).unwrap();
+        for (_, dev) in &blocks[1..] {
+            assert!(dev.read_only() && Arc::ptr_eq(dev, &protected));
+        }
+        let vda2 = blocks[2].1.clone();
+        let vfs =
+            Vfs::with_clock_and_root_device(tmpfs(1), super::FsClock::default(), Some(&protected));
+        vfs.mkdir("/", "/dev", 0o755).unwrap();
+        use super::Filesystem;
+        let devfs = Arc::new(DevFs::with_block_devices(Arc::new(NullConsole), blocks));
+        vfs.mount("/dev", devfs.clone()).unwrap();
+        assert!(vfs.is_backing_dev_mounted(Arc::as_ptr(&vda2) as *const () as usize));
+        assert_eq!(
+            vfs.open("/", "/dev/vda2", OpenFlags::RDWR, 0).err(),
+            Some(FsError::ReadOnly)
+        );
+        let fd = vfs.open("/", "/dev/vda2", OpenFlags::RDONLY, 0).unwrap();
+        assert_eq!(
+            devfs.write_at(fd.ino(), 0, &[3; BLOCK_SIZE]),
+            Err(FsError::ReadOnly)
+        );
+    }
+}
