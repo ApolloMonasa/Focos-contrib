@@ -1,6 +1,6 @@
 # 实验记录速查
 
-入门步骤与 QEMU 流水线基线数据见 [性能实验](../benchmarks.md)；VisionFive2 SD 真板实测待 `#2`/`#3`/`#6` 就绪后采集。
+入门步骤、VisionFive2 8 GiB SD 真板实测结果与 QEMU 流水线基线数据见 [性能实验](../benchmarks.md)（真板串口节选见 [SD 与 FAT32 真板证据](../evidence/IO-FS-001-20261218.txt)）。
 
 ## 对照设置
 

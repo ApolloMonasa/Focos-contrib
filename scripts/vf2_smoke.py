@@ -6,7 +6,10 @@ import hashlib
 import re
 import shlex
 import subprocess
+import tempfile
+from pathlib import Path
 
+import fat32_cache_bench as bench
 from pack_riscv_image import IMAGE_HEADER, KERNEL_BASE, flat_image
 from process_smoke import console_session
 from smoke import EVIDENCE_DIR, ROOT, validate_result
@@ -63,6 +66,61 @@ def main():
                 raise ValueError(f"missing {marker}")
         if not re.search(r"^FocOS tasks: preemptions=[1-9][0-9]*\r?$", output, re.MULTILINE):
             raise ValueError("no user task preemption observed")
+        # Two independent VMs share only the backing FAT32 image.
+        with tempfile.TemporaryDirectory(prefix="focos-sdcheck-") as directory:
+            contest = Path(directory) / "contest.img"
+            with contest.open("wb") as stream:
+                stream.truncate(32 << 20)
+            subprocess.run(["mkfs.ext4", "-q", "-F", "-b", "4096", str(contest)], check=True)
+            disk = Path(directory) / "fat.img"
+            with disk.open("wb") as stream:
+                stream.truncate(64 << 20)
+            subprocess.run(["mkfs.fat", "-F", "32", str(disk)], check=True)
+            def boot_disk(bootargs, image):
+                nonlocal output
+                cmd = command[:-1] + [
+                    bootargs,
+                    "-drive", f"file={contest},format=raw,if=none,id=contest,readonly=on",
+                    "-device", "virtio-blk-device,drive=contest,bus=virtio-mmio-bus.0",
+                    "-drive", f"file={image},format=raw,if=none,id=sdtest",
+                    "-device", "virtio-blk-device,drive=sdtest,bus=virtio-mmio-bus.1",
+                ]
+                result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                        text=True, timeout=30)
+                output += f"\n{shlex.join(cmd)}\n{result.stdout}"
+                validate_result(result.stdout, result.returncode)
+                return result.stdout
+
+            for mode, action in [("write-fat32", "WRITE_SYNC"), ("verify-fat32", "VERIFY")]:
+                serial = boot_disk(f"focos.user-init=/sbin/sdcheck -- --mode={mode} --dev=vda2", disk)
+                marker = f"SDCHECK_FAT32_{action}_OK dev=vda2 bytes=24576"
+                if serial.splitlines().count(marker) != 1:
+                    raise ValueError(f"expected one standalone {marker}")
+                print(marker)
+
+            # vda is Ext4. Dropping argv[1] would mount it as FAT and fail.
+            corpus_disk = Path(directory) / "corpus.img"
+            bench.build_fat32_image(corpus_disk)
+            corpus = b"".join(bench.corpus_chunks(bench.CORPUS_BYTES))
+            params = {"requests": 4, "req_bytes": 4096}
+            checksums = {
+                name: bench.boundary_checksum(corpus, bench.workload_offsets(name, **params),
+                                              params["req_bytes"])
+                for name in bench.WORKLOADS
+            }
+            cases = [
+                ("--ab-rounds=2", bench.interleaved_schedule(2, 0, 512)),
+                ("--curve-rounds=3 --schedule=0,8,16", bench.capacity_schedule(3, [0, 8, 16])),
+            ]
+            for flags, schedule in cases:
+                serial = boot_disk(
+                    f"focos.user-init=/sbin/fatbench -- --dev=vda2 --requests=4 {flags}",
+                    corpus_disk,
+                )
+                for seq, (batch, entry) in enumerate(
+                        zip(bench.parse_serial(serial), schedule, strict=True), 1):
+                    list(bench.collect_batch(batch, entry, seq, params, checksums))
+                print(f"PASS: fatbench --dev=vda2 {flags}")
         status = "PASS"
     except subprocess.TimeoutExpired as err:
         output = (err.stdout or b"").decode(errors="replace")

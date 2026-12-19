@@ -75,6 +75,7 @@ fn main() {
             ("runner", "sbin/runner"),
             ("fatbench", "sbin/fatbench"),
             ("boardcheck", "sbin/boardcheck"),
+            ("sdcheck", "sbin/sdcheck"),
         ] {
             let binary = out.join(name);
             compile_user(name, &target, &binary);

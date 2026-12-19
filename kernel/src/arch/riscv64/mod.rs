@@ -114,3 +114,8 @@ pub fn shutdown(failed: bool) -> ! {
         unsafe { asm!("wfi", options(nomem, nostack)) }
     }
 }
+
+/// 串行化控制器寄存器和 FIFO 访问。
+pub fn device_io_barrier() {
+    unsafe { asm!("fence iorw, iorw", options(nostack)) };
+}

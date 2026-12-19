@@ -63,6 +63,7 @@ class Fat32ExperimentTests(unittest.TestCase):
             pair = [(number, "B0", 0), (number, "B1", 512)]
             self.assertEqual(schedule[2 * number - 2:2 * number],
                              pair if number % 2 else pair[::-1])
+        self.assertEqual(list(bench.capacity_schedule(3, [])), [])
         curve = list(bench.capacity_schedule(3, [0, 4, 8]))
         self.assertEqual([blocks for _, _, blocks in curve], [0, 4, 8, 4, 8, 0, 8, 0, 4])
 
@@ -88,6 +89,7 @@ class Fat32ExperimentTests(unittest.TestCase):
                 bench.validate_result({**row, field: value}, checksum)
         serial = "console noise\r\nFATBENCH_RESULT " + json.dumps(row) + "\r\n"
         complete = serial + "FATBENCH_DONE\r\n"
+        self.assertEqual(list(bench.parse_serial(complete.replace("FATBENCH_RESULT", "   FATBENCH_RESULT"))), [[row]])
         self.assertEqual(list(bench.parse_serial(complete * 2)), [[row], [row]])
         with self.assertRaisesRegex(ValueError, "before FATBENCH_DONE"):
             list(bench.parse_serial(serial))

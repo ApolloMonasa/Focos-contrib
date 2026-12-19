@@ -18,6 +18,17 @@ pub use visionfive2::probe_boot_info;
 pub use visionfive2::{IMAGE_TEXT_OFFSET, PLATFORM_NAME, REQUIRE_OWN_UART};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SdioResource {
+    pub base_pa: usize,
+    pub size: usize,
+    pub ciu_clock_hz: Option<u32>,
+    pub max_bus_hz: Option<u32>,
+    pub bus_width: u8,
+    pub fifo_depth: Option<u16>,
+    pub compatible: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UartResource {
     pub base_pa: usize,
     pub size: usize,
@@ -47,7 +58,7 @@ pub struct BootInfo {
     pub timebase_hz: u64,
     pub uart: Option<UartResource>,
     pub virtio_mmio: Vec<usize>,
-    pub sdio_mmio: Vec<usize>,
+    pub sdio: Vec<SdioResource>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,6 +152,59 @@ mod probe {
     fn compatible(node: FdtNode<'_, '_>, name: &str) -> bool {
         node.compatible()
             .is_some_and(|c| c.all().any(|s| s == name))
+    }
+
+    fn sdio_resources(fdt: &Fdt<'_>) -> Vec<SdioResource> {
+        let mut resources: Vec<_> = fdt
+            .all_nodes()
+            .filter(|n| {
+                enabled(*n)
+                    && matches!(
+                        n.property("status").and_then(|p| p.as_str()),
+                        None | Some("ok" | "okay")
+                    )
+            })
+            .filter_map(|node| {
+                let compatible = [
+                    "starfive,jh7110-dwmmc",
+                    "starfive,jh7110-mmc",
+                    "snps,dw-mshc",
+                ]
+                .into_iter()
+                .find(|name| compatible(node, name))?;
+                let reg = node.reg()?.next()?;
+                let rate = |name| {
+                    node.property(name)?
+                        .value
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|b| u32::from_be_bytes(*b))
+                        .find(|v| *v != 0)
+                };
+                let cell = |name| {
+                    Some(u32::from_be_bytes(
+                        node.property(name)?.value.try_into().ok()?,
+                    ))
+                };
+                Some(SdioResource {
+                    base_pa: reg.starting_address as usize,
+                    size: reg.size.unwrap_or(0x1_0000),
+                    ciu_clock_hz: rate("assigned-clock-rates").or_else(|| rate("clock-frequency")),
+                    max_bus_hz: cell("max-frequency").filter(|v| *v != 0),
+                    bus_width: if matches!(cell("bus-width"), Some(4 | 8)) {
+                        4
+                    } else {
+                        1
+                    },
+                    fifo_depth: cell("fifo-depth").and_then(|n| n.try_into().ok()),
+                    compatible,
+                })
+            })
+            .collect();
+        resources.sort_by_key(|r| r.base_pa);
+        resources.dedup_by_key(|r| r.base_pa);
+        resources
     }
 
     fn uart_resource(node: FdtNode<'_, '_>) -> Option<UartResource> {
@@ -332,7 +396,7 @@ mod probe {
             timebase_hz,
             uart: discover_uart(fdt),
             virtio_mmio: device_bases(fdt, &["virtio,mmio"]),
-            sdio_mmio: device_bases(fdt, &["starfive,jh7110-dwmmc", "snps,dw-mshc"]),
+            sdio: sdio_resources(fdt),
         }
     }
 

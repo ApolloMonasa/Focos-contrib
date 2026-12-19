@@ -50,6 +50,10 @@ struct Config<'a> {
     workloads: &'static [Workload],
     cache: usize,
     schedule: Option<&'a str>,
+    ab_rounds: Option<usize>,
+    curve_rounds: Option<usize>,
+    b0: usize,
+    b1: usize,
     round: usize,
     requests: usize,
     req_bytes: usize,
@@ -67,6 +71,10 @@ impl<'a> Config<'a> {
             workloads: &[HotRandom, UniformRandom, Sequential],
             cache: 512,
             schedule: None,
+            ab_rounds: None,
+            curve_rounds: None,
+            b0: 0,
+            b1: 512,
             round: 1,
             requests: 1024,
             req_bytes: 4096,
@@ -94,6 +102,10 @@ impl<'a> Config<'a> {
                 }
                 "--bcache" => config.cache = capacity(value)?,
                 "--schedule" => config.schedule = Some(value),
+                "--ab-rounds" => config.ab_rounds = Some(decimal(value)?),
+                "--curve-rounds" => config.curve_rounds = Some(decimal(value)?),
+                "--b0" => config.b0 = capacity(value)?,
+                "--b1" => config.b1 = capacity(value)?,
                 "--round" => config.round = decimal(value)?,
                 "--requests" => config.requests = decimal(value)?,
                 "--req-bytes" => config.req_bytes = decimal(value)?,
@@ -108,7 +120,13 @@ impl<'a> Config<'a> {
                 _ => return Err(EINVAL),
             }
         }
-        if config.dev.is_empty()
+        if config.ab_rounds == Some(0)
+            || config.curve_rounds == Some(0)
+            || (config.ab_rounds.is_some() && config.schedule.is_some())
+            || (config.curve_rounds.is_some() && config.schedule.is_none())
+            || ((config.ab_rounds.is_some() || config.curve_rounds.is_some())
+                && config.workloads.len() != 3)
+            || config.dev.is_empty()
             || config.dev.contains('/')
             || matches!(config.dev, "." | "..")
             || config
@@ -421,27 +439,52 @@ fn run(args: &[&CStr]) -> Result<()> {
         reset: control_path(&mut reset, b"/reset")?,
         stats: control_path(&mut stats, b"/stats")?,
     };
-    if let Some(schedule) = config.schedule {
-        for (index, blocks) in schedule.split(',').enumerate() {
-            let blocks = capacity(blocks)?;
-            for &workload in config.workloads {
-                run_round(&config, &paths, workload, index + 1, blocks)?;
+    let batch = |round, blocks| {
+        for &workload in config.workloads {
+            run_round(&config, &paths, workload, round, blocks)?;
+        }
+        write_all(1, b"FATBENCH_DONE\n")
+    };
+    if let Some(rounds) = config.ab_rounds {
+        for round in 1..=rounds {
+            let mut pair = [config.b0, config.b1];
+            if round % 2 == 0 {
+                pair.reverse();
+            }
+            for blocks in pair {
+                batch(round, blocks)?;
+            }
+        }
+    } else if let Some(schedule) = config.schedule {
+        let entries = schedule.split(',');
+        if let Some(rounds) = config.curve_rounds {
+            let count = entries.clone().count();
+            for round in 1..=rounds {
+                for value in entries
+                    .clone()
+                    .cycle()
+                    .skip((round - 1) % count)
+                    .take(count)
+                {
+                    batch(round, capacity(value)?)?;
+                }
+            }
+        } else {
+            for (index, value) in entries.enumerate() {
+                batch(index + 1, capacity(value)?)?;
             }
         }
     } else {
-        for &workload in config.workloads {
-            run_round(&config, &paths, workload, config.round, config.cache)?;
-        }
+        batch(config.round, config.cache)?;
     }
-    write_all(1, b"FATBENCH_DONE\n")
+    Ok(())
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn user_main(sp: *const usize) -> ! {
     let mut args = [c""; process::MAX_WORDS];
     // SAFETY: _start passes the original Linux entry stack.
-    let result = unsafe { process::startup_args(sp, &mut args) }
-        .and_then(|len| run(args[..len].get(1..).unwrap_or_default()));
+    let result = unsafe { process::startup_args(sp, &mut args) }.and_then(|len| run(&args[..len]));
     if let Err(errno) = result {
         print(2, format_args!("fatbench failed errno={errno}\n"));
         exit_group(1);

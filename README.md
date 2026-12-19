@@ -56,7 +56,7 @@ Focos/
 ├── kernel/                            # Rust no_std 内核
 │   ├── Cargo.toml / build.rs          # 内核构建与平台配置
 │   └── src/                           # arch / platform / drivers / mm / block / fs / hal / sched / net（回环）/ process（用户进程、管道与 I/O 等待）
-├── user/                              # 静态用户态入口 init、runner、fatbench、boardcheck 与共用 Linux ABI
+├── user/                              # 静态用户态入口 init、runner、fatbench、boardcheck、sdcheck 与共用 Linux ABI
 ├── scripts/                           # 官方测试入口（official_test.py）、LTP 扫描（ltp_scan.py）、FAT32 缓存实验/绘图与 QEMU 冒烟脚本
 ├── specs/                             # 用户进程 CORE-001、测试入口 TEST-001 与区域赛范围 REGION-001 等
 ├── tests/                             # 往届测例清单、固定来源与用户态验收程序（含 ELF 测试解释器）
