@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 824" width="900" height="824" role="img" aria-labelledby="title desc">
+  <title id="title">FocOS 系统分层架构</title>
+  <desc id="desc">用户程序通过 Linux ABI 访问执行与存储子系统，公共内核通过硬件抽象接口连接 RISC-V 双平台。虚线框表示全国赛规划。</desc>
+  <rect width="900" height="824" fill="white"/>
+  <g font-family="system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Noto Sans CJK SC', sans-serif" text-anchor="middle">
+    <rect x="6" y="6" width="888" height="101" rx="11" fill="#f3f7fc" stroke="#cfdeed"/>
+    <text x="450" y="30" font-size="17" font-weight="700" fill="#194b92">用户态负载</text>
+    <text x="125" y="60" font-size="16" font-weight="600" fill="#142e4d">2025 比赛测例</text>
+    <text x="125" y="85" font-size="14.5" font-weight="400" fill="#142e4d">musl / glibc</text>
+    <text x="372" y="60" font-size="16" font-weight="600" fill="#142e4d">系统内工具链</text>
+    <text x="372" y="85" font-size="14.5" font-weight="400" fill="#142e4d">Vim 9.1 / GCC 14.2 / Make 4.4</text>
+    <text x="684" y="60" font-size="16" font-weight="600" fill="#142e4d">静态 #![no_std] 工具</text>
+    <text x="684" y="85" font-size="14" font-weight="400" fill="#142e4d">init / runner / boardcheck / sdcheck / fatbench</text>
+    <path d="M450 109v9m-5 -4 5 5 5 -5" stroke="#528599" stroke-width="2" fill="none"/>
+    <rect x="6" y="123" width="888" height="43" rx="11" fill="#142e4d" stroke="#142e4d"/>
+    <text x="450" y="150" font-size="17" font-weight="600" fill="white">Linux 系统调用与 ABI 分发层     ·     218 个入口     /     信号帧     /     #[repr(C)] UAPI 校验</text>
+    <path d="M450 168v9m-5 -4 5 5 5 -5" stroke="#528599" stroke-width="2" fill="none"/>
+    <rect x="6" y="182" width="888" height="397" rx="11" fill="#f6f9fc" stroke="#cfdeed"/>
+    <text x="450" y="208" font-size="17" font-weight="700" fill="#142e4d">FocOS 公共内核   ·   Rust no_std</text>
+    <rect x="17" y="220" width="425" height="347" rx="11" fill="#edf4ff" stroke="#c0d6f5"/>
+    <rect x="458" y="220" width="425" height="347" rx="11" fill="#eaf8f5" stroke="#b5dfd6"/>
+    <text x="230" y="247" font-size="17" font-weight="700" fill="#194b92">执行与隔离</text>
+    <text x="670" y="247" font-size="17" font-weight="700" fill="#00675e">存储与终端</text>
+    <text x="230" y="278" font-size="17" font-weight="700" fill="#194b92">内存管理  mm</text>
+    <text x="230" y="301" font-size="15" font-weight="400" fill="#142e4d">32 MiB 堆 · O(1) 页帧 · Sv39 · 按需缺页 / CoW</text>
+    <text x="230" y="322" font-size="15" font-weight="400" fill="#142e4d">PhysicalTmpPageStore</text>
+    <text x="230" y="358" font-size="17" font-weight="700" fill="#194b92">抢占调度  sched</text>
+    <text x="230" y="381" font-size="15" font-weight="400" fill="#142e4d">SCHED_FIFO / RR · 40 级 nice 权重</text>
+    <text x="230" y="415" font-size="17" font-weight="700" fill="#194b92">进程与隔离  process</text>
+    <text x="230" y="438" font-size="15" font-weight="400" fill="#142e4d">线程 / futex · 6 类命名空间 · cgroup v2</text>
+    <text x="230" y="459" font-size="15" font-weight="400" fill="#142e4d">凭据 / DAC · SysV IPC · POSIX mqueue</text>
+    <text x="230" y="480" font-size="15" font-weight="400" fill="#142e4d">epoll · 定时器 · 信号</text>
+    <text x="230" y="518" font-size="17" font-weight="700" fill="#194b92">回环网络  net</text>
+    <text x="230" y="541" font-size="15" font-weight="400" fill="#142e4d">smoltcp · 多命名空间 IPv4 / IPv6 TCP / UDP</text>
+    <text x="670" y="271" font-size="16" font-weight="700" fill="#00675e">0 unsafe   ·   0 #[cfg(target_arch)]</text>
+    <rect x="470" y="282" width="401" height="102" rx="11" fill="#ffffff" stroke="#cfdeed"/>
+    <text x="670" y="305" font-size="17" font-weight="700" fill="#00675e">统一 VFS</text>
+    <text x="670" y="327" font-size="15" font-weight="400" fill="#142e4d">SharedVfsCore / MountNamespace</text>
+    <text x="670" y="348" font-size="15" font-weight="400" fill="#142e4d">ProcFs / SysFs / DevFs / InotifyHub</text>
+    <text x="670" y="369" font-size="15" font-weight="400" fill="#142e4d">CgroupFs / TtyConsole / loop0..7</text>
+    <path d="M670 386v9m-5 -4 5 5 5 -5" stroke="#528599" stroke-width="2" fill="none"/>
+    <rect x="470" y="400" width="194" height="40" rx="11" fill="#ffffff" stroke="#cfdeed"/>
+    <text x="567" y="426" font-size="17" font-weight="700" fill="#00675e">rsext4 可读写 Ext4</text>
+    <rect x="677" y="400" width="194" height="40" rx="11" fill="#ffffff" stroke="#cfdeed"/>
+    <text x="774" y="426" font-size="17" font-weight="700" fill="#00675e">自研 Fat32Fs</text>
+    <path d="M670 442v9m-5 -4 5 5 5 -5" stroke="#528599" stroke-width="2" fill="none"/>
+    <rect x="470" y="456" width="401" height="99" rx="11" fill="#ffffff" stroke="#cfdeed"/>
+    <text x="670" y="483" font-size="17" font-weight="700" fill="#00675e">公共写穿块缓存  BlockCache</text>
+    <text x="670" y="510" font-size="15" font-weight="400" fill="#142e4d">512 B LRU · B0 直通 / B1 定容对照</text>
+    <text x="670" y="531" font-size="15" font-weight="400" fill="#142e4d">/sys/block 在线调容与遥测</text>
+    <path d="M450 581v9m-5 -4 5 5 5 -5" stroke="#528599" stroke-width="2" fill="none"/>
+    <rect x="6" y="595" width="888" height="42" rx="11" fill="#142e4d" stroke="#142e4d"/>
+    <text x="450" y="622" font-size="17" font-weight="600" fill="white">统一硬件抽象与设备接口     ·     hal   /   BlockDevice   /   SerialBackend</text>
+    <path d="M450 639v9m-5 -4 5 5 5 -5" stroke="#528599" stroke-width="2" fill="none"/>
+    <rect x="392" y="653" width="232" height="94" rx="11" fill="#f4f7fb" stroke="#cfdeed"/>
+    <text x="508" y="680" font-size="17" font-weight="700" fill="#194b92">arch/riscv64</text>
+    <text x="508" y="706" font-size="15" font-weight="400" fill="#142e4d">陷入上下文 · Sv39 页表</text>
+    <text x="508" y="727" font-size="15" font-weight="400" fill="#142e4d">SBI / 时钟中断</text>
+    <rect x="635" y="653" width="259" height="94" rx="11" fill="#f4f7fb" stroke="#cfdeed"/>
+    <text x="764" y="680" font-size="17" font-weight="700" fill="#194b92">platform/qemu_riscv64</text>
+    <text x="764" y="706" font-size="15" font-weight="400" fill="#142e4d">VirtIOBlock · QEMU virt</text>
+    <text x="764" y="727" font-size="15" font-weight="400" fill="#142e4d">128M / 1G 回归与兼容验证</text>
+    <rect x="6" y="653" width="375" height="164" rx="11" fill="#f4f7fb" stroke="#cfdeed"/>
+    <text x="193" y="680" font-size="17" font-weight="700" fill="#194b92">platform/visionfive2</text>
+    <text x="193" y="706" font-size="15" font-weight="400" fill="#142e4d">Uart16550 / DwMshc</text>
+    <text x="193" y="727" font-size="15" font-weight="400" fill="#142e4d">JH7110 8 GiB · U-Boot booti</text>
+    <text x="193" y="748" font-size="15" font-weight="400" fill="#142e4d">4 GiB DMA32 裁剪 · 轮询 PIO SD</text>
+    <text x="193" y="769" font-size="15" font-weight="400" fill="#142e4d">GPT 备份表与重叠检查</text>
+    <text x="193" y="790" font-size="15" font-weight="400" fill="#142e4d">根卷别名只读保护</text>
+    <rect x="392" y="758" width="502" height="59" rx="11" fill="#fff9ed" stroke="#bb7715" stroke-dasharray="6 4"/>
+    <text x="643" y="793" font-size="16" font-weight="600" fill="#8b5305">全国赛 N1 预留扩展   ·   LoongArch64 / 星云 2K1000LA</text>
+  </g>
+</svg>

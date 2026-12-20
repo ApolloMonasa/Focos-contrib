@@ -1,6 +1,6 @@
 # REGION-001：区域赛交付到什么程度
 
-关联：#8、#10、#12 · 状态：待审；目标按负责人要求调整，能力待实现。
+关联：#8、#10、#12 · 状态：M4 区域赛候选封存（真板闭环、双环境工具与缓存实验已完成；QEMU 2025 测试集已通过项与未达标边界如实归档于 [design-report.md](../docs/design-report.md) 与 [verification.md](../docs/verification.md)，不缩减必达基准）。
 
 ## 交付目标
 

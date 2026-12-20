@@ -231,7 +231,7 @@ probe "export TERM=vt100; vim -Nu NONE -i NONE -n edit.txt; echo VIM_SERIAL=\$?;
 
 `kernel/src/fs/vfs/tty.rs` 补齐架构无关的 `TtyConsole` 行规程、`4 KiB` 主动排空输入缓冲与完整 RV64 `termios`/`termios2`/`winsize`/前台进程组 `ioctl` 后：
 
-- 终端接口与行为规格已同步至 [CORE-001](../specs/CORE-001.md)（含 `TCGETS`/`TCSETS*`/`TCGETS2`/`TCSETS*2`/`TIOCGWINSZ`/`TIOCSWINSZ`/`TIOCGPGRP`/`TIOCSPGRP`/`TIOCGSID`/`TCFLSH`/`FIONREAD`/`TIOCOUTQ`、`ICANON`/`ECHO`/`ICRNL`/`OPOST|ONLCR`/`ISIG` 与非规范 `VMIN`/`VTIME`）。
+- 终端接口与行为规格已同步至 [CORE-001](../../specs/CORE-001.md)（含 `TCGETS`/`TCSETS*`/`TCGETS2`/`TCSETS*2`/`TIOCGWINSZ`/`TIOCSWINSZ`/`TIOCGPGRP`/`TIOCSPGRP`/`TIOCGSID`/`TCFLSH`/`FIONREAD`/`TIOCOUTQ`、`ICANON`/`ECHO`/`ICRNL`/`OPOST|ONLCR`/`ISIG` 与非规范 `VMIN`/`VTIME`）。
 - QEMU `process_smoke.py` `check_console` 验证默认规范行编辑（`ab\x7fc\r` → `ac\n`）、原始模式保留 `\r`、`VMIN=0, VTIME=1` 超时返回 `0`、`FIONREAD`/`TCFLSH`/`TIOCGWINSZ`/`TIOCSWINSZ`/`TIOCGPGRP`/`TIOCSPGRP` 及非终端 `-ENOTTY`。
 - 2025 冻结比赛盘（`sdcard-rv.img`）`BusyBox` 实测：`./busybox tty` 输出 `/dev/console`（`RC=0`），`./busybox stty -a` 正常打印速度 `115200 baud`、`rows 24; columns 80` 与全部行规程标志（`RC=0`），`./busybox stty raw -echo` / `sane` 生效，串口成批输入 `./busybox vi`（界面就绪后成批送入 `iFOCOS-VI-FINAL`、单键 `Esc` 后成批 `:wq\r`，无需逐键慢发）保存退出后重读内容与十六进制 `46 4f 43 4f 53 2d 56 49 2d 46 49 4e 41 4c 0a` 精确一致。
 
