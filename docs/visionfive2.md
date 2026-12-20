@@ -79,3 +79,13 @@ lsblk -o NAME,SIZE,PARTLABEL,MOUNTPOINTS /dev/mmcblk0
 2. 重新上电，用 `setenv bootargs "focos.user-init=/sbin/sdcheck -- --mode=verify-fat32 --dev=mmcblk0p5"`。程序冷重置缓存、只读挂载并逐字节校验。保存含 `SDCHECK_FAT32_VERIFY_OK dev=mmcblk0p5 bytes=24576`、退出码和启动完成标志的串口日志，并记录两次使用的镜像摘要。
 
 `make vf2-smoke` 需要宿主提供 `mkfs.ext4` 和 `mkfs.fat`。它用两次独立 QEMU 启动验证临时 VirtIO FAT32 盘 `vda2` 的文件持久化，不能验证 JH7110 的时钟、引脚和 SD 控制器。
+
+## #25 开发工具真板验收（2026-12-20）
+
+8 GiB 真板从 p3 加载内核，用 `focos.sd-rw-part=6 root=/dev/mmcblk0p6 init=/bin/sh cwd=/root` 启动 Alpine Ext4 根卷。
+Vim 保存并重开文件，GCC 编译运行，两文件工程完成全量、增量、清理和重建。
+
+同步退出后断开 Type-C 和 USB-TTL，等待 5 秒再上电。去掉 `focos.sd-rw-part=6`，其余参数不变。
+冷重置块缓存后，根卷拒绝写入。原文和副本逐字节一致，原有程序 `good`、`app` 分别返回 7、11。
+
+见[工具基线](reference/tools-baseline.md)与[脱敏串口证据](evidence/TOOLS-001-20261220.txt)。

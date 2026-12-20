@@ -1,6 +1,6 @@
 # 2025 现场工具镜像与 FOCOS 内工具基线（2026-12-01）
 
-对应 [Issue #25](https://github.com/MindScrath/Focos/issues/25)。QEMU 上已实测 Vim 串口逐键保存与重开、GCC 成功和失败路径，以及两文件工程全量、增量、清理与重建。仍有同秒漏编风险，终端接口和 VisionFive2 待验。
+对应 [Issue #25](https://github.com/MindScrath/Focos/issues/25)。QEMU 与 VisionFive2 均已完成 Vim 编辑重开、GCC 正反例和两文件 make 全量、增量、清理与重建。真板还验证了物理断电后从 SD 只读读回并运行原产物。
 
 ## 两个镜像不是同一个
 
@@ -288,6 +288,20 @@ python -B -m unittest scripts.test_vim_tcp_probe  # 断言自身的反向回归�
 
 复跑注意：工程盘的 `Makefile` 必须含真实制表符（经命令行转义会变成 `/n/trm`，`make clean` 直接报 `No rule to make target`），脚本用 `tarfile` 打包规避；`b.c` 修改前要跨过一秒时间戳粒度，`p1` 里在启动 Vim 前 `sleep 1`。
 
+## VisionFive2 8 GiB 物理 SD 实测与断电读回（2026-12-20）
+
+在保留 FAT32 测试分区 p5 的前提下缩小 p4，新建 p6（`FOCOS_TOOLS`，690 MiB）。写入官方 Alpine Ext4 镜像，整分区读回摘要与解压镜像一致。两次均从 p3 加载同一内核，按顺序使用以下 U-Boot 参数。
+
+1. **编辑与构建**用 `setenv bootargs "focos.sd-rw-part=6 root=/dev/mmcblk0p6 init=/bin/sh cwd=/root"`。Ext4 可写，裸根设备只读。
+   - 串口 Vim 9.1 保存 `FOCOS-VIM`，重开另存。两份文件均与含换行的 10 字节预期一致，退出后 `stty -a` 快照一致。宿主发送 `:wq` 后若 3.5 秒内未见 `written`，补发一次 `\r`。
+   - GCC 14.2.0 编译成功，程序返回 7。错误源文件编译返回 1，有诊断且未生成程序。
+   - GNU Make 4.4.1 全量编译并链接，程序返回 9。等待 2 秒跨过 Ext4 的秒级时间戳粒度，用 Vim 在 `b.c` 执行 `:s/9/11/` 并保存。增量只重编 `b.c` 并重新链接，程序返回 11。清理只剩源码与 Makefile，重建后仍返回 11。按现场记录，SD 轮询 PIO 下全量约 80 秒，增量约 44 秒。
+2. **断电读回**在 `sync`、`exit 0` 和 `FOCOS_BOOT_OK` 后拔下 Type-C 与 USB-TTL，等 5 秒再上电。用 `setenv bootargs "root=/dev/mmcblk0p6 init=/bin/sh cwd=/root"` 启动。向 `/sys/block/mmcblk0/reset` 写入 `cold` 后，根卷拒绝新建文件。两份文本逐字节一致，`b.c` 仍返回 11，直接运行原有 `good` 和 `app` 分别返回 7 和 11。
+
+**make 警告 Makefile 的修改时间超前 425 秒。** 设备树未提供实时时钟初值时，`kernel_fs_timespec()` 按 `hal::read_time() / timebase_hz` 计秒。现场观察到 JH7110 的 `aclint-mtimer` 在按键热复位后继续计时，距首次上电约 425 秒。操作者推测用户态从本次 `init` 起算，但无墙钟时内核的 `clock_gettime(CLOCK_REALTIME)` 返回 `ENOSYS`，实际取时路径未确认。文件共用单调 `FsClock`，本次跨秒修改的增量判定正确，同秒修改仍有漏编风险。
+
+见[构建摘要、制卡记录与脱敏串口节选](../evidence/TOOLS-001-20261220.txt)。
+
 ## 未完成
 
-- VisionFive2 物理存储上的编辑、编译、运行及增量重建仍待 #2、#3、#6 联调；Alpine 工具盘上已用 TCP 串口跑通（见上节）；Windows 宿主 `-serial stdio` 管道下的读取问题仍未定位，属宿主侧独立问题。
+- Windows 宿主通过管道读取 QEMU `-serial stdio` 时仍可能收不齐输入，根因未定位。此问题独立于真板验收。
