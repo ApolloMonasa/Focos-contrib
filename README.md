@@ -1,6 +1,6 @@
 # FocOS
 
-FocOS（读作 Focus）是从零开始自主设计、使用 Rust `no_std` 编写的类 UNIX 宏内核，当前版本面向 2026 年全国大学生计算机系统能力大赛操作系统设计赛华东区域赛“OS 原理”赛道。FocOS 以 RISC-V 64-bit 为主线，在 QEMU `virt` 和 StarFive VisionFive2（JH7110，8 GiB）开发板上运行，能够承载 Alpine/Linux 动态链接开发工具链与 2025 年初赛测例，并围绕物理 SD 卡上的自研 FAT32 文件系统与公共块缓存开展定量实验。内核源码（`kernel/src/`）包含 53,406 行 Rust 与 191 行汇编，连同静态用户态工具、Linux 差分契约测试与自动化评测脚本，全仓约 85,800 行代码，主线累计 120 余次提交。
+FocOS（读作 Focus）是从零开始自主设计、使用 Rust `no_std` 编写的类 UNIX 宏内核，当前版本面向 2026 年全国大学生计算机系统能力大赛操作系统设计赛华东区域赛“OS 原理”赛道。FocOS 以 RISC-V 64-bit 为主线，在 QEMU `virt` 和 StarFive VisionFive2（JH7110，8 GiB）开发板上运行，能够承载 Alpine/Linux 动态链接开发工具链与 2025 年初赛测例，并围绕物理 SD 卡上的自研 FAT32 文件系统与公共块缓存开展定量实验。内核源码（`kernel/src/`）包含 53,421 行 Rust 与 191 行汇编，连同静态用户态工具、Linux 差分契约测试与自动化评测脚本，全仓约 85,800 行代码，主线累计 120 余次提交。
 
 **开源仓库**　<https://github.com/MindScrath/Focos>
 
