@@ -205,6 +205,12 @@ def header_band(svg, meta, mode_title, sample_count, schedule):
     svg.line(24, 56, WIDTH - 24, 56, "#e5e7eb", 1.0)
 
 
+def format_cache_mode(label, blocks):
+    if blocks == 0:
+        return f"{label}: 0 blocks (bypass)"
+    return f"{label}: {blocks} blocks ({blocks / 2:g} KiB write-through LRU)"
+
+
 def comparison(data, path):
     summary = {(row["workload"], row["config_label"]): row for row in data["summary"]}
     values = list(summary.values())
@@ -215,24 +221,31 @@ def comparison(data, path):
     b0_blk, b1_blk = (summary[("hot_random", lbl)]["bcache_blocks"] for lbl in ("B0", "B1"))
 
     # Unified top scientific legend strip (y=75)
+    b0_text = format_cache_mode("B0", b0_blk)
+    b1_text = format_cache_mode("B1", b1_blk)
+    b1_x = max(202, 46 + round(len(b0_text) * 5.8) + 22)
+    hit_x = max(488, b1_x + 18 + round(len(b1_text) * 5.8) + 22)
+    shift = hit_x - 488
+    tail_x = 676 + shift
+    iqr_x = 862 + shift
+
     ly = 76
     svg.rect(28, ly - 9, 13, 10, NAVY, radius=1.5, stroke=NAVY_DARK, stroke_width=1)
-    svg.text(46, ly, f"B0: {b0_blk} blocks (bypass)", size=11, color=INK, weight=500)
+    svg.text(46, ly, b0_text, size=11, color=INK, weight=500)
 
-    svg.rect(202, ly - 9, 13, 10, VERMILION, radius=1.5, stroke=VERMILION_DARK, stroke_width=1)
-    svg.text(220, ly, f"B1: {b1_blk} blocks ({b1_blk / 2:g} KiB write-through LRU)",
-             size=11, color=INK, weight=500)
+    svg.rect(b1_x, ly - 9, 13, 10, VERMILION, radius=1.5, stroke=VERMILION_DARK, stroke_width=1)
+    svg.text(b1_x + 18, ly, b1_text, size=11, color=INK, weight=500)
 
-    svg.rect(488, ly - 9, 13, 10, "url(#hatch-hits)", radius=1.5, stroke=HIT_STROKE, stroke_width=1)
-    svg.text(506, ly, "Avoided I/O (cache hits)", size=11, color=INK, weight=500)
+    svg.rect(hit_x, ly - 9, 13, 10, "url(#hatch-hits)", radius=1.5, stroke=HIT_STROKE, stroke_width=1)
+    svg.text(hit_x + 18, ly, "Avoided I/O (cache hits)", size=11, color=INK, weight=500)
 
-    svg.marker(676, ly - 4, "diamond", VERMILION, size=3.8, hollow=True)
-    svg.text(687, ly, "Tail latency (median p95)", size=11, color=INK, weight=500)
+    svg.marker(tail_x, ly - 4, "diamond", VERMILION, size=3.8, hollow=True)
+    svg.text(tail_x + 11, ly, "Tail latency (median p95)", size=11, color=INK, weight=500)
 
-    svg.line(862, ly - 9, 862, ly + 1, INK, 1.35)
-    svg.line(858, ly - 9, 866, ly - 9, INK, 1.35)
-    svg.line(858, ly + 1, 866, ly + 1, INK, 1.35)
-    svg.text(873, ly, "Q25–Q75 (IQR)", size=11, color=INK, weight=500)
+    svg.line(iqr_x, ly - 9, iqr_x, ly + 1, INK, 1.35)
+    svg.line(iqr_x - 4, ly - 9, iqr_x + 4, ly - 9, INK, 1.35)
+    svg.line(iqr_x - 4, ly + 1, iqr_x + 4, ly + 1, INK, 1.35)
+    svg.text(iqr_x + 11, ly, "Q25–Q75 (IQR)", size=11, color=INK, weight=500)
 
     top, bottom = 122, 376
 
@@ -459,6 +472,35 @@ def draw_axis_break(svg, bx, y_axis):
     svg.line(bx + 1, y_axis + 4, bx + 5, y_axis - 4, AXIS_INK, 1.2)
 
 
+def detect_fat_pin_transition(indexed, meta):
+    capacities = sorted({blocks for _, blocks in indexed})
+    image = meta.get("image", {})
+    params = meta.get("workload_params", {})
+    sector_bytes = image.get("bytes_per_sector", 512)
+    fat_sectors = image.get("corpus_fat_sectors")
+    req_bytes = params.get("req_bytes")
+    if not (fat_sectors and req_bytes and sector_bytes > 0 and req_bytes % sector_bytes == 0):
+        return None, None, None, None
+    req_sectors = req_bytes // sector_bytes
+    expected_pin = fat_sectors + req_sectors
+    if expected_pin not in capacities:
+        return None, None, None, None
+    prev_caps = [c for c in capacities if 0 < c < expected_pin]
+    if not prev_caps:
+        return None, None, None, None
+
+    def seq_hit_rate(cap):
+        row = indexed.get(("sequential", cap))
+        return row["hit_rate_pct"]["median"] if row else None
+
+    pin_hr = seq_hit_rate(expected_pin)
+    if pin_hr is None or pin_hr <= 0:
+        return None, None, None, None
+    if any(seq_hit_rate(c) != 0 for c in prev_caps):
+        return None, None, None, None
+    return prev_caps[-1], expected_pin, fat_sectors, req_sectors
+
+
 def curve_notes(indexed, meta):
     def get(workload, capacity, key):
         row = indexed.get((workload, capacity))
@@ -471,15 +513,32 @@ def curve_notes(indexed, meta):
 
     notes = []
     params = meta["workload_params"]
-    if get("sequential", 16, "hit_rate_pct") == 0:
-        notes.append("≤16 blocks (≤8 KiB): cyclic LRU scan thrashing across 9 FAT + 8 data sectors yields 0.0% hits.")
-    if params["req_bytes"] == 4096 and params["file_bytes"] == 4194304:
-        cliff = reduction("sequential", 17)
-        if cliff is not None:
-            notes.append(f"17 blocks (8.5 KiB): pins all 9 FAT sectors, cutting submissions by {cliff:.1f}% (17,408 to 8,201).")
+    thrash_cap, pin_cap, fat_sectors, req_sectors = detect_fat_pin_transition(indexed, meta)
+    if thrash_cap is not None and pin_cap is not None:
+        notes.append(
+            f"≤{thrash_cap} blocks (≤{thrash_cap / 2:g} KiB): cyclic LRU scan thrashing across "
+            f"{fat_sectors} FAT + {req_sectors} data sectors yields 0.0% hits."
+        )
+        cliff = reduction("sequential", pin_cap)
+        base_reads = get("sequential", 0, "ctrl_read_submissions")
+        pin_reads = get("sequential", pin_cap, "ctrl_read_submissions")
+        if cliff is not None and base_reads is not None and pin_reads is not None:
+            notes.append(
+                f"{pin_cap} blocks ({pin_cap / 2:g} KiB): pins all {fat_sectors} FAT sectors, "
+                f"cutting submissions by {cliff:.1f}% ({fmt_num(base_reads)} to {fmt_num(pin_reads)})."
+            )
     hot, seq = reduction("hot_random", 512), reduction("sequential", 512)
     if hot is not None and seq is not None:
-        notes.append(f"512 blocks (256 KiB): hot-random I/O drops {hot:.1f}%; single-pass sequential plateaus at -{seq:.1f}%.")
+        single_pass = (
+            params.get("requests", 0) * params.get("req_bytes", 0)
+            <= params.get("file_bytes", 0)
+        )
+        seq_clause = (
+            f"single-pass sequential plateaus at -{seq:.1f}%."
+            if single_pass
+            else f"sequential I/O drops {seq:.1f}%."
+        )
+        notes.append(f"512 blocks (256 KiB): hot-random I/O drops {hot:.1f}%; {seq_clause}")
     return notes
 
 
@@ -488,6 +547,7 @@ def capacity_curve(data, path):
     indexed = {(row["workload"], row["bcache_blocks"]): row for row in rows}
     capacities = sorted({blocks for _, blocks in indexed})
     meta = data["protocol_metadata"]
+    thrash_cap, pin_cap, _, _ = detect_fat_pin_transition(indexed, meta)
     svg = Svg(492, "FAT32 block cache · capacity curve")
     header_band(svg, meta, "Capacity Ablation & Phase-Transition Curve", rows[0]["n_rounds"], "rotated")
 
@@ -504,11 +564,13 @@ def capacity_curve(data, path):
     svg.line(571, ly + 1, 579, ly + 1, INK, 1.35)
     svg.text(586, ly, "Points: median  |  Whiskers: Q25–Q75 (IQR)", size=11, color=INK, weight=500)
 
-    if 16 in capacities and 17 in capacities:
+    if thrash_cap is not None and pin_cap is not None:
+        thrash_label = f"LRU thrashing (≤{thrash_cap} blk)"
         svg.rect(868, ly - 9, 13, 10, THRASH_BG, stroke="#fdba74", stroke_width=1)
-        svg.text(886, ly, "LRU thrashing (≤16 blk)", size=11, color=INK, weight=500)
-        svg.line(1036, ly - 4, 1054, ly - 4, CLIFF_RED, 1.5, dash="4,3")
-        svg.text(1060, ly, "17-blk FAT pin", size=11, color=CLIFF_RED, weight=600)
+        svg.text(886, ly, thrash_label, size=11, color=INK, weight=500)
+        pin_lx = max(1036, 886 + len(thrash_label) * 6 + 12)
+        svg.line(pin_lx, ly - 4, pin_lx + 18, ly - 4, CLIFF_RED, 1.5, dash="4,3")
+        svg.text(pin_lx + 24, ly, f"{pin_cap}-blk FAT pin", size=11, color=CLIFF_RED, weight=600)
 
     top, bottom = 122, 356
     panels = [
@@ -522,9 +584,9 @@ def capacity_curve(data, path):
         svg.text(left, 106, p_title, size=13, bold=True)
         positions, break_x = compute_log_break_positions(capacities, left, right)
 
-        # Highlight <=16 block cyclic thrashing regime before drawing grid/frame
-        if 16 in positions and 17 in positions:
-            svg.rect(left, top, positions[16] - left + 4, bottom - top, THRASH_BG, opacity=0.8)
+        # Highlight cyclic thrashing regime before drawing grid/frame
+        if thrash_cap is not None and thrash_cap in positions:
+            svg.rect(left, top, positions[thrash_cap] - left + 4, bottom - top, THRASH_BG, opacity=0.8)
 
         max_val = max(row[metric]["q75"] for row in rows) * 1.12
         y_fn = draw_frame_and_yaxis(svg, left, right, top, bottom, max_val, y_label)
@@ -532,17 +594,20 @@ def capacity_curve(data, path):
         # Vertical gridlines & threshold marker
         for blk in capacities:
             px = positions[blk]
-            t_col = CLIFF_RED if blk == 17 else AXIS_INK
-            svg.line(px, bottom, px, bottom + (5.5 if blk == 17 else 4), t_col, 1.35 if blk == 17 else 1.1)
-            if blk not in (0, 17):
+            is_cliff = pin_cap is not None and blk == pin_cap
+            t_col = CLIFF_RED if is_cliff else AXIS_INK
+            svg.line(px, bottom, px, bottom + (5.5 if is_cliff else 4), t_col, 1.35 if is_cliff else 1.1)
+            if blk != 0 and not is_cliff:
                 svg.line(px, top, px, bottom, GRID, 0.8, dash="2,3")
 
-        if 17 in positions:
-            cx17 = positions[17]
-            svg.line(cx17, top, cx17, bottom, CLIFF_RED, 1.35, dash="4,3")
-            tag_x = min(cx17 + 6, right - 148)
-            svg.rect(tag_x, top + 7, 140, 19, "#ffffff", radius=3, stroke="#fca5a5", stroke_width=0.9)
-            svg.text(tag_x + 70, top + 20, "17 blk (8.5 KiB) threshold",
+        if pin_cap is not None and pin_cap in positions:
+            cx_pin = positions[pin_cap]
+            svg.line(cx_pin, top, cx_pin, bottom, CLIFF_RED, 1.35, dash="4,3")
+            tag_label = f"{pin_cap} blk ({pin_cap / 2:g} KiB) threshold"
+            tag_w = max(140, round(len(tag_label) * 5.2 + 4))
+            tag_x = min(cx_pin + 6, right - tag_w - 8)
+            svg.rect(tag_x, top + 7, tag_w, 19, "#ffffff", radius=3, stroke="#fca5a5", stroke_width=0.9)
+            svg.text(tag_x + tag_w / 2, top + 20, tag_label,
                      size=9.8, color=CLIFF_RED, anchor="middle", bold=True)
 
         if break_x is not None:
@@ -555,15 +620,16 @@ def capacity_curve(data, path):
         for idx_c, blk in enumerate(capacities):
             px = positions[blk]
             dy = 26 * (idx_c % 2) if len(capacities) > 10 else 0
-            is_cliff = blk == 17
+            is_cliff = pin_cap is not None and blk == pin_cap
             lbl_color = CLIFF_RED if is_cliff else INK
             sub_color = CLIFF_RED if is_cliff else MUTED
             fw = 700 if is_cliff else 500
-            # Slight anchor nudge on 16 & 17 so multi-digit labels have generous air
-            anc = "end" if (blk == 16 and 17 in positions) else (
-                "start" if (blk == 17 and 16 in positions) else "middle"
+            left_adj = blk > 0 and (blk - 1) in positions
+            right_adj = (blk + 1) in positions
+            anc = "end" if (right_adj and not left_adj) else (
+                "start" if (left_adj and not right_adj) else "middle"
             )
-            tx = px - 1 if anc == "end" else (px if anc == "start" else px)
+            tx = px - 1 if anc == "end" else px
             svg.text(tx, bottom + 18 + dy, blk, size=10, color=lbl_color, anchor=anc, weight=fw)
             svg.text(tx, bottom + 33 + dy, f"{blk / 2:g}", size=9.8, color=sub_color, anchor=anc, weight=fw)
 

@@ -144,6 +144,97 @@ class Fat32ExperimentTests(unittest.TestCase):
                     self.assertIn(label, text)
                 self.assertTrue(tree.findall(".//*[@class='iqr-error-bar']"))
 
+            def render_fixture(sub_name, data):
+                src = root / f"{sub_name}.json"
+                out = root / sub_name
+                src.write_text(json.dumps(data), encoding="utf-8")
+                subprocess.run([sys.executable, "-B", str(script), "--input", str(src),
+                                "--out-dir", str(out)], check=True)
+                return (
+                    " ".join(ET.fromstring((out / "fat32-cache-qemu-comparison.svg").read_bytes()).itertext()),
+                    " ".join(ET.fromstring((out / "fat32-cache-qemu-capacity-curve.svg").read_bytes()).itertext()),
+                )
+
+            def curve_rows(capacities, reads_by_cap, hits_by_cap):
+                return bench.aggregate_summary([
+                    {
+                        "workload": workload,
+                        "config_label": f"C{blocks}",
+                        "bcache_blocks": blocks,
+                        **dict.fromkeys(bench.METRICS, sample),
+                        "ctrl_read_submissions": reads_by_cap[blocks],
+                        "hit_rate_pct": hits_by_cap[blocks],
+                    }
+                    for workload in bench.WORKLOADS
+                    for blocks in capacities
+                    for sample in range(1, 8)
+                ], "bcache_blocks")
+
+            with self.subTest("custom_b0_b1_modes"):
+                custom_rows = [
+                    {"workload": workload, "config_label": label, "bcache_blocks": blocks,
+                     **dict.fromkeys(bench.METRICS, sample)}
+                    for workload in bench.WORKLOADS
+                    for label, blocks in (("B0", 16), ("B1", 0))
+                    for sample in range(1, 8)
+                ]
+                cmp_text, _ = render_fixture("custom_modes", {
+                    **fixture,
+                    "summary": bench.aggregate_summary(custom_rows),
+                })
+                self.assertIn("B0: 16 blocks (8 KiB write-through LRU)", cmp_text)
+                self.assertIn("B1: 0 blocks (bypass)", cmp_text)
+                self.assertNotIn("B0: 16 blocks (bypass)", cmp_text)
+                self.assertNotIn("0 KiB write-through LRU", cmp_text)
+
+            with self.subTest("dynamic_submission_counts"):
+                _, curve_text = render_fixture("dynamic_counts", {
+                    **fixture,
+                    "protocol_metadata": {
+                        **fixture["protocol_metadata"],
+                        "workload_params": {"requests": 512, "req_bytes": 4096, "file_bytes": 4194304},
+                    },
+                    "capacity_curve_summary": curve_rows(
+                        [0, 16, 17, 512],
+                        {0: 8704, 16: 8704, 17: 4105, 512: 4105},
+                        {0: 0.0, 16: 0.0, 17: 52.84, 512: 52.84},
+                    ),
+                })
+                self.assertIn("(8,704 to 4,105)", curve_text)
+                self.assertIn("17 blk (8.5 KiB) threshold", curve_text)
+                self.assertNotIn("17,408 to 8,201", curve_text)
+
+            with self.subTest("non_default_req_bytes_threshold"):
+                req512_meta = {
+                    **fixture["protocol_metadata"],
+                    "workload_params": {"requests": 1024, "req_bytes": 512, "file_bytes": 4194304},
+                }
+                _, no_pin_text = render_fixture("req512_no_pin", {
+                    **fixture,
+                    "protocol_metadata": req512_meta,
+                    "capacity_curve_summary": curve_rows(
+                        [0, 4, 8, 16, 17, 512],
+                        {0: 10240, 4: 10240, 8: 10240, 16: 1033, 17: 1033, 512: 1033},
+                        {0: 0.0, 4: 0.0, 8: 0.0, 16: 90.0, 17: 90.0, 512: 90.0},
+                    ),
+                })
+                self.assertNotIn("LRU thrashing (≤16 blk)", no_pin_text)
+                self.assertNotIn("17-blk FAT pin", no_pin_text)
+                self.assertNotIn("17 blk (8.5 KiB) threshold", no_pin_text)
+
+                _, pin10_text = render_fixture("req512_pin10", {
+                    **fixture,
+                    "protocol_metadata": req512_meta,
+                    "capacity_curve_summary": curve_rows(
+                        [0, 4, 8, 9, 10, 16, 512],
+                        {0: 10240, 4: 10240, 8: 10240, 9: 10240, 10: 1033, 16: 1033, 512: 1033},
+                        {0: 0.0, 4: 0.0, 8: 0.0, 9: 0.0, 10: 90.0, 16: 90.0, 512: 90.0},
+                    ),
+                })
+                self.assertIn("LRU thrashing (≤9 blk)", pin10_text)
+                self.assertIn("10-blk FAT pin", pin10_text)
+                self.assertIn("10 blk (5 KiB) threshold", pin10_text)
+
 
 if __name__ == "__main__":
     unittest.main()
