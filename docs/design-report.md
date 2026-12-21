@@ -22,6 +22,8 @@ FocOS 是面向 RISC-V 真板与存储缓存研究的 Rust `no_std` 内核，不
 
 从 `qemu_riscv64` 迁移到 `visionfive2` 时，两端沿用相同的 RISC-V 陷入路径。存储控制器虽然不同，但 `VirtIOBlock` 和 `DwMshc` 共用 `BlockDevice` 接口和 `BlockCache`。仓库内 [block](../kernel/src/block/) 和 [fs](../kernel/src/fs/) 保持 **0 unsafe、0 `#[cfg(target_arch)]`**，范围不含驱动和第三方库。跨架构复用仍是设计目标，LoongArch 移植尚未实现。
 
+<p align="center"><img src="./figures/architecture.svg" alt="FocOS 系统分层架构" width="860"></p>
+
 ## 2. 核心模块设计与实现
 
 ### 2.1 双平台启动、DMA32 内存交接与真板驱动
@@ -130,7 +132,11 @@ QEMU `virt` 由固件交接内核。VisionFive2 的 U-Boot `booti` 读取 64 字
 
 热点整轮提速 **6.45x**，读提交减少 **93.42%**。
 
-为解释顺序读收益随容量变化的原因，我们另做了 9 点 × 7 轮容量消融实验。每次访问 9 个文件分配表（FAT）扇区加 8 个数据扇区。4 至 16 块间实测的 4、8、16 块均循环逐出，命中率 0%。到 17 块时 9 个 FAT 扇区可常驻，顺序读提交下降 52.89%。此后到 1,024 块各测点仍为 8,201 次，单遍数据没有复用。离散程度和图表见[性能实验](benchmarks.md)。
+为解释顺序读收益随容量变化的原因，我们另做了 9 点 × 7 轮容量消融实验。每次访问 9 个文件分配表（FAT）扇区加 8 个数据扇区。4 至 16 块间实测的 4、8、16 块均循环逐出，命中率 0%。到 17 块时 9 个 FAT 扇区可常驻，顺序读提交下降 52.89%。此后到 1,024 块各测点仍为 8,201 次，单遍数据没有复用。离散程度和完整对比见[性能实验](benchmarks.md)。
+
+| VisionFive2 物理 SD · 直通与写穿配对评估 | VisionFive2 物理 SD · 容量消融与阶跃曲线 |
+| --- | --- |
+| ![VisionFive2 FAT32 块缓存配对评估](./figures/fat32-cache-visionfive2-comparison.svg) | ![VisionFive2 FAT32 块缓存容量曲线](./figures/fat32-cache-visionfive2-capacity-curve.svg) |
 
 ### 3.5 未达标项与已知边界
 

@@ -1,10 +1,12 @@
 # FocOS
 
-FocOS（读作 Focus）是从零开始自主设计、使用 Rust `no_std` 编写的类 UNIX 宏内核，当前版本面向 2026 年全国大学生计算机系统能力大赛操作系统设计赛华东区域赛“OS 原理”赛道。FocOS 以 RISC-V 64-bit 为主线，在 QEMU `virt` 和 StarFive VisionFive2（JH7110，8 GiB）开发板上运行，能够承载 Alpine/Linux 动态链接开发工具链与 2025 年初赛测例，并围绕物理 SD 卡上的自研 FAT32 文件系统与公共块缓存开展定量实验。内核核心（`kernel/`）约 53,800 行代码，连同静态用户态工具、Linux 差分契约测试与自动化评测脚本，全仓约 85,400 行代码，主线累计 120 余次提交。
+FocOS（读作 Focus）是从零开始自主设计、使用 Rust `no_std` 编写的类 UNIX 宏内核，当前版本面向 2026 年全国大学生计算机系统能力大赛操作系统设计赛华东区域赛“OS 原理”赛道。FocOS 以 RISC-V 64-bit 为主线，在 QEMU `virt` 和 StarFive VisionFive2（JH7110，8 GiB）开发板上运行，能够承载 Alpine/Linux 动态链接开发工具链与 2025 年初赛测例，并围绕物理 SD 卡上的自研 FAT32 文件系统与公共块缓存开展定量实验。内核源码（`kernel/src/`）包含 53,406 行 Rust 与 191 行汇编，连同静态用户态工具、Linux 差分契约测试与自动化评测脚本，全仓约 85,800 行代码，主线累计 120 余次提交。
 
 **开源仓库**　<https://github.com/MindScrath/Focos>
 
-**核心文档**　[完整设计实现与验收报告](docs/design-report.md) · [快速上手与复现指南](docs/getting-started.md) · [VisionFive2 真板运行指南](docs/visionfive2.md) · [操作系统教学实验指导](docs/teaching-labs.md) · [现场演示与答辩指南](docs/demo-and-defense.md)
+**评审设计文档**　📄 [**区域赛完整设计文档（PDF）**](./区域赛文档.pdf)（面向赛事评审的系统架构、核心数据结构、关键执行链路与真板消融实验完整报告）
+
+**配套开发与复现文档**　[快速上手与复现指南](docs/getting-started.md) · [VisionFive2 真板运行指南](docs/visionfive2.md) · [设计实现与验收摘要](docs/design-report.md) · [FAT32 块缓存实验细则](docs/benchmarks.md) · [操作系统教学实验指导](docs/teaching-labs.md) · [现场演示与答辩指南](docs/demo-and-defense.md)
 
 我们希望读者能从一次用户操作追到内核中的具体实现，并在模拟器与真板上分别核对结果。Linux 系统调用和任务隔离模型支撑多组程序连续运行，虚拟文件系统（VFS）、FAT32 与公共块缓存采用安全 Rust 实现，真板通过自有驱动完成系统内编译和断电读回。对于单看输出难以判断的权限、调度和错误处理行为，我们让同一个二进制程序在 FocOS 与参考 Linux 上运行，逐项记录一致之处与尚存的差异。
 
@@ -18,6 +20,7 @@ FocOS（读作 Focus）是从零开始自主设计、使用 Rust `no_std` 编写
 - **编辑与保存**：用 Vim 9.1 编辑、保存、重开并另存文件，逐字节比对文本，同时检查退出前后的 `stty -a` 快照。
 - **编译与链接**：GCC 14.2.0 依次调用 `cc1`、`as` 和 `ld`。真板正确样例运行返回 7，语法错误样例编译返回 1，给出诊断且没有留下目标程序。
 - **增量构建**：GNU Make 4.4.1 在真板全量构建约需 80 秒。跨秒修改 `b.c` 后，只重编该文件并重新链接，约需 44 秒，程序返回值从 9 变为 11。清理后重新构建仍返回 11。
+- **版本管理**：同一份 Alpine 工具根卷在 QEMU 中运行 Git 2.49.1，完成仓库初始化、源码暂存、提交落盘与差异统计输出。
 - **断电复验**：同步退出后同时断开电源和串口供电 5 秒，撤销分区写授权再冷启动。冷重置缓存后先确认写入被拒，再逐字节核对文本，直接执行原产物。
 
 只读复验时两个程序分别返回 7 和 11。这个步骤排除了启动后重新编译对持久化结果的干扰。
@@ -109,7 +112,7 @@ QEMU 与 VisionFive2 使用同一种指令集，固件交接的内存布局和�
 
 ### 用户态程序与工作负载
 
-- **Alpine 工具链**：QEMU 和 VisionFive2 均完成 `vim` 编辑重开、`gcc` 正反例和 `make` 全量、增量、清理与重建。
+- **Alpine 工具链**：QEMU 和 VisionFive2 均完成 `vim` 编辑重开、`gcc` 正反例和 `make` 全量、增量、清理与重建；QEMU 另实测通过系统内 `git` 2.49.1 建仓、提交与统计日志。
 - **BusyBox 与 shell**：双 libc 均核对了管道输出，原生命令各 55/55 success。官方判分各 54/55，固定键 `kill 10` 与原盘 `kill $!` 有差异。
 - **双 libc 测例**：`basic` 各 32/32、`lua` 各 9/9、`libcbench` 各 27/27、`cyclictest` 各 5/5（含 400 进程 `hackbench`）、`iozone` 各 20/20、`iperf` 各 6/6、`netperf` 各 5/5。
 - **运行库与微基准**：`libctest-musl` 217/217，`libctest-glibc` 179/217、零超时。`lmbench-musl` 跑通 18 项，不能折算为判分器的 36 个指标。
@@ -137,9 +140,41 @@ QEMU 与 VisionFive2 使用同一种指令集，固件交接的内存布局和�
 
 ### 系统结构
 
-从上往下看，比赛程序和开发工具通过同一套 Linux 应用二进制接口（ABI）进入公共内核。存储请求穿过文件系统与缓存后，才由板级装配选择的控制器完成传输。
+从上往下看，双运行库程序、兼容评测集与系统内原生工具链通过同一层 Linux 系统调用分发边界进入五列并行的 `Rust no_std` 公共内核核心（任务调度与容器隔离、虚拟内存管理、零 `unsafe` 文件系统与块缓存、终端与设备驱动层、事件通信与网络栈），再经统一硬件抽象层对接 RISC-V 64 双平台（QEMU `virt` 与 StarFive VisionFive2 真板）及全国赛 LoongArch 64 扩展规划。
 
-<p align="center"><img src="./docs/figures/architecture.svg" alt="FocOS 系统分层架构" width="760"></p>
+<p align="center"><img src="./docs/figures/architecture.svg" alt="FocOS 系统分层架构" width="880"></p>
+
+### VisionFive2 真板冷启动与物理断电持久化
+
+以下两幅终端画面渲染自 8 GiB StarFive VisionFive2（JH7110）真实 UART0（`115200 8N1`）归档会话（已隐去 EEPROM 序列号与网卡 MAC）。左图展示 U-Boot `booti` 交接、`DMA32` 内存裁剪、定时中断抢占与自有 `Uart16550` 串口交互回显；右图展示在物理 SD `mmcblk0p6` 上完成编译构建后，同时断开电源与串口供电 5 秒、撤除写授权冷启动并执行块缓存 `cold` 重置，在只读保护生效的前提下直接运行断电前编译产物（分别返回 `7` 与 `11`）。
+
+| VisionFive2 8 GiB 冷启动、抢占与串口回显 | 物理 SD 断电 5 秒后冷重置只读复验 |
+| --- | --- |
+| <img src="./docs/figures/runs/run-vf2-boot.png" alt="VisionFive2 真板冷启动与抢占回显" width="100%"> | <img src="./docs/figures/runs/run-vf2-persist.png" alt="VisionFive2 物理 SD 断电只读复验" width="100%"> |
+
+### 基础用户态、BusyBox Shell 与比赛测例运行
+
+在 QEMU RISC-V `virt` 环境中，FocOS 启动后可进入交互式 BusyBox `sh`，统一挂载并访问 Ext4 根文件系统、`/proc`、`/dev`、`/sys/block/vda` 与 `tmpfs`，并在独立挂载命名空间内连续执行 2025 比赛基础系统调用测例组。
+
+| BusyBox sh 交互与虚拟文件系统 | 2025 比赛基础系统调用测例运行 |
+| --- | --- |
+| <img src="./docs/figures/runs/run-shell-vfs.png" alt="FocOS BusyBox sh 交互与虚拟文件系统" width="100%"> | <img src="./docs/figures/runs/run-basic-suite.png" alt="FocOS 运行 2025 基础系统调用测例" width="100%"> |
+
+### 系统内交互编辑与 C 编译构建能力
+
+依托 `TtyConsole` 行规程、按需缺页、写时复制与文件型私有映射，FocOS 可在系统内部直接运行全屏交互式 Vim 9.1 编辑 C 源码，并由 GCC 14.2.0 与 GNU Make 4.4.1 完成多文件工程全量编译、单文件修改后的增量重编链接及清理重建闭环。
+
+| Vim 9.1 全屏交互编辑 C 源码 | GCC 14.2 编译与 Make 4.4 增量构建 |
+| --- | --- |
+| <img src="./docs/figures/runs/run-vim-edit.png" alt="FocOS 系统内 Vim 9.1 全屏交互编辑 C 源码" width="100%"> | <img src="./docs/figures/runs/run-gcc-make.png" alt="FocOS 系统内 GCC 编译与 Make 增量构建" width="100%"> |
+
+### 系统内版本管理与脚本解释器
+
+除编辑与编译链路外，FocOS 还能在系统内部运行 Git 2.49.1 完成本地仓库初始化、C 源码暂存、提交落盘与彩色统计日志输出，并完整运行官方比赛盘的 Lua 脚本与浮点/文件 I/O 测例组（9/9 通过）。
+
+| 系统内 Git 2.49 建仓提交与统计日志 | Lua 脚本解释器与文件/浮点测例运行 |
+| --- | --- |
+| <img src="./docs/figures/runs/run-git-vcs.png" alt="FocOS 系统内运行 Git 2.49 建仓与提交" width="100%"> | <img src="./docs/figures/runs/run-lua-suite.png" alt="FocOS 运行 Lua 脚本测例组" width="100%"> |
 
 ### VisionFive2 真板与 QEMU FAT32 块缓存实验图表
 
@@ -168,6 +203,7 @@ QEMU 与 VisionFive2 使用同一种指令集，固件交接的内存布局和�
 
 ```text
 Focos/
+├── 区域赛文档.pdf                 面向赛事评审的完整系统设计文档（PDF）
 ├── Makefile                       构建、检查与 QEMU 验证入口
 ├── Cargo.toml / Cargo.lock        Rust 工作区与依赖版本
 ├── rust-toolchain.toml            工具链与编译目标
@@ -188,7 +224,7 @@ Focos/
 ├── scripts/                       镜像测试、差分、实验采集与绘图
 ├── specs/                         行为规格与区域赛验收范围
 ├── tests/                         测例清单、来源与用户态验收程序
-└── docs/                          设计、实验、图表与实测证据
+└── docs/                          设计、实验、矢量图表、运行截图与实测证据
 ```
 
 完整的环境准备、QEMU/真板构建命令与测例复现流程见 [docs/getting-started.md](docs/getting-started.md)。
