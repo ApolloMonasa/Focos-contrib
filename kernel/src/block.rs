@@ -99,7 +99,7 @@ pub trait BlockDevice {
         false
     }
 
-    fn set_fat_extent_bytes(&mut self, _bytes: usize) {}
+    fn update_fat_extent_bytes(&mut self, _prev_bytes: usize, _next_bytes: usize) {}
 
     fn cache_generation(&self) -> u64 {
         0
@@ -144,8 +144,8 @@ impl<D: BlockDevice + ?Sized> BlockDevice for &mut D {
         (**self).fat_extents_enabled()
     }
 
-    fn set_fat_extent_bytes(&mut self, bytes: usize) {
-        (**self).set_fat_extent_bytes(bytes);
+    fn update_fat_extent_bytes(&mut self, prev_bytes: usize, next_bytes: usize) {
+        (**self).update_fat_extent_bytes(prev_bytes, next_bytes);
     }
 
     fn cache_generation(&self) -> u64 {

@@ -43,6 +43,184 @@ SEED = 0x202612080009CAFE
 UNUSED_NEIGHBOR = 0xFFFF_FFFF
 
 PAYLOAD_LEN = NODE_BYTES - (16 + DIM * 4 + MAX_DEGREE * 4)
+FNV_OFFSET_BASIS = 0xCBF2_9CE4_8422_2325
+FNV_PRIME = 0x0100_0000_01B3
+MASK64 = 0xFFFF_FFFF_FFFF_FFFF
+MAX_FRONTIER = 64
+MAX_L0_DEG = 12
+
+
+def mix_node_checksum(checksum: int, nid: int, node_bytes: bytes | memoryview) -> int:
+    checksum = ((checksum ^ (nid & MASK64)) * FNV_PRIME) & MASK64
+    for (word,) in struct.iter_unpack("<Q", node_bytes):
+        checksum = ((checksum ^ word) * FNV_PRIME) & MASK64
+    return checksum
+
+
+def _l2_dist_sq_f32(q_vec: list[float], node_bytes: memoryview) -> float:
+    if np is not None:
+        q32 = np.asarray(q_vec, dtype=np.float32)
+        v32 = np.frombuffer(node_bytes, dtype="<f4", count=DIM, offset=16)
+        acc = np.float32(0.0)
+        for i in range(DIM):
+            diff = np.float32(v32[i] - q32[i])
+            acc = np.float32(acc + np.float32(diff * diff))
+        return float(acc)
+    vals = struct.unpack_from(f"<{DIM}f", node_bytes, 16)
+    acc_py = 0.0
+    for a, b in zip(vals, q_vec):
+        d = struct.unpack("<f", struct.pack("<f", a - b))[0]
+        sq = struct.unpack("<f", struct.pack("<f", d * d))[0]
+        acc_py = struct.unpack("<f", struct.pack("<f", acc_py + sq))[0]
+    return acc_py
+
+
+def compute_expected_traversal(
+    index_path: Path, queries: list[list[float]], exact_top5: list[list[int]] | None = None
+) -> tuple[int, int, int]:
+    """Simulate user/hnswbench/main.rs over on-disk hnsw.idx and return (hits, fetches, checksum)."""
+    data = memoryview(index_path.read_bytes())
+    if len(data) < NUM_NODES * NODE_BYTES:
+        raise ValueError(f"{index_path} too small: {len(data)} bytes")
+
+    checksum = FNV_OFFSET_BASIS
+    hits = 0
+    total_fetches = 0
+
+    def fetch(nid: int) -> memoryview:
+        nonlocal checksum
+        off = nid * NODE_BYTES
+        buf = data[off : off + NODE_BYTES]
+        magic, _lvl, _deg, _rsv, got_nid, _topic = struct.unpack_from("<IBBHII", buf, 0)
+        if magic != MAGIC or got_nid != nid:
+            raise ValueError(f"corrupt node header at nid={nid}")
+        checksum = mix_node_checksum(checksum, nid, buf)
+        return buf
+
+    for qi, q_raw in enumerate(queries):
+        q_vec = [struct.unpack("<f", struct.pack("<f", float(f"{v:.7f}")))[0] for v in q_raw]
+        visited = bytearray(NUM_NODES // 8)
+
+        def visit(nid: int) -> bool:
+            b = nid // 8
+            m = 1 << (nid % 8)
+            if visited[b] & m:
+                return False
+            visited[b] |= m
+            return True
+
+        fetches = 0
+        visit(ENTRY_NODE)
+        buf0 = fetch(ENTRY_NODE)
+        fetches += 1
+        best_sd = _l2_dist_sq_f32(q_vec, buf0)
+        entry_nbrs = struct.unpack_from(f"<{MAX_DEGREE}I", buf0, 272)
+        best_sh_nbrs = entry_nbrs
+
+        for raw in entry_nbrs:
+            if raw == UNUSED_NEIGHBOR or raw >= SUPER_HUB_COUNT:
+                continue
+            visit(raw)
+            nb_buf = fetch(raw)
+            fetches += 1
+            d = _l2_dist_sq_f32(q_vec, nb_buf)
+            if d < best_sd:
+                best_sd = d
+                best_sh_nbrs = struct.unpack_from(f"<{MAX_DEGREE}I", nb_buf, 272)
+
+        best_th = UNUSED_NEIGHBOR
+        best_td = float("inf")
+        best_e0 = UNUSED_NEIGHBOR
+        for raw in best_sh_nbrs:
+            if raw == UNUSED_NEIGHBOR or raw < SUPER_HUB_COUNT or raw >= HUB_COUNT:
+                continue
+            visit(raw)
+            nb_buf = fetch(raw)
+            fetches += 1
+            d = _l2_dist_sq_f32(q_vec, nb_buf)
+            if d < best_td:
+                best_td = d
+                best_th = raw
+                best_e0 = struct.unpack_from("<I", nb_buf, 272 + 31 * 4)[0]
+
+        visit(best_e0)
+        e0_buf = fetch(best_e0)
+        fetches += 1
+        e0_dist = _l2_dist_sq_f32(q_vec, e0_buf)
+        e0_raw_nbrs = struct.unpack_from(f"<{MAX_DEGREE}I", e0_buf, 272)
+
+        beam: list[tuple[float, int]] = []
+
+        def insert_beam(dist: float, nid: int) -> None:
+            if len(beam) < EF_SEARCH:
+                beam.append((dist, nid))
+            elif dist < beam[EF_SEARCH - 1][0]:
+                beam[EF_SEARCH - 1] = (dist, nid)
+            else:
+                return
+            i = len(beam) - 1
+            while i > 0 and beam[i][0] < beam[i - 1][0]:
+                beam[i], beam[i - 1] = beam[i - 1], beam[i]
+                i -= 1
+
+        insert_beam(best_td, best_th)
+        insert_beam(e0_dist, best_e0)
+
+        def make_entry(dist: float, raw_nbrs: tuple[int, ...]) -> tuple[float, list[int]]:
+            nbrs = [nb for nb in raw_nbrs if nb != UNUSED_NEIGHBOR and nb >= HUB_COUNT][:MAX_L0_DEG]
+            return (dist, nbrs)
+
+        frontier: list[tuple[float, list[int]]] = [make_entry(e0_dist, e0_raw_nbrs)]
+
+        def push_frontier(entry: tuple[float, list[int]]) -> None:
+            if len(frontier) < MAX_FRONTIER:
+                frontier.append(entry)
+                return
+            worst = 0
+            for idx in range(1, len(frontier)):
+                if frontier[idx][0] > frontier[worst][0]:
+                    worst = idx
+            if entry[0] < frontier[worst][0]:
+                frontier[worst] = entry
+
+        def pop_frontier_min() -> tuple[float, list[int]] | None:
+            if not frontier:
+                return None
+            best = 0
+            for idx in range(1, len(frontier)):
+                if frontier[idx][0] < frontier[best][0]:
+                    best = idx
+            entry = frontier[best]
+            last = frontier.pop()
+            if best < len(frontier):
+                frontier[best] = last
+            return entry
+
+        while True:
+            cur = pop_frontier_min()
+            if cur is None:
+                break
+            cur_dist, cur_nbrs = cur
+            if len(beam) >= EF_SEARCH and cur_dist > beam[EF_SEARCH - 1][0]:
+                break
+            for nb in cur_nbrs:
+                if not visit(nb):
+                    continue
+                nb_buf = fetch(nb)
+                fetches += 1
+                d = _l2_dist_sq_f32(q_vec, nb_buf)
+                if len(beam) < EF_SEARCH or d < beam[EF_SEARCH - 1][0]:
+                    insert_beam(d, nb)
+                    nb_raw = struct.unpack_from(f"<{MAX_DEGREE}I", nb_buf, 272)
+                    push_frontier(make_entry(d, nb_raw))
+
+        if exact_top5 is not None:
+            got = {nid for _, nid in beam[:TOP_K]}
+            qh = len(got & set(exact_top5[qi]))
+            hits += qh
+        total_fetches += fetches
+
+    return hits, total_fetches, checksum
 
 
 def _generate_numpy(out_path: Path) -> tuple[list[list[float]], list[list[int]], int]:
@@ -148,81 +326,8 @@ def _generate_numpy(out_path: Path) -> tuple[list[list[float]], list[list[int]],
             payload[1] ^= (nid >> 8) & 0xFF
             f.write(payload.tobytes())
 
-    # Verify recall using the exact same 3-tier search as user/hnswbench/main.rs.
-    hits = 0
-    total_fetches = 0
-    for qi, (q, exact) in enumerate(zip(queries, exact_top5)):
-        q_arr = np.asarray(q, dtype=np.float32)
-        visited = np.zeros(NUM_NODES, dtype=bool)
-        fetches = 0
-
-        # Step 1 (L2): evaluate super-hub 0 and its super-hub neighbors (1..8).
-        visited[ENTRY_NODE] = True
-        fetches += 1
-        best_sh = ENTRY_NODE
-        best_sd = float(np.sum((vecs[ENTRY_NODE] - q_arr) ** 2))
-        best_sh_nbrs = neighbors[ENTRY_NODE].copy()
-        for raw in neighbors[ENTRY_NODE]:
-            if raw == UNUSED_NEIGHBOR or raw >= SUPER_HUB_COUNT:
-                continue
-            nb = int(raw)
-            visited[nb] = True
-            fetches += 1
-            d = float(np.sum((vecs[nb] - q_arr) ** 2))
-            if d < best_sd:
-                best_sd = d
-                best_sh = nb
-                best_sh_nbrs = neighbors[nb].copy()
-
-        # Step 2 (L1): evaluate topic-hub neighbors of best_sh (saved during Step 1).
-        best_th = -1
-        best_td = float("inf")
-        best_e0 = -1
-        for raw in best_sh_nbrs:
-            if raw == UNUSED_NEIGHBOR or raw < SUPER_HUB_COUNT or raw >= HUB_COUNT:
-                continue
-            nb = int(raw)
-            visited[nb] = True
-            fetches += 1
-            d = float(np.sum((vecs[nb] - q_arr) ** 2))
-            if d < best_td:
-                best_td = d
-                best_th = nb
-                best_e0 = int(neighbors[nb, 31])
-
-        # Step 3 (L0): beam search (EF_SEARCH) seeded from best_th + best_e0.
-        visited[best_e0] = True
-        fetches += 1
-        e0_dist = float(np.sum((vecs[best_e0] - q_arr) ** 2))
-        beam: list[tuple[float, int]] = sorted([(best_td, best_th), (e0_dist, best_e0)])
-        frontier: list[tuple[float, int]] = [(e0_dist, best_e0)]
-        while frontier:
-            frontier.sort(key=lambda x: x[0])
-            cd, cid = frontier.pop(0)
-            if len(beam) >= EF_SEARCH and cd > beam[-1][0]:
-                break
-            for raw in neighbors[cid]:
-                if raw == UNUSED_NEIGHBOR or raw < HUB_COUNT:
-                    continue
-                nb = int(raw)
-                if visited[nb]:
-                    continue
-                visited[nb] = True
-                fetches += 1
-                d = float(np.sum((vecs[nb] - q_arr) ** 2))
-                if len(beam) < EF_SEARCH or d < beam[-1][0]:
-                    beam.append((d, nb))
-                    beam.sort(key=lambda x: x[0])
-                    if len(beam) > EF_SEARCH:
-                        beam.pop()
-                    frontier.append((d, nb))
-
-        got = {nid for _, nid in beam[:TOP_K]}
-        qh = len(got & set(exact))
-        hits += qh
-        total_fetches += fetches
-        if qh < TOP_K:
-            print(f"  q{qi}: best_sh={best_sh} best_th={best_th} hits={qh}/{TOP_K} fetches={fetches}")
+    # Verify recall and compute full-node FNV-1a checksum using the exact same 3-tier search as user/hnswbench/main.rs.
+    hits, total_fetches, expected_checksum = compute_expected_traversal(out_path, queries, exact_top5)
 
     recall = hits / (NUM_QUERIES * TOP_K)
     if recall < 0.95:
@@ -230,13 +335,18 @@ def _generate_numpy(out_path: Path) -> tuple[list[list[float]], list[list[int]],
     print(
         f"Generated {out_path} ({NUM_NODES * NODE_BYTES} bytes), "
         f"Recall@{TOP_K}={recall:.4f} ({hits}/{NUM_QUERIES * TOP_K}), "
-        f"fetches={total_fetches} ({total_fetches * 8 / NUM_QUERIES:.1f} sec/query)"
+        f"fetches={total_fetches} ({total_fetches * 8 / NUM_QUERIES:.1f} sec/query), "
+        f"checksum=0x{expected_checksum:016x}"
     )
-    return queries, exact_top5, hits
+    return queries, exact_top5, hits, expected_checksum
 
 
 def _write_queries_rs(
-    path: Path, queries: list[list[float]], exact_top5: list[list[int]], expected_hits: int
+    path: Path,
+    queries: list[list[float]],
+    exact_top5: list[list[int]],
+    expected_hits: int,
+    expected_checksum: int,
 ) -> None:
     lines = [
         "// Generated by scripts/gen_hnsw_index.py. Do not edit by hand.",
@@ -253,6 +363,7 @@ def _write_queries_rs(
         f"pub const TOP_K: usize = {TOP_K};",
         f"pub const EF_SEARCH: usize = {EF_SEARCH};",
         f"pub const EXPECTED_RECALL_HITS: usize = {expected_hits};",
+        f"pub const EXPECTED_CHECKSUM: u64 = 0x{expected_checksum:016x};",
         "",
         "pub struct Query {",
         "    pub vec: [f32; DIM],",
@@ -284,8 +395,8 @@ def main() -> None:
     if np is None:
         raise RuntimeError("numpy is required to generate the 64 MiB HNSW index quickly")
 
-    queries, exact_top5, expected_hits = _generate_numpy(args.out)
-    _write_queries_rs(args.queries, queries, exact_top5, expected_hits)
+    queries, exact_top5, expected_hits, expected_checksum = _generate_numpy(args.out)
+    _write_queries_rs(args.queries, queries, exact_top5, expected_hits, expected_checksum)
     if args.manifest is not None:
         args.manifest.parent.mkdir(parents=True, exist_ok=True)
         args.manifest.write_text(
@@ -302,6 +413,7 @@ def main() -> None:
                     "top_k": TOP_K,
                     "ef_search": EF_SEARCH,
                     "expected_recall_hits": expected_hits,
+                    "expected_checksum": f"0x{expected_checksum:016x}",
                     "seed": f"0x{SEED:016x}",
                 },
                 indent=2,

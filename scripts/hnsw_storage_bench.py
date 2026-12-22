@@ -18,6 +18,8 @@ import subprocess
 import tempfile
 import uuid
 
+from gen_hnsw_index import compute_expected_traversal
+
 ROOT = Path(__file__).resolve().parents[1]
 SECTOR = 512
 SECTORS_PER_CLUSTER = 8
@@ -183,10 +185,42 @@ def parse_serial(serial: str) -> list[dict[str, object]]:
     return results
 
 
-def validate_results(rows: list[dict[str, object]]) -> list[dict[str, object]]:
+def load_queries_fixture(queries_rs: Path | None = None) -> tuple[list[list[float]], str | None]:
+    path = queries_rs or (ROOT / "user/hnswbench/queries.rs")
+    if not path.exists():
+        return [], None
+    text = path.read_text(encoding="utf-8")
+    m_csum = re.search(r"pub const EXPECTED_CHECKSUM:\s*u64\s*=\s*(0x[0-9a-fA-F]+);", text)
+    expected_csum = m_csum.group(1).lower() if m_csum else None
+    queries: list[list[float]] = []
+    for m_vec in re.finditer(r"Query\s*\{\s*vec:\s*\[([^\]]+)\]", text):
+        queries.append([float(tok.strip()) for tok in m_vec.group(1).split(",") if tok.strip()])
+    return queries, expected_csum
+
+
+def expected_index_checksum(hnsw_idx: Path | None = None, queries_rs: Path | None = None) -> str | None:
+    queries, fixture_csum = load_queries_fixture(queries_rs)
+    if hnsw_idx is not None and hnsw_idx.exists() and queries:
+        _hits, _fetches, csum = compute_expected_traversal(hnsw_idx, queries)
+        computed = f"0x{csum:016x}"
+        if fixture_csum is not None and computed != fixture_csum:
+            raise ValueError(
+                f"hnsw.idx traversal checksum {computed} != queries.rs EXPECTED_CHECKSUM {fixture_csum}"
+            )
+        return computed
+    return fixture_csum
+
+
+def validate_results(
+    rows: list[dict[str, object]], expected_checksum: str | None = None
+) -> list[dict[str, object]]:
     if not rows:
         raise ValueError("no HNSW benchmark rows to validate")
-    ref_checksum = rows[0]["checksum"]
+    ref_checksum = str(rows[0]["checksum"]).lower()
+    if expected_checksum is not None and ref_checksum != expected_checksum.lower():
+        raise ValueError(
+            f"checksum {ref_checksum} does not match expected full-node traversal checksum {expected_checksum}"
+        )
     ref_fetches = rows[0]["node_fetches"]
     budgets: dict[tuple[str, int, int], dict[str, int]] = {}
     normalized: list[dict[str, object]] = []
@@ -199,7 +233,7 @@ def validate_results(rows: list[dict[str, object]]) -> list[dict[str, object]]:
             raise ValueError(
                 f"{row['mode']} r={row['round']}: Recall@5={recall:.4f} < 0.95"
             )
-        if row["checksum"] != ref_checksum:
+        if str(row["checksum"]).lower() != ref_checksum:
             raise ValueError(
                 f"{row['mode']} r={row['round']}: checksum mismatch {row['checksum']} != {ref_checksum}"
             )
@@ -351,6 +385,8 @@ def main() -> None:
     timebase_hz: int | None = None
     image_meta: dict[str, object] | None = None
 
+    exp_checksum = expected_index_checksum(args.hnsw_idx) if args.hnsw_idx.exists() else None
+
     if external:
         for log_path in args.from_serial_log:
             text = log_path.read_text(encoding="utf-8", errors="replace")
@@ -403,7 +439,9 @@ def main() -> None:
                 timebase_hz = int(m.group(1))
             raw_rows = parse_serial(serial)
 
-    rows = validate_results(raw_rows)
+    if exp_checksum is None:
+        exp_checksum = expected_index_checksum(args.hnsw_idx)
+    rows = validate_results(raw_rows, expected_checksum=exp_checksum)
     vf2_bin = ROOT / "target/vf2/focos-vf2.bin"
     vf2_elf = ROOT / "target/vf2/focos-vf2.elf"
     payload: dict[str, object] = {

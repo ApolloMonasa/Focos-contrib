@@ -425,8 +425,12 @@ impl<D: BlockDevice> BlockCache<D> {
         self.fat_extents_enabled
     }
 
-    pub fn set_fat_extent_bytes(&mut self, bytes: usize) {
-        self.fat_extent_bytes = bytes;
+    pub fn update_fat_extent_bytes(&mut self, prev_bytes: usize, next_bytes: usize) {
+        debug_assert!(self.fat_extent_bytes >= prev_bytes);
+        self.fat_extent_bytes = self
+            .fat_extent_bytes
+            .saturating_sub(prev_bytes)
+            .saturating_add(next_bytes);
     }
 
     pub fn cache_generation(&self) -> u64 {
@@ -720,8 +724,8 @@ impl<D: BlockDevice> BlockDevice for BlockCache<D> {
         self.fat_extents_enabled
     }
 
-    fn set_fat_extent_bytes(&mut self, bytes: usize) {
-        self.fat_extent_bytes = bytes;
+    fn update_fat_extent_bytes(&mut self, prev_bytes: usize, next_bytes: usize) {
+        BlockCache::update_fat_extent_bytes(self, prev_bytes, next_bytes);
     }
 
     fn cache_generation(&self) -> u64 {

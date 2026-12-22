@@ -1,5 +1,6 @@
 //! FS-001：架构无关的自研 FAT32 文件系统核心（无 unsafe，仅依赖统一 `BlockDevice`）。
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -131,6 +132,11 @@ impl FatGeometry {
     }
 }
 
+struct ExtentCacheEntry {
+    ino: u64,
+    runs: Box<[(u32, u32)]>,
+}
+
 /// 自研 FAT32 文件系统实例（不依赖架构特性，仅通过 `BlockDevice` 读写扇区）。
 pub struct Fat32Fs<D: BlockDevice> {
     device: D,
@@ -143,9 +149,16 @@ pub struct Fat32Fs<D: BlockDevice> {
     sectors_written: u64,
     nodes: BTreeMap<u64, FatNode>,
     slot_to_ino: BTreeMap<(u64, usize), u64>,
-    extents: BTreeMap<u64, Vec<(u32, u32)>>,
+    extents: Vec<ExtentCacheEntry>,
     extent_gen: u64,
+    reported_extent_bytes: usize,
     next_ino: u64,
+}
+
+impl<D: BlockDevice> Drop for Fat32Fs<D> {
+    fn drop(&mut self) {
+        self.clear_extents_budget();
+    }
 }
 
 impl<D: BlockDevice> Fat32Fs<D> {
@@ -365,8 +378,9 @@ impl<D: BlockDevice> Fat32Fs<D> {
             sectors_written: 0,
             nodes,
             slot_to_ino: BTreeMap::new(),
-            extents: BTreeMap::new(),
+            extents: Vec::new(),
             extent_gen,
+            reported_extent_bytes: 0,
             next_ino: ROOT_INO + 1,
         };
 
@@ -428,8 +442,18 @@ impl<D: BlockDevice> Fat32Fs<D> {
         Ok(())
     }
 
-    fn compress_extents(chain: &[u32]) -> Vec<(u32, u32)> {
+    fn compress_extents(chain: &[u32]) -> Option<Box<[(u32, u32)]>> {
+        if chain.is_empty() {
+            return Some(Box::new([]));
+        }
+        let mut run_count = 1usize;
+        for pair in chain.windows(2) {
+            if pair[0].saturating_add(1) != pair[1] {
+                run_count += 1;
+            }
+        }
         let mut runs: Vec<(u32, u32)> = Vec::new();
+        runs.try_reserve_exact(run_count).ok()?;
         for &clus in chain {
             if let Some(last) = runs.last_mut()
                 && last.0.saturating_add(last.1) == clus
@@ -439,7 +463,7 @@ impl<D: BlockDevice> Fat32Fs<D> {
                 runs.push((clus, 1u32));
             }
         }
-        runs
+        Some(runs.into_boxed_slice())
     }
 
     fn extent_total_clusters(runs: &[(u32, u32)]) -> u64 {
@@ -457,24 +481,59 @@ impl<D: BlockDevice> Fat32Fs<D> {
         None
     }
 
-    fn sync_extent_budget(&mut self) {
-        let bytes: usize = self
+    fn extent_heap_bytes(&self) -> usize {
+        self.extents.capacity() * core::mem::size_of::<ExtentCacheEntry>()
+            + self
+                .extents
+                .iter()
+                .map(|entry| core::mem::size_of_val(&*entry.runs))
+                .sum::<usize>()
+    }
+
+    fn find_extents(&self, ino: u64) -> Option<&[(u32, u32)]> {
+        let idx = self
             .extents
-            .values()
-            .map(|runs| 32 + runs.len() * core::mem::size_of::<(u32, u32)>())
-            .sum();
-        self.device.set_fat_extent_bytes(bytes);
+            .binary_search_by_key(&ino, |entry| entry.ino)
+            .ok()?;
+        Some(&self.extents[idx].runs)
+    }
+
+    fn cache_extents(&mut self, ino: u64, runs: Box<[(u32, u32)]>) {
+        match self.extents.binary_search_by_key(&ino, |entry| entry.ino) {
+            Ok(idx) => {
+                self.extents[idx].runs = runs;
+            }
+            Err(idx) => {
+                if self.extents.len() == self.extents.capacity()
+                    && self.extents.try_reserve_exact(1).is_err()
+                {
+                    return;
+                }
+                self.extents.insert(idx, ExtentCacheEntry { ino, runs });
+            }
+        }
+        self.sync_extent_budget();
+    }
+
+    fn sync_extent_budget(&mut self) {
+        let next = self.extent_heap_bytes();
+        let prev = core::mem::replace(&mut self.reported_extent_bytes, next);
+        if prev != next {
+            self.device.update_fat_extent_bytes(prev, next);
+        }
     }
 
     fn invalidate_extents(&mut self, ino: u64) {
-        if self.extents.remove(&ino).is_some() {
+        if let Ok(idx) = self.extents.binary_search_by_key(&ino, |entry| entry.ino) {
+            self.extents.remove(idx);
+            self.extents.shrink_to_fit();
             self.sync_extent_budget();
         }
     }
 
     fn clear_extents(&mut self) {
-        if !self.extents.is_empty() {
-            self.extents.clear();
+        if self.extents.capacity() != 0 || self.reported_extent_bytes != 0 {
+            self.extents = Vec::new();
             self.sync_extent_budget();
         }
     }
@@ -1104,13 +1163,35 @@ impl<D: BlockDevice> Fat32Fs<D> {
             self.clear_extents();
             self.extent_gen = cur_gen;
         }
-        if !self.extents.contains_key(&ino) {
+        let mut fallback_chain = None;
+        if self.find_extents(ino).is_none() {
             let chain = self.collect_chain(node.first_cluster)?;
-            let runs = Self::compress_extents(&chain);
-            self.extents.insert(ino, runs);
-            self.sync_extent_budget();
+            if let Some(runs) = Self::compress_extents(&chain) {
+                self.cache_extents(ino, runs);
+            }
+            if self.find_extents(ino).is_none() {
+                fallback_chain = Some(chain);
+            }
         }
-        let runs_total = Self::extent_total_clusters(self.extents.get(&ino).unwrap());
+        if let Some(chain) = fallback_chain {
+            if (chain.len() as u64) * (clus_bytes as u64) < offset + to_read as u64 {
+                return Err(FsError::Corrupted);
+            }
+            let mut done = 0;
+            while done < to_read {
+                let pos = offset as usize + done;
+                let clus = chain[pos / clus_bytes];
+                let clus_off = pos % clus_bytes;
+                let take = (clus_bytes - clus_off).min(to_read - done);
+                self.read_cluster_slice_hinted(clus, clus_off, &mut buf[done..done + take], hint)?;
+                done += take;
+            }
+            return Ok(to_read);
+        }
+        let runs_total = self
+            .find_extents(ino)
+            .map(Self::extent_total_clusters)
+            .ok_or(FsError::Corrupted)?;
         if runs_total * (clus_bytes as u64) < offset + to_read as u64 {
             return Err(FsError::Corrupted);
         }
@@ -1119,8 +1200,7 @@ impl<D: BlockDevice> Fat32Fs<D> {
             let pos = offset as usize + done;
             let clus_idx = pos / clus_bytes;
             let clus = self
-                .extents
-                .get(&ino)
+                .find_extents(ino)
                 .and_then(|runs| Self::resolve_extent_cluster(runs, clus_idx))
                 .ok_or(FsError::Corrupted)?;
             let clus_off = pos % clus_bytes;
@@ -2007,7 +2087,6 @@ impl<D: BlockDevice> Fat32Fs<D> {
 
     pub(crate) fn clear_extents_budget(&mut self) {
         self.clear_extents();
-        self.device.set_fat_extent_bytes(0);
     }
 
     pub fn unmount(&mut self) -> Result<(), FsError> {
@@ -2463,7 +2542,7 @@ mod tests {
         .unwrap();
         fs.unmount().unwrap();
 
-        let disk = fs.device;
+        let disk = fs.into_sparse_device();
         let mut fs2 = Fat32Fs::mount_readonly(disk).unwrap();
         let r_root = fs2.root_inode();
         let r_b = fs2.lookup(r_root, "SubDirBeta").unwrap().unwrap();
@@ -2547,7 +2626,7 @@ mod tests {
         assert_eq!(fs.write_at(f.ino, 0, &[0xAB; 8192]), Err(FsError::Io));
         assert_eq!(fs.stat(f.ino).unwrap().size, 0);
         assert_eq!(fs.stats(100).free, free_before);
-        let disk = fs.device;
+        let disk = fs.into_sparse_device();
         let mut fs_ro = Fat32Fs::mount_readonly(disk).unwrap();
         let r_root = fs_ro.root_inode();
         let r_f = fs_ro.lookup(r_root, "fail0.bin").unwrap().unwrap();
@@ -2564,7 +2643,7 @@ mod tests {
         assert_eq!(free_before - fs.stats(100).free, 3);
         assert_eq!(fs.write_at(f.ino, 1536, &[0xCD; 4096]), Err(FsError::Io));
         assert_eq!(fs.stat(f.ino).unwrap().size, 1536);
-        let disk = fs.device;
+        let disk = fs.into_sparse_device();
         let mut fs_ro = Fat32Fs::mount_readonly(disk).unwrap();
         let r_root = fs_ro.root_inode();
         let r_f = fs_ro.lookup(r_root, "partial.bin").unwrap().unwrap();
@@ -2589,7 +2668,7 @@ mod tests {
         fs.write_dir_slot(&dir_chain, sfn_slot, &raw_entry).unwrap();
         fs.unmount().unwrap();
 
-        let mut fs = Fat32Fs::mount(fs.device).unwrap();
+        let mut fs = Fat32Fs::mount(fs.into_sparse_device()).unwrap();
         let root = fs.root_inode();
         let bad = fs.lookup(root, "CORRUPT.BIN").unwrap().unwrap();
         assert_eq!(bad.size, 4096);
@@ -2615,7 +2694,7 @@ mod tests {
             .cluster_first_sector(fs.node(f2.ino).unwrap().first_cluster);
         fs.unmount().unwrap();
 
-        let mut disk = fs.device;
+        let mut disk = fs.into_sparse_device();
         for sec in [sec1, sec2] {
             let mut raw = [0u8; BLOCK_SIZE];
             disk.read_block(sec, &mut raw).unwrap();
@@ -2689,7 +2768,7 @@ mod tests {
         }
         fs.unmount().unwrap();
 
-        let mut fs = Fat32Fs::mount(fs.device).unwrap();
+        let mut fs = Fat32Fs::mount(fs.into_sparse_device()).unwrap();
         let root = fs.root_inode();
         let b0 = fs.lookup(root, "BAD0").unwrap().unwrap();
         let bhi = fs.lookup(root, "BADHI").unwrap().unwrap();
@@ -2842,7 +2921,11 @@ mod tests {
         fs.write_dir_slot(&dir_chain, slot, &raw_entry).unwrap();
         fs.unmount().unwrap();
 
-        let mut fs = Fat32Fs::mount(fs.device).unwrap();
+        let mut fs = Fat32Fs::mount(core::mem::replace(
+            &mut fs.device.inner,
+            SparseBlockDevice::new(0, 0),
+        ))
+        .unwrap();
         let root = fs.root_inode();
         let ro_stat = fs.lookup(root, "ro.txt").unwrap().unwrap();
         assert_eq!(ro_stat.mode, 0o100444);
@@ -2850,7 +2933,7 @@ mod tests {
         fs.rename(root, "RO.TXT", root, "RO_MOVED.TXT").unwrap();
         fs.unmount().unwrap();
 
-        let mut fs_ro = Fat32Fs::mount_readonly(fs.device).unwrap();
+        let mut fs_ro = Fat32Fs::mount_readonly(fs.into_sparse_device()).unwrap();
         let moved = fs_ro
             .lookup(fs_ro.root_inode(), "RO_MOVED.TXT")
             .unwrap()
@@ -2885,6 +2968,13 @@ mod tests {
         );
     }
 
+    impl Fat32Fs<SparseBlockDevice> {
+        fn into_sparse_device(mut self) -> SparseBlockDevice {
+            self.clear_extents_budget();
+            core::mem::replace(&mut self.device, SparseBlockDevice::new(0, 0))
+        }
+    }
+
     #[test]
     fn fat32_extent_cache_skips_fat_reads_and_invalidates_on_mutation_and_cold_reset() {
         use crate::block::BlockCache;
@@ -2897,11 +2987,14 @@ mod tests {
         let payload = alloc::vec![0x5a; 8192];
         fs.write_at(file.ino, 0, &payload).unwrap();
 
+        let one_run_bytes =
+            core::mem::size_of::<ExtentCacheEntry>() + core::mem::size_of::<(u32, u32)>();
         let mut buf = [0u8; BLOCK_SIZE];
-        // First read populates extent cache.
+        // First read populates extent cache with exact heap byte accounting.
         fs.read_at(file.ino, 0, &mut buf).unwrap();
         assert_eq!(buf, [0x5a; BLOCK_SIZE]);
-        assert!(fs.device.cache_stats().fat_extent_bytes > 0);
+        assert_eq!(fs.device.cache_stats().fat_extent_bytes, one_run_bytes);
+        assert_eq!(fs.extent_heap_bytes(), one_run_bytes);
         let before = fs.sectors_read();
         // Second read at offset 4096 must only read 1 data sector (0 FAT sector reads).
         fs.read_at(file.ino, 4096, &mut buf).unwrap();
@@ -2912,30 +3005,102 @@ mod tests {
         let before_cold = fs.sectors_read();
         fs.read_at(file.ino, 4096, &mut buf).unwrap();
         assert!(fs.sectors_read() - before_cold > 1);
-        assert!(fs.extents.contains_key(&file.ino));
+        assert!(fs.find_extents(file.ino).is_some());
+        assert_eq!(fs.device.cache_stats().fat_extent_bytes, one_run_bytes);
 
-        // Mutation invalidates extent entry.
+        // Mutation invalidates extent entry and returns budget to 0.
         fs.write_at(file.ino, 0, &[0x33; BLOCK_SIZE]).unwrap();
-        assert!(!fs.extents.contains_key(&file.ino));
+        assert!(fs.find_extents(file.ino).is_none());
+        assert_eq!(fs.device.cache_stats().fat_extent_bytes, 0);
         fs.read_at(file.ino, 0, &mut buf).unwrap();
         assert_eq!(buf, [0x33; BLOCK_SIZE]);
-        assert!(fs.extents.contains_key(&file.ino));
+        assert!(fs.find_extents(file.ino).is_some());
 
         // Truncate (shrink) invalidates extent entry.
         fs.truncate(file.ino, BLOCK_SIZE as u64).unwrap();
-        assert!(!fs.extents.contains_key(&file.ino));
+        assert!(fs.find_extents(file.ino).is_none());
+        assert_eq!(fs.device.cache_stats().fat_extent_bytes, 0);
 
         // Truncate (expand) invalidates extent entry.
         fs.read_at(file.ino, 0, &mut buf).unwrap();
-        assert!(fs.extents.contains_key(&file.ino));
+        assert!(fs.find_extents(file.ino).is_some());
         fs.truncate(file.ino, 16_384).unwrap();
-        assert!(!fs.extents.contains_key(&file.ino));
+        assert!(fs.find_extents(file.ino).is_none());
+        assert_eq!(fs.device.cache_stats().fat_extent_bytes, 0);
 
         // Unlink invalidates extent entry.
         fs.read_at(file.ino, 0, &mut buf).unwrap();
-        assert!(fs.extents.contains_key(&file.ino));
+        assert!(fs.find_extents(file.ino).is_some());
         fs.unlink(root, "idx.bin").unwrap();
-        assert!(!fs.extents.contains_key(&file.ino));
+        assert!(fs.find_extents(file.ino).is_none());
         assert_eq!(fs.device.cache_stats().fat_extent_bytes, 0);
+    }
+
+    #[test]
+    fn fat32_shared_block_cache_aggregates_extent_budgets_across_partitions() {
+        use crate::block::{
+            ArcBlockDevice, CachedBlockDevice, PartitionBlockDevice, SharedBlockDevice,
+        };
+        use alloc::sync::Arc;
+
+        let part_blocks = 67_072u64;
+        let shared: Arc<dyn SharedBlockDevice> = Arc::new(
+            CachedBlockDevice::new(SparseBlockDevice::new(part_blocks * 2, 16_384), false, 8)
+                .unwrap(),
+        );
+        shared.set_fat_extents_enabled(true).unwrap();
+
+        let p1: Arc<dyn SharedBlockDevice> =
+            Arc::new(PartitionBlockDevice::new(Arc::clone(&shared), 0, part_blocks).unwrap());
+        let p2: Arc<dyn SharedBlockDevice> = Arc::new(
+            PartitionBlockDevice::new(Arc::clone(&shared), part_blocks, part_blocks).unwrap(),
+        );
+
+        Fat32Fs::format(ArcBlockDevice(Arc::clone(&p1))).unwrap();
+        Fat32Fs::format(ArcBlockDevice(Arc::clone(&p2))).unwrap();
+
+        let mut fs1 = Fat32Fs::mount(ArcBlockDevice(Arc::clone(&p1))).unwrap();
+        let mut fs2 = Fat32Fs::mount(ArcBlockDevice(Arc::clone(&p2))).unwrap();
+
+        let r1 = fs1.root_inode();
+        let f1 = fs1.create_file(r1, "a.bin", 0o644).unwrap();
+        fs1.write_at(f1.ino, 0, &[0x11; 4096]).unwrap();
+
+        // Create a 2-run fragmented file on partition 2 by interleaving cluster allocations.
+        let r2 = fs2.root_inode();
+        let frag = fs2.create_file(r2, "frag.bin", 0o644).unwrap();
+        let spacer = fs2.create_file(r2, "spacer.bin", 0o644).unwrap();
+        let clus_bytes = fs2.geo.bytes_per_clus;
+        fs2.write_at(frag.ino, 0, &alloc::vec![0x22; clus_bytes])
+            .unwrap();
+        fs2.write_at(spacer.ino, 0, &alloc::vec![0x33; clus_bytes])
+            .unwrap();
+        fs2.write_at(frag.ino, clus_bytes as u64, &alloc::vec![0x44; clus_bytes])
+            .unwrap();
+
+        let one_run = core::mem::size_of::<ExtentCacheEntry>() + core::mem::size_of::<(u32, u32)>();
+        let two_runs =
+            core::mem::size_of::<ExtentCacheEntry>() + 2 * core::mem::size_of::<(u32, u32)>();
+        let mut buf = [0u8; BLOCK_SIZE];
+
+        fs1.read_at(f1.ino, 0, &mut buf).unwrap();
+        assert_eq!(shared.telemetry().unwrap().cache.fat_extent_bytes, one_run);
+
+        fs2.read_at(frag.ino, 0, &mut buf).unwrap();
+        assert_eq!(fs2.find_extents(frag.ino).unwrap().len(), 2);
+        assert_eq!(
+            shared.telemetry().unwrap().cache.fat_extent_bytes,
+            one_run + two_runs
+        );
+
+        // Unmounting partition 1 must subtract only fs1's share, leaving fs2's share intact.
+        fs1.unmount().unwrap();
+        assert_eq!(shared.telemetry().unwrap().cache.fat_extent_bytes, two_runs);
+        drop(fs1);
+        assert_eq!(shared.telemetry().unwrap().cache.fat_extent_bytes, two_runs);
+
+        // Dropping fs2 without explicit unmount() must also subtract fs2's share via Drop.
+        drop(fs2);
+        assert_eq!(shared.telemetry().unwrap().cache.fat_extent_bytes, 0);
     }
 }

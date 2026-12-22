@@ -3,6 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+import gen_hnsw_index as gen
 import hnsw_storage_bench as bench
 import plot_hnsw_storage as plotter
 
@@ -73,7 +74,7 @@ def _row(
         "cache_protected_blocks": 0,
         "cache_ghost_bytes": 0,
         "fat_extents_enabled": 0 if mode == "b1_lru" else 1,
-        "fat_extent_bytes": 0 if mode == "b1_lru" else 40,
+        "fat_extent_bytes": 0 if mode == "b1_lru" else 32,
     }
 
 
@@ -81,11 +82,11 @@ class HnswStorageBenchTests(unittest.TestCase):
     def test_parse_and_validate_and_plot(self) -> None:
         raw = [
             _row("ablation", "b1_lru", 1, 512, 512, 6721, 278528),
-            _row("ablation", "b2_lru_ext", 1, 512, 511, 6657, 278032),
-            _row("ablation", "b3_2q_ext", 1, 512, 495, 5825, 277648),
-            _row("ablation", "b4_slru_fadv_ext", 1, 512, 511, 5441, 278032),
-            _row("curve", "b1_lru", 1, 64, 64, 112888, 35328),
-            _row("curve", "b2_lru_ext", 1, 64, 63, 6721, 34832),
+            _row("ablation", "b2_lru_ext", 1, 512, 511, 6657, 278024),
+            _row("ablation", "b3_2q_ext", 1, 512, 495, 5825, 277640),
+            _row("ablation", "b4_slru_fadv_ext", 1, 512, 511, 5441, 278024),
+            _row("curve", "b1_lru", 1, 64, 64, 112888, 34816),
+            _row("curve", "b2_lru_ext", 1, 64, 63, 6721, 34312),
         ]
         # Ensure hits stays non-negative for high-miss curve sample.
         raw[4]["cache_read_requests"] = 112888
@@ -119,6 +120,37 @@ class HnswStorageBenchTests(unittest.TestCase):
         raw = [_row("ablation", "b1_lru", 1, 512, 512, 6721, 278528, recall_hits=50)]
         with self.assertRaisesRegex(ValueError, "Recall@5"):
             bench.validate_results(raw)
+
+    def test_checksum_covers_node_id_and_full_node_content(self) -> None:
+        node_a = bytearray(gen.NODE_BYTES)
+        node_a[0:4] = gen.MAGIC.to_bytes(4, "little")
+        node_a[8:12] = (100).to_bytes(4, "little")
+        node_a[16:20] = b"\x00\x00\x80\x3f"  # 1.0f32
+        node_a[2048] = 0x55
+
+        csum_base = gen.mix_node_checksum(gen.FNV_OFFSET_BASIS, 100, node_a)
+        # Same buffer bytes with a different visited nid must change checksum.
+        self.assertNotEqual(csum_base, gen.mix_node_checksum(gen.FNV_OFFSET_BASIS, 101, node_a))
+
+        # Mutating an embedding coordinate inside sector 0 must change checksum.
+        node_vec_changed = bytearray(node_a)
+        node_vec_changed[16:20] = b"\x00\x00\x00\x40"  # 2.0f32
+        self.assertNotEqual(csum_base, gen.mix_node_checksum(gen.FNV_OFFSET_BASIS, 100, node_vec_changed))
+
+        # Mutating an interior sector byte (sector 4, offset 2048) must change checksum.
+        node_mid_changed = bytearray(node_a)
+        node_mid_changed[2048] ^= 0x01
+        self.assertNotEqual(csum_base, gen.mix_node_checksum(gen.FNV_OFFSET_BASIS, 100, node_mid_changed))
+
+        # validate_results rejects mismatched expected_checksum (e.g., forged constant-byte checksum).
+        raw = [_row("ablation", "b1_lru", 1, 512, 512, 6721, 278528)]
+        with self.assertRaisesRegex(ValueError, "expected full-node traversal checksum"):
+            bench.validate_results(raw, expected_checksum="0xdeadbeefcafef00d")
+
+        queries, csum = bench.load_queries_fixture()
+        self.assertEqual(len(queries), 12)
+        self.assertEqual(len(queries[0]), 64)
+        self.assertIsNotNone(csum)
 
 
 if __name__ == "__main__":

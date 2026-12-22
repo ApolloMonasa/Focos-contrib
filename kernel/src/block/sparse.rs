@@ -66,7 +66,7 @@ pub trait SharedBlockDevice: Send + Sync {
         false
     }
 
-    fn set_fat_extent_bytes(&self, _bytes: usize) {}
+    fn update_fat_extent_bytes(&self, _prev_bytes: usize, _next_bytes: usize) {}
 
     fn cache_generation(&self) -> u64 {
         0
@@ -194,8 +194,10 @@ impl<D: BlockDevice + Send> SharedBlockDevice for CachedBlockDevice<D> {
         self.inner.lock().fat_extents_enabled()
     }
 
-    fn set_fat_extent_bytes(&self, bytes: usize) {
-        self.inner.lock().set_fat_extent_bytes(bytes);
+    fn update_fat_extent_bytes(&self, prev_bytes: usize, next_bytes: usize) {
+        self.inner
+            .lock()
+            .update_fat_extent_bytes(prev_bytes, next_bytes);
     }
 
     fn cache_generation(&self) -> u64 {
@@ -245,8 +247,8 @@ impl BlockDevice for ArcBlockDevice {
         self.0.fat_extents_enabled()
     }
 
-    fn set_fat_extent_bytes(&mut self, bytes: usize) {
-        self.0.set_fat_extent_bytes(bytes);
+    fn update_fat_extent_bytes(&mut self, prev_bytes: usize, next_bytes: usize) {
+        self.0.update_fat_extent_bytes(prev_bytes, next_bytes);
     }
 
     fn cache_generation(&self) -> u64 {
@@ -319,8 +321,8 @@ impl SharedBlockDevice for ReadOnlySharedBlockDevice {
         self.0.fat_extents_enabled()
     }
 
-    fn set_fat_extent_bytes(&self, bytes: usize) {
-        self.0.set_fat_extent_bytes(bytes);
+    fn update_fat_extent_bytes(&self, prev_bytes: usize, next_bytes: usize) {
+        self.0.update_fat_extent_bytes(prev_bytes, next_bytes);
     }
 
     fn cache_generation(&self) -> u64 {
@@ -437,8 +439,8 @@ impl SharedBlockDevice for PartitionBlockDevice {
         self.inner.fat_extents_enabled()
     }
 
-    fn set_fat_extent_bytes(&self, bytes: usize) {
-        self.inner.set_fat_extent_bytes(bytes);
+    fn update_fat_extent_bytes(&self, prev_bytes: usize, next_bytes: usize) {
+        self.inner.update_fat_extent_bytes(prev_bytes, next_bytes);
     }
 
     fn cache_generation(&self) -> u64 {

@@ -12,6 +12,7 @@ pub const ENTRY_NODE: u32 = 0;
 pub const TOP_K: usize = 5;
 pub const EF_SEARCH: usize = 9;
 pub const EXPECTED_RECALL_HITS: usize = 58;
+pub const EXPECTED_CHECKSUM: u64 = 0xba9e7ac680db24f0;
 
 pub struct Query {
     pub vec: [f32; DIM],

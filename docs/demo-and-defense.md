@@ -146,7 +146,7 @@ sha256sum docs/evidence/{BOARD-001-20261218,IO-FS-001-20261218,TOOLS-001-2026122
 | [冷启动](evidence/BOARD-001-20261218.txt) | `6a1917c087353d9a98a2722fc9ca59e33bf0ca5469828d7d5f33b369760ed637` |
 | [存储](evidence/IO-FS-001-20261218.txt) | `b8bf55ac9106d6d399318bfb5693a848c5cc4fce4be91deafbc17480b52e0208` |
 | [工具](evidence/TOOLS-001-20261220.txt) | `c0b1272fb10e557725185d3b211e9f3eb5af8636792cff184e05bd94b1d307bd` |
-| [HNSW 存储加速](evidence/HNSW-001-20261222.txt) | `5e6cead2f273f16d10e025f131d1f40bdc78923cabdf7f9c1bf11eb3237622ca` |
+| [HNSW 存储加速](evidence/HNSW-001-20261222.txt) | `40fbb7d387a3dc401576663a20a457e9ca22210ad2bdab0e55af97c842687604` |
 
 ## 3. 高频质询
 

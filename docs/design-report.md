@@ -139,8 +139,8 @@ QEMU `virt` 由固件交接内核。VisionFive2 的 U-Boot `booti` 读取 64 字
 | ![VisionFive2 FAT32 块缓存配对评估](./figures/fat32-cache-visionfive2-comparison.svg) | ![VisionFive2 FAT32 块缓存容量曲线](./figures/fat32-cache-visionfive2-capacity-curve.svg) |
 
 在此基础上，为检验受限内存向量图检索（HNSW）在真实物理 SD 卡上的存储加速效果，我们在同卡 `mmcblk0p5` 上放置 64 MiB 三层 HNSW 磁盘索引 `/hnsw.idx`（16,384 个 4 KiB 簇、跨越 129 个 FAT 扇区，零跨查询用户态缓存，12 条查询精确核验 `Recall@5 = 0.9667`），在严格同软件内存预算（`<= 278,528 B`）下运行 `/sbin/hnswbench` 7 轮正反交错消融与 5 点容量曲线（[脱敏证据](evidence/HNSW-001-20261222.txt)、[真板数据](data/hnsw-storage-visionfive2/results.json)）：
-- **消除 129-FAT 扇区抖动悬崖**：在 64 与 128 块预算下，`b1_lru` 因 FAT 链循环逐出产生 `112,888` 次物理 SD 读（总耗时 `36.39 s`）；启用 `40 B` Extent 缓存的 `b2_lru_ext` 降至 `6,721` 次（`-94.05%`，总耗时 `1.97 s`，**提速 18.51x**）。
-- **512 块同预算三层协同加速**：单查询 p50 延迟从 `b1_lru` 的 `650.44 ms` 依次降至 `b2_lru_ext` 的 `153.96 ms`（**4.22x**）、`b3_2q_ext`（495 块 + 8 KiB 幽灵环，零用户提示）的 `136.18 ms`（物理读 `-13.33%`，**4.78x**）以及 `b4_slru_fadv_ext`（511 块 + `POSIX_FADV_NOREUSE`）的 **`120.84 ms`（物理读降至 `5,441` 次、`-19.04%`，总提速 5.38x）**。
+- **消除 129-FAT 扇区抖动悬崖**：在 64 与 128 块预算下，`b1_lru` 因 FAT 链循环逐出产生 `112,888` 次物理 SD 读（总耗时 `36.27 s`）；启用 `32 B` Extent 缓存的 `b2_lru_ext` 降至 `6,721` 次（`-94.05%`，总耗时 `1.97 s`，**提速 18.42x**）。
+- **512 块同预算三层协同加速**：单查询 p50 延迟从 `b1_lru` 的 `640.54 ms` 依次降至 `b2_lru_ext` 的 `154.10 ms`（**4.16x**）、`b3_2q_ext`（495 块 + 8 KiB 幽灵环，零用户提示）的 `136.85 ms`（物理读 `-13.33%`，**4.68x**）以及 `b4_slru_fadv_ext`（511 块 + `POSIX_FADV_NOREUSE`）的 **`121.54 ms`（物理读降至 `5,441` 次、`-19.04%`，总提速 5.27x）**。
 
 | VisionFive2 物理 SD · 64 MiB HNSW 四模式消融 | VisionFive2 物理 SD · 64 MiB HNSW 容量曲线 |
 | --- | --- |

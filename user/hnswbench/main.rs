@@ -11,8 +11,8 @@ use core::{
     fmt::{self, Write},
 };
 use queries::{
-    DIM, EF_SEARCH, ENTRY_NODE, EXPECTED_RECALL_HITS, HUB_COUNT, MAGIC, MAX_DEGREE, NODE_BYTES,
-    NUM_NODES, QUERIES, Query, SUPER_HUB_COUNT, TOP_K, UNUSED_NEIGHBOR,
+    DIM, EF_SEARCH, ENTRY_NODE, EXPECTED_CHECKSUM, EXPECTED_RECALL_HITS, HUB_COUNT, MAGIC,
+    MAX_DEGREE, NODE_BYTES, NUM_NODES, QUERIES, Query, SUPER_HUB_COUNT, TOP_K, UNUSED_NEIGHBOR,
 };
 
 const TARGET: &CStr = c"/mnt/fatbench";
@@ -254,6 +254,11 @@ fn read_f32_le(buf: &[u8], off: usize) -> f32 {
     f32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
 
+#[inline(always)]
+fn mix_u64(checksum: &mut u64, word: u64) {
+    *checksum = (*checksum ^ word).wrapping_mul(0x100000001b3);
+}
+
 fn fetch_node(fd: usize, nid: u32, buf: &mut [u8; NODE_BYTES], checksum: &mut u64) -> Result<()> {
     let target_off = u64::from(nid) * NODE_BYTES as u64;
     let mut done = 0usize;
@@ -267,8 +272,21 @@ fn fetch_node(fd: usize, nid: u32, buf: &mut [u8; NODE_BYTES], checksum: &mut u6
     if read_u32_le(buf, 0) != MAGIC || read_u32_le(buf, 8) != nid {
         return Err(EIO);
     }
-    for byte in [buf[0], buf[NODE_BYTES - 1]] {
-        *checksum = (*checksum ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+    mix_u64(checksum, u64::from(nid));
+    let mut off = 0usize;
+    while off < NODE_BYTES {
+        let word = u64::from_le_bytes([
+            buf[off],
+            buf[off + 1],
+            buf[off + 2],
+            buf[off + 3],
+            buf[off + 4],
+            buf[off + 5],
+            buf[off + 6],
+            buf[off + 7],
+        ]);
+        mix_u64(checksum, word);
+        off += 8;
     }
     Ok(())
 }
@@ -565,7 +583,7 @@ fn run_one(
                 lat_ns[qi] = qs.latency_ns;
             }
             let wall_ns = monotonic_ns()?.saturating_sub(wall_start);
-            if recall_hits != EXPECTED_RECALL_HITS {
+            if recall_hits != EXPECTED_RECALL_HITS || checksum != EXPECTED_CHECKSUM {
                 return Err(EIO);
             }
             // Capture live sysfs stats BEFORE unmount so fat_extent_bytes is recorded.
