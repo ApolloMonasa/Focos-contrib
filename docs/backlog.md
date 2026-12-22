@@ -15,8 +15,8 @@
 | M2–M3 | 系统内开发 | [#25](https://github.com/MindScrath/Focos/issues/25) | 在 QEMU 与真板验证编辑、编译和增量重建。 |
 | M3 | 真板启动与 SD | [#2](https://github.com/MindScrath/Focos/issues/2) · [#3](https://github.com/MindScrath/Focos/issues/3) · [#4](https://github.com/MindScrath/Focos/issues/4) | 核对内存交接、自有驱动和分区写保护。 |
 | M3 | FAT32 与缓存 | [#6](https://github.com/MindScrath/Focos/issues/6) · [#9](https://github.com/MindScrath/Focos/issues/9) | 验证断电读回，比较直通与写穿并测量容量阈值。 |
-| M4 | 冻结与交付 | [#10](https://github.com/MindScrath/Focos/issues/10) · [PR #148](https://github.com/MindScrath/Focos/pull/148) · [PR #163](https://github.com/MindScrath/Focos/pull/163) | 双许可证、评审设计文档 PDF、配套报告/教学实验/答辩指南与运行截图已交付，待最终独立复现、封存候选版并同步至赛方指定 GitLab 仓库。 |
-| N1 | 全国赛扩展 | [#11](https://github.com/MindScrath/Focos/issues/11) · [#12](https://github.com/MindScrath/Focos/issues/12) | 移植 LoongArch 与星云板，验证扩展负载和真实按需读盘检索。 |
+| M4 | 冻结与交付 | [#10](https://github.com/MindScrath/Focos/issues/10) · [PR #148](https://github.com/MindScrath/Focos/pull/148) · [PR #163](https://github.com/MindScrath/Focos/pull/163) · [PR #165](https://github.com/MindScrath/Focos/pull/165) · [PR #166](https://github.com/MindScrath/Focos/pull/166) | 双许可证、104 页评审设计文档 PDF、三层零 `unsafe` HNSW 存储加速真板实测及配套报告/教学实验/答辩指南已交付，待答辩材料收口、封存候选版并同步至赛方指定 GitLab 仓库。 |
+| N1 | 全国赛扩展 | [#11](https://github.com/MindScrath/Focos/issues/11) · [#12](https://github.com/MindScrath/Focos/issues/12) | 移植 LoongArch 与星云板，验证扩展负载、按需缺页文件映射与双板向量检索对比。 |
 
 M0 至 M3 已完成阶段检查，完整兼容性仍有[未达标项](design-report.md#35-未达标项与已知边界)。M4 复核从[区域赛完整设计文档（PDF）](../区域赛文档.pdf)、[上手指南](getting-started.md)、[教学实验](teaching-labs.md)和[答辩演示](demo-and-defense.md)进入。
 

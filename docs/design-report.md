@@ -12,6 +12,7 @@ FocOS 是面向 RISC-V 真板与存储缓存研究的 Rust `no_std` 内核，不
 | M1 | 接通最小用户态、Ext4 和 FAT32 | 双套 basic 各 32/32，建立[12 组差距表](reference/m1-gap-report.md) |
 | M2 | 补动态链接、线程、信号、命名空间、控制组 cgroup v2、进程间通信（IPC）与回环网络 | QEMU 跑通 vim、gcc、make，扫描冻结版 Linux 测试项目（LTP）5,660 个文件 |
 | M3 | 8 GiB VisionFive2 冷启动，自研无外部依赖的 DwMshc SD 驱动 | FAT32 断电读回，7 轮 AB/BA 和 9 点 × 7 轮缓存实验。物理 SD 上运行三种工具，断电后只读复验 |
+| M4 | 双开源许可证、评审设计文档与教学答辩材料；零 `unsafe` 三层 HNSW 存储加速（[PR #166](https://github.com/MindScrath/Focos/pull/166)） | VisionFive2 物理 SD 64 MiB 落盘 HNSW 消除 129-FAT 抖动悬崖（18.42x），同预算 `<= 278.5 KiB` 单查询 p50 提速 5.27x |
 
 两台机器都使用 RISC-V 处理器，差异主要集中在固件交接、物理内存布局和设备访问方式。为将这些差异限制在平台实现内部，我们在[架构约定](architecture.md)中明确了四层职责。
 
@@ -76,7 +77,7 @@ QEMU `virt` 由固件交接内核。VisionFive2 的 U-Boot `booti` 读取 64 字
 
 ### 3.1 自动化回归与参考 Linux 差分
 
-[Makefile](../Makefile) 的 `make check` 运行 rustfmt、Clippy（`-D warnings`）、134 项宿主 Rust 单测和 102 项 Python 单测。QEMU 验证 128M/1G 启动、VirtIO 落盘，`process_smoke.py` 在 Ext4 卸载后调用 `e2fsck -fn` 和 `debugfs`。另跑 `make vf2-smoke`，用双核 QEMU 检查 VisionFive2 构建的启动仲裁、抢占、串口和临时 FAT32 盘跨实例读回。两条命令均通过。
+[Makefile](../Makefile) 的 `make check` 运行 rustfmt、Clippy（`-D warnings`）、135 项宿主 Rust 单测和 103 项 Python 单测。QEMU 验证 128M/1G 启动、VirtIO 落盘，`process_smoke.py` 在 Ext4 卸载后调用 `e2fsck -fn` 和 `debugfs`。另跑 `make vf2-smoke`，用双核 QEMU 检查 VisionFive2 构建的启动仲裁、抢占、串口和临时 FAT32 盘跨实例读回。两条命令均通过。
 
 默认回归只在 FocOS 上执行契约程序。为核对相同输入在参考系统中的行为，历史差分运行时另给各脚本传入 `--linux-kernel`，每组将同一个静态 ELF 分别交给 FocOS 和 RISC-V Linux `6.18.63-0-lts`。参考 Image SHA-256 为 `7745b858c72bbd6e1b368e6057f5ec166319da6319ccf2cd0f40e8b609b6e638`。对两端输出逐项比较后，五组 **251/251，零差异**。本次文档整理未重跑参考 Linux。
 

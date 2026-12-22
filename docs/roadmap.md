@@ -18,7 +18,7 @@ FAT32 是基础与研究对象；Ext4 用于历史原版镜像。动态链接、
 | M1 用户态 | 12/06 | 挂载 Ext4 与 FAT32，双 libc basic 各 32/32，建立[差距表](reference/m1-gap-report.md)。 | [#5](https://github.com/MindScrath/Focos/issues/5) · [#7](https://github.com/MindScrath/Focos/issues/7) · [#8](https://github.com/MindScrath/Focos/issues/8) · [#22](https://github.com/MindScrath/Focos/issues/22) |
 | M2 兼容与工具 | 12/13 | 完成原 11 组分项核查与 [LTP 扫描](reference/issue23-ltp.md)，跑通 [QEMU 工具链](reference/tools-baseline.md)。 | [#4](https://github.com/MindScrath/Focos/issues/4) · [#23](https://github.com/MindScrath/Focos/issues/23) · [#24](https://github.com/MindScrath/Focos/issues/24) · [#25](https://github.com/MindScrath/Focos/issues/25) · [#95](https://github.com/MindScrath/Focos/issues/95) |
 | M3 真板与存储 | 12/17 | 完成冷启动、p5 断电读回、[七轮缓存实验](benchmarks.md)与 [p6 工具复验](evidence/TOOLS-001-20261220.txt)。 | [#2](https://github.com/MindScrath/Focos/issues/2) · [#3](https://github.com/MindScrath/Focos/issues/3) · [#4](https://github.com/MindScrath/Focos/issues/4) · [#6](https://github.com/MindScrath/Focos/issues/6) · [#9](https://github.com/MindScrath/Focos/issues/9) · [#25](https://github.com/MindScrath/Focos/issues/25) |
-| M4 冻结与交付 | 12/20 | 双许可证、[区域赛设计文档 PDF](../区域赛文档.pdf) 与[配套设计报告](design-report.md)/[教学实验](teaching-labs.md)/[答辩指南](demo-and-defense.md)已交付，待独立复现、封存并提交。 | [#10](https://github.com/MindScrath/Focos/issues/10) · [PR #148](https://github.com/MindScrath/Focos/pull/148) · [PR #163](https://github.com/MindScrath/Focos/pull/163) |
+| M4 冻结与交付 | 12/20 | 双许可证、[区域赛设计文档 PDF](../区域赛文档.pdf)、[64 MiB HNSW 真板存储加速](benchmarks.md)与[配套设计报告](design-report.md)/[教学实验](teaching-labs.md)/[答辩指南](demo-and-defense.md)已交付，待独立复现、封存并提交。 | [#10](https://github.com/MindScrath/Focos/issues/10) · [PR #148](https://github.com/MindScrath/Focos/pull/148) · [PR #163](https://github.com/MindScrath/Focos/pull/163) · [PR #165](https://github.com/MindScrath/Focos/pull/165) · [PR #166](https://github.com/MindScrath/Focos/pull/166) |
 
 M0 至 M3 的阶段工作已完成。真板启动与存储记录采于 12/18，工具复验采于 12/20。冻结盘仍有[未达标项](verification.md)，阶段完成不能视为全套通过。
 
@@ -58,4 +58,4 @@ M0 至 M3 的阶段工作已完成。真板启动与存储记录采于 12/18，�
 
 AI 记忆检索是应用动机：索引放不进内存时，文件访问是否成为瓶颈？区域赛先用正确系统与缓存数据回答存储问题；普通 LRU 是对照，不直接称为算法创新。
 
-必达稳定后可回放真实 HNSW 节点访问轨迹，回放耗时不叫查询延迟。全国赛推进 LoongArch/星云板、当届新增兼容测试（含 LTP 版本差异）、2026 CAgent/BuildStorm 参考任务，以及真实按需读盘的 HNSW 查询；同召回率、同总内存预算比较两板各自的收益。
+区域赛在完成 1,024 簇 HNSW 节点轨迹回放（复现 LRU 扫描污染）的基础上，已落地零 `unsafe` 三层存储加速（FAT32 连续簇 Extent 缓存 + `2Q`/`SLRU` 双段抗扫描替换 + `fadvise64(POSIX_FADV_NOREUSE)`），并在 VisionFive2 物理 SD 卡 64 MiB 落盘图索引上完成同软件预算端到端实测。全国赛推进 LoongArch/星云板、当届新增兼容测试（含 LTP 版本差异）、2026 CAgent/BuildStorm 参考任务，以及只读文件按需缺页 `mmap` + `MADV_WILLNEED` 预取与双物理板在同召回率、同总内存预算下的端到端对比。
