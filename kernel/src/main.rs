@@ -226,6 +226,20 @@ impl ProcStateProvider for KernelProcProvider {
 #[cfg(not(target_arch = "riscv64"))]
 compile_error!("FocOS currently supports only riscv64; LoongArch is a future milestone");
 
+const BOOT_BANNER: &str = concat!(
+    "\x1b[94m\n",
+    "  _____                   ___    ____\n",
+    " |  ___|   ___     ___   / _ \\  / ___|\n",
+    " | |_     / _ \\   / __| | | | | \\___ \\\n",
+    " |  _|   | (_) | | (__  | |_| |  ___) |\n",
+    " |_|      \\___/   \\___|  \\___/  |____/\n",
+    "\x1b[0m\n",
+);
+
+fn print_boot_banner() {
+    let _ = hal::console_write_bytes(BOOT_BANNER.as_bytes());
+}
+
 /// 内核早期启动入口：初始化堆、解析 DTB 动态内存、初始化 O(1) 页帧分配与 Sv39 页表。
 #[unsafe(no_mangle)]
 extern "C" fn kernel_main(hart_id: usize, dtb_start: usize) -> ! {
@@ -363,6 +377,7 @@ extern "C" fn kernel_main(hart_id: usize, dtb_start: usize) -> ! {
     } else {
         hal::console_write("FocOS virtio-blk: none\n");
     }
+    print_boot_banner();
     let assemble = |first: Option<VirtIOBlock>, extra| {
         if let Some(blk) = first {
             nodes.extend(disk_nodes(

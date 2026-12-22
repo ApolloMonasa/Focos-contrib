@@ -1,66 +1,239 @@
 # FocOS
 
-FocOS（读作 Focus）是 Rust `no_std` 操作系统。我们要在 VisionFive2 上运行常用 Linux 程序，做好 FAT32 文件访问，再研究文件缓存如何帮助有限内存下的 AI 记忆检索。
+FocOS（读作 Focus）是从零开始自主设计、使用 Rust `no_std` 编写的类 UNIX 宏内核，当前版本面向 2026 年全国大学生计算机系统能力大赛操作系统设计赛华东区域赛“OS 原理”赛道。FocOS 以 RISC-V 64-bit 为主线，在 QEMU `virt` 和 StarFive VisionFive2（JH7110，8 GiB）开发板上运行，能够承载 Alpine/Linux 动态链接开发工具链与 2025 年初赛测例，并围绕物理 SD 卡上的自研 FAT32 文件系统与公共块缓存开展定量实验。内核源码（`kernel/src/`）包含 53,421 行 Rust 与 191 行汇编，连同静态用户态工具、Linux 差分契约测试与自动化评测脚本，全仓约 85,800 行代码，主线累计 120 余次提交。
 
-## 区域赛要交什么
+**开源仓库**　<https://github.com/MindScrath/Focos>
 
-- **兼容性**：2025 初赛全部测试（原 11 组及比赛冻结版本 LTP），RISC-V 的 musl/glibc 都通过。
-- **可用性**：vim 编辑保存，gcc 编译并运行新程序，make 完整与增量构建；在 QEMU RISC-V 和 VisionFive2 分别演示。
-- **内核与存储**：真板自有设备驱动、内存与任务、用户态；FAT32 同步后重启读回。Ext4 后端运行历史原版镜像。
-- **实验**：真板 FAT32 基线与缓存对照，有原始数据和可重画的图表。
+**评审设计文档**　📄 [**区域赛完整设计文档（PDF）**](./区域赛文档.pdf)（面向赛事评审的系统架构、核心数据结构、关键执行链路与真板消融实验完整报告）
 
-准确范围见 [REGION-001](specs/REGION-001.md)。LoongArch 双平台、当届新增兼容测试、2026 复杂负载和真实磁盘 HNSW 查询留到全国赛。新目标工期风险较高，检查点见 [路线](docs/roadmap.md)。
+**配套开发与复现文档**　[快速上手与复现指南](docs/getting-started.md) · [VisionFive2 真板运行指南](docs/visionfive2.md) · [设计实现与验收摘要](docs/design-report.md) · [FAT32 块缓存实验细则](docs/benchmarks.md) · [操作系统教学实验指导](docs/teaching-labs.md) · [现场演示与答辩指南](docs/demo-and-defense.md)
 
+我们希望读者能从一次用户操作追到内核中的具体实现，并在模拟器与真板上分别核对结果。Linux 系统调用和任务隔离模型支撑多组程序连续运行，虚拟文件系统（VFS）、FAT32 与公共块缓存采用安全 Rust 实现，真板通过自有驱动完成系统内编译和断电读回。对于单看输出难以判断的权限、调度和错误处理行为，我们让同一个二进制程序在 FocOS 与参考 Linux 上运行，逐项记录一致之处与尚存的差异。
 
-## 当前到哪里了
+## 设计亮点
 
-`main` 已完成 **M0 底座瘦身重构**（[PR #69](https://github.com/MindScrath/Focos/pull/69)）并接入 **官方 RISC-V 测试入口**（[PR #64](https://github.com/MindScrath/Focos/pull/64)）：
+### 系统内开发工具链与物理断电持久化闭环
 
-- **启动与平台（#2，[PR #156](https://github.com/MindScrath/Focos/pull/156)）**：默认构建 QEMU RISC-V，`make vf2` 生成 VisionFive2 的 U-Boot `booti` 启动镜像（64 字节 RISC-V Linux `Image` 头与多 hart 启动仲裁）。内核接管 `snps,dw-apb-uart` / `ns16550a` 轮询收发（保持设备 IRQ 屏蔽），`make vf2-smoke` 在双核 QEMU 上验证 VisionFive2 构建的串口和定时中断，并已在 8 GiB VisionFive2 真板完成冷启动、定时抢占与自有 UART 交互收发实测归档，见 [VisionFive2 冷启动](docs/visionfive2.md) 与 [真板证据](docs/evidence/BOARD-001-20261218.txt)。
-- **内存与分页（M0 / #4）**：引入 `buddy_system_allocator`（32 MiB 内核全局堆）、`fdt`、`spin`、`bitflags`；通过 DTB 动态读取物理 RAM、保留区并集（就地 DTB、`memreserve`、`/reserved-memory`）与时钟基频，在 VisionFive2 上按 `DMA32_RAM_LIMIT`（`0x1_0000_0000`）交接物理帧并保留全量 RAM Sv39 恒等映射（2 MiB 大页加速、高地址 MMIO 映射、支持 `copy_from_user`/`copy_to_user`）。运行 `make check` 可同时验证 `128M` 与 `1G` 启动。
-- **块设备、公共缓存与驱动（#1 / #3 / #9，[PR #71](https://github.com/MindScrath/Focos/pull/71)、[PR #111](https://github.com/MindScrath/Focos/pull/111)、[PR #159](https://github.com/MindScrath/Focos/pull/159)）**：已有统一 512 字节 `BlockDevice` trait、内存盘（[HAL-001](specs/HAL-001.md)）、位于具体驱动之上的架构无关写穿 LRU 公共块缓存 `BlockCache`（`kernel/src/block/cache.rs`，同一实现开关支持 `B0` 直通与 `B1` 固定容量缓存，默认 `512` 块 = `256 KiB` 数据预算，支持启动参数 `focos.bcache=<块数>` 与 `/sys/block/<dev>/{stats,cache_blocks,reset}` 在线配置、冷重置及遥测）、QEMU VirtIO-MMIO 块设备驱动（`drivers/virtio_blk.rs`，基于 `virtio-drivers`）以及零外部依赖的 VisionFive2 `DwMshc` 轮询 PIO SD 块设备驱动（`drivers/dw_mshc.rs`，`snps,dw-mshc`，屏蔽控制器 IRQ/DMA、`driver_buffer_bytes=0`，含 `CMD24` `DAT0` 忙等待、`CMD13` `flush` 与主机向控制器提交统计）、`0 unsafe` 的 GPT/MBR 分区探测与整表成对重叠/备份 GPT 写保护（默认整盘及 `p1..p4` 只读，仅显式 `focos.sd-rw-part>=5` 放行专用测试分区）及 `root=/dev/*` 根卷同区间别名/父子切片统一只读保护；已完成 QEMU 与 VisionFive2 物理 SD 双平台 FAT32 7 轮 AB/BA 交错对照及 9 点×7 轮容量消融原始数据与标准库 SVG 图表归档（[性能实验](docs/benchmarks.md) · [真板存储证据](docs/evidence/IO-FS-001-20261218.txt)）。
-- **官方测试入口与 M1 差距表（#8）**：宿主入口 [scripts/official_test.py](scripts/official_test.py) 支持无参默认 `basic` 与 `--groups`/`--suites` 多组串行执行，客体由静态 `/sbin/init` 与 `/sbin/runner` 在每组独立子进程 `MountNamespace` 中装配私有 `/tmp`、`/dev/shm`、`/var/tmp` 并完成组间进程与挂载清理；已完成 12 组官方判分器核对与 [M1 原 11 组 + LTP 实测差距表](docs/reference/m1-gap-report.md)（[TEST-001](specs/TEST-001.md)）。
-- **用户进程与运行时（#5 / #4 / #23 / #95 / #24，[PR #72](https://github.com/MindScrath/Focos/pull/72)、[PR #77](https://github.com/MindScrath/Focos/pull/77)、[PR #79](https://github.com/MindScrath/Focos/pull/79)、[PR #80](https://github.com/MindScrath/Focos/pull/80)、[PR #81](https://github.com/MindScrath/Focos/pull/81)、[PR #86](https://github.com/MindScrath/Focos/pull/86)、[PR #87](https://github.com/MindScrath/Focos/pull/87)、[PR #90](https://github.com/MindScrath/Focos/pull/90)、[PR #93](https://github.com/MindScrath/Focos/pull/93)、[PR #96](https://github.com/MindScrath/Focos/pull/96)、[PR #97](https://github.com/MindScrath/Focos/pull/97)、[PR #99](https://github.com/MindScrath/Focos/pull/99)、[PR #100](https://github.com/MindScrath/Focos/pull/100)、[PR #102](https://github.com/MindScrath/Focos/pull/102)、[PR #104](https://github.com/MindScrath/Focos/pull/104)、[PR #105](https://github.com/MindScrath/Focos/pull/105)、[PR #109](https://github.com/MindScrath/Focos/pull/109)、[PR #112](https://github.com/MindScrath/Focos/pull/112)、[PR #115](https://github.com/MindScrath/Focos/pull/115)、[PR #117](https://github.com/MindScrath/Focos/pull/117)、[PR #120](https://github.com/MindScrath/Focos/pull/120)、[PR #121](https://github.com/MindScrath/Focos/pull/121)、[PR #123](https://github.com/MindScrath/Focos/pull/123)、[PR #125](https://github.com/MindScrath/Focos/pull/125)、[PR #128](https://github.com/MindScrath/Focos/pull/128)、[PR #129](https://github.com/MindScrath/Focos/pull/129)、[PR #132](https://github.com/MindScrath/Focos/pull/132)、[PR #133](https://github.com/MindScrath/Focos/pull/133)、[PR #135](https://github.com/MindScrath/Focos/pull/135)、[PR #138](https://github.com/MindScrath/Focos/pull/138)、[PR #142](https://github.com/MindScrath/Focos/pull/142)、[PR #144](https://github.com/MindScrath/Focos/pull/144)、[PR #140](https://github.com/MindScrath/Focos/pull/140)、[PR #145](https://github.com/MindScrath/Focos/pull/145)、[PR #139](https://github.com/MindScrath/Focos/pull/139)、[PR #143](https://github.com/MindScrath/Focos/pull/143)、[PR #154](https://github.com/MindScrath/Focos/pull/154)）**：默认从内嵌 `newc` CPIO 根文件系统启动 `#![no_std]` 静态用户态 `/sbin/init` 与 `/sbin/runner`（无 `PT_INTERP`/`DT_NEEDED`），支持 `root=/dev/vda` 直接启动标准 FHS 磁盘根卷。已支持时钟与系统调用返回抢占、单核实时优先级调度与普通任务 40 级 nice 权重赤字轮转时间片（`SCHED_FIFO`/`SCHED_RR` `1..=99`、`10 ms` 轮转、`SCHED_NORMAL`/`SCHED_BATCH` `-20..=19` nice 权重、`getpriority`/`setpriority`/`getcpu`、`SCHED_RESET_ON_FORK` 与目标任务 `RLIMIT_RTPRIO`/`RLIMIT_NICE` 及实时降级，含 57 项参考 RISC-V Linux 差分契约）、子进程创建与 `CLONE_NEWNS` / `unshare(CLONE_NEWNS)` 挂载命名空间隔离（含跨命名空间 `dirfd` 锚点与 39 项参考 RISC-V Linux 差分契约）、`chroot(51)` 进程根目录隔离与相对根 `getcwd`（校验 `MAY_EXEC` 与 `CAP_SYS_CHROOT`、根外返 `(unreachable)/...`、穿透 `/` overmount 的 `topmost_root_identity()` `is_chrooted` 门禁拦截 `CLONE_NEWUSER` 返 `-EPERM` 及按读者根重建 `/proc/*/exe`）、`CLONE_NEWUTS` / `CLONE_NEWIPC` / `CLONE_NEWNET` 命名空间隔离（独立主机名/域名、System V IPC 与跨命名空间 `ShmTable` 退账、多实例回环协议栈与活跃 socket 保活，均校验 `CAP_SYS_ADMIN`）、`CLONE_NEWPID` 多级树状 PID 命名空间（最多 32 层嵌套、局部 PID 翻译、拒绝 `CLONE_THREAD | CLONE_SIGHAND`、命名空间 PID 1 内部未捕获信号免疫与祖先 `SIGKILL`/`SIGSTOP` 强制投递、跨命名空间 `reap_pid_refs` 清理及 `zap_pid_ns` 退出回收）、`CLONE_NEWUSER` 树状用户命名空间（最多 32 层嵌套、非特权创建、新空间 `CAP_FULL_SET` 与层级 `ns_capable` 校验、单次写入 `/proc/{self,<pid>}/{uid_map,gid_map,setgroups}` 及 `ns/user` 视图与全路径 UID/GID/补充组映射转换）、`/proc/{self,<pid>}/ns/{uts,ipc,net,pid,mnt}` 实例唯一 `st_ino` 句柄（含 `O_PATH` ptrace 门控与经 `/proc/self/fd` 保留原实例重开）及 `setns(268)` 命名空间切换（校验初始空间 `CAP_SYS_ADMIN`、IPC 禁共享 `CLONE_SYSVSEM`、挂载空间校验 `CAP_SYS_CHROOT`/非共享 `fs_context`/未 `chroot` 并静默锚定目标 `/`）、`cgroup v2` 统一层级控制组（`pids`/`memory`/`cpu` 与单核 `cpuset` 控制器、`cgroup.kill` 子树强制终止、`cgroup.procs` 打开凭据与局部/全局 PID 转换、`CLONE_NEWCGROUP` 观察根祖先链快照回收，覆盖 `fork`/`CLONE_THREAD` 任务数上限、匿名 `mmap`/`brk`/`mremap`/`MAP_GROWSDOWN` 区间配额记账及 `CLONE_VM` 属主交接退账与 CPU `usage_usec` 统计）、ELF 分段加载与 `DT_TEXTREL` 重定位、`execve` 空 `argv` 兜底与主 ELF `S_ISUID`/`S_ISGID` 凭据转换（受 `no_new_privs` 与挂载级 `MS_NOSUID` 约束，同步 `AT_UID..AT_SECURE` 并执行固定 `suid_dumpable=0` 保护）、私有定址映射与 `fork` 写时复制（COW）、`MAP_PRIVATE | MAP_ANONYMOUS` 按需缺页懒分配与 `BTreeMap` 页索引、用户栈按需扩展（至 8 MiB）、私有匿名 `MAP_GROWSDOWN` 按 `RLIMIT_STACK` 自动向下扩页（遵循 256 页 `stack_guard_gap`）、`mremap`/`madvise(MADV_WILLNEED/MADV_DONTNEED)` 真实帧回收与 `mincore` 页驻留查询、VMA 级 `mlock`/`mlock2(MLOCK_ONFAULT)`/`munlock`/`mlockall`/`munlockall` 与 `/proc/<pid>/status` 实时 `VmLck`、System V IPC（消息队列 `msg*`、信号量 `sem*` 含 `CLONE_SYSVSEM` 引用计数共享 `SEM_UNDO`、共享内存 `shm*` 统一 `IpcPerm` 与 RV64 `#[repr(C)]` ABI）、POSIX 消息队列（`180..185` `mq_open`..`mq_getsetattr`，按 IPC 空间隔离、优先级 FIFO、`/proc/sys/fs/mqueue/queues_max`、`poll`/`epoll` 与一次性信号 `mq_notify` 及全路径关闭自动注销）与 `memfd_create`（固定初始 `0777` 与调用者 `(fsuid, fsgid)` 属主）、管道（含 `pipe2(O_DIRECT)` 包模式、`fcntl(F_SETPIPE_SZ/F_GETPIPE_SZ)` 动态扩容、`F_SETOWN`/`F_SETSIG`/`O_ASYNC` 异步信号通知与 `splice`/`tee`/`vmsplice`）/`eventfd2`/`timerfd_*`（含 `TFD_TIMER_CANCEL_ON_SET`）/`signalfd4`（含 `EPOLLET` 与阻塞读未屏蔽目标信号消费）/`epoll_*`（含 `EPOLLET`/`EPOLLONESHOT`/`EPOLLRDHUP` 与嵌套 `epoll`）/`inotify_init1`·`inotify_add_watch`·`inotify_rm_watch`（支持阻塞/非阻塞读、`FIONREAD` 与 `ppoll`/`epoll` 就绪）/本地 `socketpair(AF_UNIX)`、基于 `smoltcp` `phy::Loopback` 的 IPv4/IPv6 TCP/UDP 回环 `socket`（`kernel/src/net.rs`，支持逐包补监听槽、`SO_RCVTIMEO`、阻塞写满唤醒、地址族隔离及同端口并行 UDP 四元组/`SO_REUSEPORT` 流哈希分流与 `SO_REUSEADDR`/`SO_REUSEPORT`，见 [回环记录](docs/reference/tcp-loopback.md)）、架构无关 `TtyConsole` 串口终端行规程（`4 KiB` 缓冲、调度器每轮主动排空串口、`ICANON`/`ECHO`/`ISIG`/`IXON`/`OPOST|ONLCR`/非规范 `VMIN`·`VTIME` 与 `termios`/`winsize`/前台进程组 `ioctl`）及独立会话 `getsid`/`setsid`、用户态信号（含 PID 1 默认信号免疫、`SA_RESETHAND` 保留标志、按 `tid` 路由 `rt_sigqueueinfo` 与 `PR_SET_PDEATHSIG`）、`ITIMER_REAL`/`ITIMER_VIRTUAL`/`ITIMER_PROF` 与 POSIX 定时器（`timer_create..timer_delete`，含 `SIGEV_SIGNAL`/`SIGEV_NONE`/`SIGEV_THREAD_ID` 与 `SI_TIMER` 投递）、用户线程/TLS 与 `futex` 同步、完整进程凭据（`set*uid`/`set*gid`/`setfsuid`/`setfsgid`/`getres*id`/`getgroups`/`setgroups`，`NGROUPS_MAX=65536` 与 `/proc/<pid>/status` 真实四列 `Uid`/`Gid` 及 `Groups`）与统一 VFS DAC/粘滞目录/`protected_regular=1` 权限校验（含 64 项参考 RISC-V Linux 差分契约）、`capget`/`capset`（含 `CAP_SYS_TIME`/`CAP_SYS_RESOURCE`/`CAP_SYS_PTRACE`/`CAP_KILL`/`CAP_SYS_ADMIN` 细粒度能力校验与 `get_robust_list`/`pidfd_getfd` 能力子集/`dumpable` 校验）与 `prctl`（含 `PR_CAPBSET_*`/`PR_*_SECUREBITS`、`TIMERSLACK`、`CHILD_SUBREAPER`、`GET_TID_ADDRESS`）、`O_PATH`（socket 系统调用返 `EBADF`）、`sethostname`/`setdomainname`、`personality`、`ioprio_get`/`ioprio_set`、`process_vm_readv`/`process_vm_writev`、`kcmp`、`membarrier`、`clone3`（含 `CLONE_PIDFD`）、`pidfd_open`/`pidfd_send_signal`（支持 `PidFd` 与 `/proc/<pid>` 目录 fd）/`pidfd_getfd`/`waitid(P_PIDFD)`、`sysinfo`、跨进程 OFD `flock`、跨进程 `fcntl(F_GETLK/F_SETLK/F_SETLKW)` 字节范围锁（含同进程区间合并排序与阻塞唤醒/`EINTR`/`EDEADLK`）、`fadvise64`/`readahead`/`sendfile`/`copy_file_range`、`close_range`、堆余量与队列可失败分配 OOM 门禁、16 项 `RLIMIT_*` 参数读写与 10 项精确强制执行（`STACK`/`NOFILE`/`RTPRIO`/`NICE`/`MEMLOCK`/`AS`/`DATA`/`FSIZE`/`NPROC`/`CPU` 及非 root 硬限制上限保护，含 54 项参考 RISC-V Linux 差分契约与非比赛标准 FHS Ext4 根卷验收）、`pread`/`pwrite`/`preadv2`/`pwritev2`、`settimeofday`/`clock_settime`/`clock_nanosleep` 与动态进程/线程 CPU 时钟 ID、16 KiB 静态内核环形日志 `syslog`（含 37 项参考 RISC-V Linux 差分契约）。运行 `make process-smoke`、`scripts/net_smoke.py`、`scripts/syslog_diff_smoke.py`、`scripts/sched_diff_smoke.py`、`scripts/mountns_diff_smoke.py`、`scripts/creds_dac_diff_smoke.py`、`scripts/mlock_rlimit_diff_smoke.py` 与 `scripts/runtime_smoke.py` 可核对用户态回归及比赛盘 `pthread`（musl/glibc 26/26）、`libcbench`（musl/glibc 27/27）、`cyclictest`（musl/glibc 均 5/5，含 400 进程 `hackbench` 全通）、`iozone`（单/4 进程全通）、`BusyBox`（原生 `busybox_cmd.txt` 55/55 `success`，0 失败）、`libctest`（未修改原版 `libctest_testcode.sh` musl **217/217** 全通；glibc **179/217 零超时**，静态与动态 `socket` 均已通过）、`netperf`（musl/glibc 均 **5/5**）、`iperf`（musl/glibc 均 **6/6** 全通）、`lmbench-musl`（18 项全通）、`UnixBench`（原盘可执行子项全通）及 2025 冻结比赛盘双 libc 比赛 LTP 全量扫描（`a04350a` 基线 `musl` 2,820 项 807 PASS / 441 TCONF、`glibc` 2,840 项 829 PASS / 432 TCONF，5,660 项 0 真实内核 panic；PR #135 使 9 项信号/能力/边界定向用例双 libc 9/9 PASS 合计 +18 PASS，PR #138 使 10 项 `pidfd`/`pagemap`/`MAP_GROWSDOWN` 定向用例双 libc 10/10 PASS 合计 +20 PASS，PR #142 使 13 项命名空间定向用例双 libc 12/13 PASS 合计 +24 PASS，PR #144 使带 `KCONFIG_PATH` 的 `userns02`/`03`/`05`/`07` 双 libc 4/6 PASS 合计 +8 PASS，PR #140 再使 14 项 `inotify*` 定向用例双 libc 9/14 PASS 合计 +18 PASS，PR #139 使 `chroot01..04` 双 libc 4/4 PASS 合计 +8 PASS，PR #143 使 15 项 `pidns*` 定向用例双 libc 7/15 PASS 合计 +14 PASS，PR #154 完成 5,660 项全量复测归档 `musl` 901/2,820·`glibc` 933/2,840 返回 0 且 14 项 `proc01`/`cgroup_core01..03`/`setns01..02`/`pidns13·30·31`/`mq_*` 双 libc 各 14/14 合计 28/28 通过，见 [LTP 回归记录](docs/reference/issue23-ltp.md)）。见 [CORE-001](specs/CORE-001.md) 与 [MM-004](specs/MM-004.md)。
-- **文件系统与 VFS（#22 / #7 / #6 / #95 / #9 / #23 / #24，[PR #74](https://github.com/MindScrath/Focos/pull/74)、[PR #77](https://github.com/MindScrath/Focos/pull/77)、[PR #82](https://github.com/MindScrath/Focos/pull/82)、[PR #85](https://github.com/MindScrath/Focos/pull/85)、[PR #87](https://github.com/MindScrath/Focos/pull/87)、[PR #90](https://github.com/MindScrath/Focos/pull/90)、[PR #93](https://github.com/MindScrath/Focos/pull/93)、[PR #96](https://github.com/MindScrath/Focos/pull/96)、[PR #102](https://github.com/MindScrath/Focos/pull/102)、[PR #104](https://github.com/MindScrath/Focos/pull/104)、[PR #105](https://github.com/MindScrath/Focos/pull/105)、[PR #111](https://github.com/MindScrath/Focos/pull/111)、[PR #112](https://github.com/MindScrath/Focos/pull/112)、[PR #114](https://github.com/MindScrath/Focos/pull/114)、[PR #120](https://github.com/MindScrath/Focos/pull/120)、[PR #121](https://github.com/MindScrath/Focos/pull/121)、[PR #129](https://github.com/MindScrath/Focos/pull/129)、[PR #133](https://github.com/MindScrath/Focos/pull/133)、[PR #138](https://github.com/MindScrath/Focos/pull/138)、[PR #141](https://github.com/MindScrath/Focos/pull/141)、[PR #144](https://github.com/MindScrath/Focos/pull/144)、[PR #140](https://github.com/MindScrath/Focos/pull/140)、[PR #145](https://github.com/MindScrath/Focos/pull/145)、[PR #139](https://github.com/MindScrath/Focos/pull/139)、[PR #154](https://github.com/MindScrath/Focos/pull/154)、[PR #159](https://github.com/MindScrath/Focos/pull/159)）**：已将 VFS 拆分为全局共享后端 `SharedVfsCore` 与任务级引用计数 `MountNamespace`（挂载点以 `(MountId, inode)` 标识、支持跨命名空间 `dirfd` 锚点解析、`chroot(51)` 可选任务根目录视图与 `(unreachable)` 相对根 `getcwd` 且历史 `fd` 跨命名空间销毁存活），接入基于 `rsext4` 的可读写 Ext4 后端（`kernel/src/fs/ext4.rs`，含磁盘 inode 属主持久化更新）、自研 FAT32 核心（`kernel/src/fs/fat32.rs`，含内存态挂载固定属主 `0:0` 与可选 `dmask=`，已在 VisionFive2 真板 SD `p5` 完成 `24,576 B` 写入 → `fsync`/`sync` → 物理断电冷重启 → 冷重置缓存后只读挂载逐字节读回校验）、内嵌 `newc` CPIO 解包器（`kernel/src/fs/cpio.rs`，在根 `tmpfs` 提供真实 `/etc/passwd` 与 `/etc/group` 普通文件）、物理页帧后端 `TmpFs`（`kernel/src/fs/vfs/tmpfs.rs` + `kernel/src/mm/frame.rs`，通过架构无关 `TmpPageStore` 接入 `PhysicalTmpPageStore`，默认 50% RAM 全局上限并预留 2 MiB 物理帧与堆安全水位，支持 `mount(..., "tmpfs", ...)` 及 `size=<N>[k|m|g|t|%]`/`size=0`/`nr_blocks=` 挂载与 `MS_REMOUNT` 动态调配额、单挂载独立 `statfs` 剩余页统计、`MS_RDONLY`/`MS_NOSUID`、内存节点属主更新与退出帧守恒）、目录与单文件 `MS_BIND`（含 `MS_REC`、单挂载视图 `MS_REMOUNT` 切只读前 `sync` 与 `MS_REMOUNT | MS_BIND` 及只读挂载字符设备写入豁免）、统一 `FsCreds` DAC/粘滞目录/`02000` 组继承/`protected_regular=1` 保护、统一 `FdTable`（含 `O_PATH`、`set_mode`/`fchmod*`、`set_owner`/`init_owner`/`fchown*`、非 root 写入与截断清除 `S_ISUID`/`S_ISGID`、`truncate`、`fallocate`（含打洞）、`lseek(SEEK_DATA/SEEK_HOLE)`、`mknodat`、`renameat2(RENAME_NOREPLACE)`、`ENAMETOOLONG`、统一 64 位 `gnu_dev_makedev` 设备号编解码与 `stat`/`statx` `rdev` 输出）、零 `unsafe` 的 VFS `InotifyHub` 事件通知（`kernel/src/fs/vfs/inotify.rs`，覆盖创建/打开/访问/修改/属性变更/关闭/重命名共享 `cookie`/删除与卸载 `IN_UNMOUNT`，含队尾去重、`IN_Q_OVERFLOW`、`IN_ONESHOT`、`IN_EXCL_UNLINK` 与每用户实例/watch 配额）、零 `unsafe` 的 `CgroupFs` 统一层级文件系统（`kernel/src/fs/vfs/cgroupfs.rs`，支持 `mount -t cgroup2`、无内部进程约束、`has_init_cap(CAP_SYS_ADMIN)` 与打开凭据 LCA `cgroup.procs` 委派校验、PID 空间转换、`cgroup.kill`、`cpuset.{cpus,mems}`、`pids`/`memory`/`cpu` 控制文件及 `CLONE_NEWCGROUP` 观察根快照回收）与 `/dev`（含真实 `st_rdev` 的 `null`/`zero`、共享 `TtyConsole` 行规程 `kernel/src/fs/vfs/tty.rs` 的 `tty`/`console`、`/dev/vda`、`/dev/vda2`、`/dev/mmcblk0` 与 `/dev/mmcblk0p1..pN`、`/dev/loop-control` 与 `/dev/loop0..7` 回环块设备及 `LOOP_*`/`BLK*` ioctl 与 `LO_FLAGS_AUTOCLEAR` 卸载自动解绑、`rtc0`/`misc/rtc`、按可信 DTB 随机种子门控暴露的 `urandom`/`random`）、`/proc` 动态视图（`cmdline`、命名空间感知 `mounts`/`self/mounts`、`cgroups`、`meminfo`/`version`/`cpuinfo`、只读 `sys/kernel/{pid_max,ngroups_max,tainted,shmmax,shmall,shmmni}`、`sys/fs/pipe-max-size`、可写 `sys/fs/mqueue/queues_max` 与只读 `sys/fs/inotify/{max_queued_events,max_user_instances,max_user_watches}`、`self` 原生符号链接及 `{self,<pid>}/{stat,status,cgroup,exe,maps,pagemap,uid_map,gid_map,setgroups,ns/{user,uts,ipc,net,pid,mnt},fd,fd/<n>,fdinfo/<n>}` 统一 `ProcFs` + `ProcStateProvider` + `MagicLinkTarget` 视图（仅 `uid_map`/`gid_map`/`setgroups` 与初始空间管理员 `queues_max` 按 `allows_inode_write` 放行，其余保持 `proc ro`））及 `/sys` 块缓存遥测控制伪文件系统（`kernel/src/fs/sysfs.rs`，`/sys/block/<dev>/{stats,cache_blocks,reset}`），支持用户态 `mount`/`umount2`/`sync`。进程系统调用和程序加载器共用这套接口，内核零比赛路径硬编码，由 `make process-smoke` 与 2025 原版 `basic`（musl/glibc 均 32/32）验证。
-- **2025 工具镜像与 QEMU/真板复测（#25，[PR #84](https://github.com/MindScrath/Focos/pull/84)、[PR #101](https://github.com/MindScrath/Focos/pull/101)、[PR #133](https://github.com/MindScrath/Focos/pull/133)、[PR #136](https://github.com/MindScrath/Focos/pull/136)、[PR #161](https://github.com/MindScrath/Focos/pull/161)）**：已通过 `scripts/tool_inventory.py` 清点现场 Alpine 工具镜像，在 QEMU 双盘环境复测串口逐键 `Vim` 保存重开、`GCC` 正反例与两文件 `make` 全量/增量/清理/重建，补齐架构无关串口终端行规程、`termios`/`winsize`/`pgrp` `ioctl` 与 2025 比赛盘 `BusyBox` `tty`/`stty -a`/`vi` 成批串口输入验证，并通过 `scripts/vim_tcp_probe.py` 完成 TCP 串口下 Alpine 工具盘完整 `Vim` 成批输入保存重开、`stty -a` 快照恢复与 `make` 增量构建/清理/重建闭环归档（[工具基线](docs/reference/tools-baseline.md)）。VisionFive2 物理 SD 上已完成同一工具流程，断电后只读校验文本并运行原产物。
+编辑器退出后，终端能否恢复原来的输入模式？修改一个源文件后，构建工具能否准确找到需要重编的目标？我们在 QEMU 和 VisionFive2 物理 SD 卷 `mmcblk0p6` 上运行 Alpine 原版动态链接工具，用同一个两文件工程检查这些行为。
 
-M1 检查点（`basic` 双 libc 32/32 与原 11 组差距表）、**M2 2025 兼容与工具冲刺**（`#95` 合规解耦/语义做实、`#24` 回环网络双 libc `iperf` 6/6·`netperf` 5/5、`#23` 双 libc 运行时与比赛 LTP 5,660 项复测收口 [PR #154](https://github.com/MindScrath/Focos/pull/154) 及 `#25` QEMU 双盘 `Vim`/`GCC`/`make` 工具链闭环）及 **M3 VisionFive2 真板冷启动与存储研究主干**（`#2` 真板冷启动/自有 UART/定时器 [PR #156](https://github.com/MindScrath/Focos/pull/156)、`#4` 内存与真板物理内存交接 [PR #156](https://github.com/MindScrath/Focos/pull/156)、`#3` VF2 `DwMshc` SD 驱动与分区/根卷写保护、`#6` FAT32 物理断电冷重启读回校验及 `#9` 真板 7 轮 AB/BA 与 9 点×7 轮块缓存实验 [PR #159](https://github.com/MindScrath/Focos/pull/159)、`#25` 真板工具与断电读回 [PR #161](https://github.com/MindScrath/Focos/pull/161)）均已收口关闭。当前推进 **M4 冻结与区域赛提交**（`#10`），详见 [路线](docs/roadmap.md) 与 [任务导航](docs/backlog.md)。
+- **交互输入**：`TtyConsole` 在行规程中处理输入、回显和终端模式。调度器每轮排空 UART 的 16 B 先进先出队列，减少连续按键丢失。
+- **编辑与保存**：用 Vim 9.1 编辑、保存、重开并另存文件，逐字节比对文本，同时检查退出前后的 `stty -a` 快照。
+- **编译与链接**：GCC 14.2.0 依次调用 `cc1`、`as` 和 `ld`。真板正确样例运行返回 7，语法错误样例编译返回 1，给出诊断且没有留下目标程序。
+- **增量构建**：GNU Make 4.4.1 在真板全量构建约需 80 秒。跨秒修改 `b.c` 后，只重编该文件并重新链接，约需 44 秒，程序返回值从 9 变为 11。清理后重新构建仍返回 11。
+- **版本管理**：同一份 Alpine 工具根卷在 QEMU 中运行 Git 2.49.1，完成仓库初始化、源码暂存、提交落盘与差异统计输出。
+- **断电复验**：同步退出后同时断开电源和串口供电 5 秒，撤销分区写授权再冷启动。冷重置缓存后先确认写入被拒，再逐字节核对文本，直接执行原产物。
 
-历史镜像的逐组判分方法见[上手指南](docs/getting-started.md)。VisionFive2 真板 Vim、GCC、make 与断电只读读回见 [#25 实测证据](docs/evidence/TOOLS-001-20261220.txt)。
+只读复验时两个程序分别返回 7 和 11。这个步骤排除了启动后重新编译对持久化结果的干扰。
 
-## 第一天怎么做
+### 双平台分层架构、VisionFive2 自有驱动与安全分区写保护
 
-1. 按 [上手指南](docs/getting-started.md) 运行 `make check`，看到 `128M` 与 `1G` 均输出 `PASS: BOOT-001`。
-2. 从 [任务导航](docs/backlog.md) 或 GitHub [Milestones](https://github.com/MindScrath/Focos/milestones) 认领一个当前里程碑（M4）的 Issue。
-3. 按 [AGENTS.md](AGENTS.md) 与 [协作流程](docs/collaboration.md) 直接以“代码 + 简要 PR 说明 + 实测证据”提交 PR。
+QEMU 与 VisionFive2 使用同一种指令集，固件交接的内存布局和存储控制器却不同。尤其在真板上，实验卷与启动分区共用一张卡，错误的分区范围可能让一次普通写入破坏启动文件。
 
-| 想了解什么 | 去哪里 |
+- **平台分工**：`arch` 实现处理器机制，`platform` 解析机器资源并装配设备，`drivers` 操作控制器，硬件抽象层 `hal` 向公共内核提供统一接口。
+- **启动仲裁**：U-Boot 的 `booti` 识别 64 B RISC-V `Image` 头。多个硬件线程（hart）通过 `.data` 中的原子变量竞争启动权，只有胜者初始化公共状态。
+- **内存交接**：从内存中扣除设备树二进制（DTB）自身及各保留区的并集，再按 `DMA32_RAM_LIMIT` 将可分配页帧裁剪到 4 GiB 物理地址以下。
+- **串口收发**：自研 `Uart16550` 透传原始字节，关机前等待发送器空闲位 `TEMT`，避免最后一行日志被截断。
+- **SD 卡写入**：无外部依赖的 `DwMshc` 用轮询式编程输入输出（PIO）搬运 SDHC 数据，`driver_buffer_bytes=0`。发出 `CMD24` 后等待 `DAT0` 解除忙状态，`flush` 再用 `CMD13` 核对卡状态。
+- **写入授权**：安全 Rust 解析 GPT/MBR，校验 GPT 主头与主表的 CRC32，对整表分区成对检查重叠。即使没有备份头签名也要预留备份空间，发现签名时还会校验备份头的 CRC32 与布局。整盘和 `p1..p4` 永久只读，仅显式指定 `focos.sd-rw-part=N` 且 `N >= 5` 才允许向合规的专用分区写入。
+
+即使分区已获授权，`protect_root_device` 仍保护根卷裸设备、同区间别名和父子切片，防止绕过已挂载的文件系统直接改盘。
+
+### 架构无关、零 unsafe 的统一 VFS 与镜像挂载闭环
+
+比赛程序需要在独立目录中运行，工具镜像需要充当根卷，普通文件有时还要作为一块磁盘挂载。VFS 把任务可见的路径和实际保存数据的后端分开，让这几条访问路径共用权限与挂载检查。
+
+- **挂载视图**：`SharedVfsCore` 持有共享后端，任务通过 `MountNamespace` 选择挂载视图。`MS_BIND` 可绑定整个目录或单个文件。
+- **根目录约束**：`chroot` 检查覆盖挂载后的实际根，受限进程无法通过新建用户命名空间绕过根目录限制。
+- **内核对象**：原生 `ProcFs`、`SysFs` 和 `DevFs` 分别提供进程信息、设备统计与设备节点，程序沿普通文件接口访问这些对象。
+- **镜像生命周期**：`/dev/loop0..7` 把普通文件暴露为块设备。`LO_FLAGS_AUTOCLEAR` 先标记待解绑，待引用释放后再完成解绑。
+- **磁盘格式**：`rsext4` 提供可读写 Ext4，承载比赛盘与开发工具镜像。自研 `Fat32Fs` 检查引导参数，处理长短文件名、跨簇读写、簇链回收和同步落盘。
+
+[公共块层](kernel/src/block/)和[文件系统层](kernel/src/fs/)均保持 **0 unsafe、0 `#[cfg(target_arch)]`**。这一统计范围不含底层驱动和第三方库。
+
+### 面向 FAT32 存储研究的公共写穿块缓存与容量消融机制
+
+一次 4 KiB 文件读取除了请求数据，还要沿文件分配表（FAT）查找簇链。为了分辨缓存究竟省掉了哪些请求，我们把 `BlockCache` 放在具体驱动之上，让 `VirtIOBlock` 与 `DwMshc` 使用相同的缓存逻辑。
+
+- **扇区索引**：以 512 B 为单位预分配槽位，用链式哈希查找扇区，槽内的侵入式双向索引维护最近最少使用（LRU）顺序。
+- **失败处理**：读成功后才替换队尾，读失败保留原条目。写穿先提交设备，失败就使旧槽失效，并把错误返回调用者。
+- **对照配置**：同一开关在直通模式 B0（0 块）和定容模式 B1 之间切换。`/sys/block/<dev>/{stats,cache_blocks,reset}` 支持查看控制器提交次数、在线调容和用 `cold` 清空缓存与计数。
+- **热点复用**：VisionFive2 同卡 p5 上交替运行两种配置 7 轮。B1 取 512 块时，热点随机读整轮中位耗时从 5251.685 ms 降至 814.7685 ms，提速 **6.45x**，读提交减少 **93.42%**。
+- **容量阈值**：固定顺序读每次访问 9 个 FAT 扇区和 8 个数据扇区。在 4 到 16 块间实测的 4、8、16 块均发生循环逐出，命中率为 0%。从 16 增至 17 块后，9 个 FAT 扇区得以保留，读提交从 17,408 降至 8,201，减少 **52.89%**。
+
+这个阈值由实验卷的簇链布局和访问顺序决定。继续增大容量时，单遍顺序读没有可复用的数据扇区，随机读却可能再次访问同一块。
+
+### 按需缺页、CoW 与物理页帧后端的用户地址空间
+
+编译器会申请大片地址空间，子进程又可能在创建后很快装入新程序。内核分别记录虚拟地址范围与已经分配的物理页，让内存消耗随实际访问增长。
+
+- **基本映射**：`buddy_system_allocator` 管理 32 MiB 静态堆，物理页帧以 O(1) 时间分配。Sv39 使用 2 MiB 大页恒等映射 RAM，用户拷贝在校验地址和权限后通过 `sstatus.SUM` 控制访问。
+- **按需分配**：`BTreeMap<VirtPageNum, Page>` 稀疏索引记录私有匿名 `mmap` 已分配的页。缺页时分配新帧，`fork` 后的私有页在写入时复制（CoW）。
+- **栈与程序装载**：用户栈按需扩展，私有匿名 `MAP_GROWSDOWN` 保留 256 页 `stack_guard_gap`。ELF 按段流式装载，`DT_TEXTREL` 重定位时切换写与执行权限，避免同时可写可执行（W^X）。
+- **回收与观测**：`mremap` 缩区和 `MADV_DONTNEED` 释放物理帧，`mincore` 与 `/proc/<pid>/pagemap` 显示驻留情况。`mlock*` 按虚拟内存区域记账，锁页量可查 `VmLck`。
+- **资源限制**：内核强制执行 10 项 `RLIMIT_*`，通过堆余量检查和队列 `try_reserve` 提前发现内存不足，让调用者收到分配错误。
+
+`/tmp` 和 `/dev/shm` 经 `TmpPageStore` 使用 `PhysicalTmpPageStore` 提供的物理帧。测试组退出后核对分配与归还数量，可以发现临时文件残留造成的页帧泄漏。
+
+### 实时抢占调度、六类命名空间与 cgroup v2 资源隔离
+
+多组测例连续运行时，前一组遗留的后台进程可能抢占 CPU，残留挂载也会改变下一组看到的目录。FocOS 由内核提供调度、权限和资源控制，用户态负责为每组程序准备环境并在结束时回收。
+
+- **单核调度**：实时任务按优先级抢占，同级 `SCHED_FIFO` 按到达顺序执行，`SCHED_RR` 每 10 ms 轮转。运行中的任务主动降级时按 POSIX 规则进入新同级队首，普通任务按 40 级 nice 权重做赤字轮转。
+- **命名空间**：`mnt`、`uts`、`ipc`、`net` 分隔挂载、主机名、进程间通信和网络，`pid`、`user` 各支持 32 层树状嵌套。`/proc/*/ns/*` 提供句柄，`setns` 可切换其中五类。
+- **控制组**：`CgroupFs` 在 cgroup v2 统一层级中提供 `pids`、`memory`、`cpu` 和单核 `cpuset`，支持 `cgroup.kill` 终止子树，并回收 `CLONE_NEWCGROUP` 创建的观察根快照。
+- **身份与访问**：进程凭据包含补充组，`execve` 按 SUID/SGID 和挂载限制转换身份。VFS 统一执行自主访问控制（DAC）、粘滞目录及 `protected_regular=1` 检查。
+- **组间清理**：静态 `#![no_std]` 程序 `/sbin/init` 与 `/sbin/runner` 为各组装配独立挂载视图，结束后清理后台任务并回收挂载。
+
+组间检查要求残留后台进程数与页帧差额均为零。具体比赛目录由用户态选择，内核无需识别测试组名。
+
+### 事件驱动 I/O、IPC 与多命名空间回环网络栈
+
+一个程序可能同时等待管道数据、定时器和网络响应。将多种事件接入文件描述符后，程序可以统一等待就绪，再按各对象的语义读取数据或处理通知。
+
+- **就绪通知**：`epoll` 支持电平触发（LT）、边沿触发（ET）、单次通知（oneshot）和嵌套唤醒。`eventfd2`、`timerfd_*`、`signalfd4` 分别接入计数事件、定时器和信号，`InotifyHub` 分发文件变化。
+- **管道传输**：`pipe2(O_DIRECT)` 保留包边界，`O_ASYNC` 提供异步通知，`F_SETPIPE_SZ` 调整容量，`splice`、`tee` 和 `vmsplice` 支持管道间及用户缓冲区数据传递。
+- **进程间通信（IPC）**：System V 的 `msg*`、`sem*` 和 `shm*` 共用 `IpcPerm` 权限检查，`SEM_UNDO` 在任务退出时撤销相应信号量操作。POSIX `mqueue` 按优先级传递消息。
+- **回环网络**：`smoltcp 0.14.0` 为各网络命名空间提供 IPv4/IPv6 TCP/UDP 回环。同端口 UDP 按源、目的地址与端口四元组匹配，`SO_REUSEPORT` 通过流哈希把并行流分给不同接收端。
+
+这些路径支撑本机客户端与服务端并发运行。`iperf` 和 `netperf` 的结果只覆盖回环通信。
+
+### 同二进制参考 Linux 差分契约与可复现验证基础设施
+
+外层脚本退出 0，内部命令仍可能失败。为了识别只返回成功却没有产生预期效果的实现，我们把可观察行为写成契约，逐项检查返回值、执行顺序和副作用。
+
+- **固定输入**：每组将同一个静态 ELF 分别交给 FocOS 和参考 RISC-V Linux `6.18.63-0-lts`，避免两次构建引入程序差异。
+- **逐项对照**：日志、调度、挂载命名空间、凭据与权限、锁页与资源限额五组历史差分共 **251/251** 一致。
+- **独立核验**：临时 Ext4 卷卸载后由宿主检查文件系统一致性，读回映射写入的字节与时间戳。源码审阅另查内核是否针对测例路径硬编码。
+- **持续回归**：`make check` 覆盖格式、静态检查、132 项宿主 Rust 单测、98 项 Python 单测和 QEMU 回归。`make vf2-smoke` 用双核 QEMU 检查真板构建的启动仲裁与跨实例读回。
+
+参考 Linux 差分需要额外提供内核镜像。默认回归只跑 FocOS，差分结果也只说明这些契约覆盖的行为一致。
+
+## 完成情况
+
+### 用户态程序与工作负载
+
+- **Alpine 工具链**：QEMU 和 VisionFive2 均完成 `vim` 编辑重开、`gcc` 正反例和 `make` 全量、增量、清理与重建；QEMU 另实测通过系统内 `git` 2.49.1 建仓、提交与统计日志。
+- **BusyBox 与 shell**：双 libc 均核对了管道输出，原生命令各 55/55 success。官方判分各 54/55，固定键 `kill 10` 与原盘 `kill $!` 有差异。
+- **双 libc 测例**：`basic` 各 32/32、`lua` 各 9/9、`libcbench` 各 27/27、`cyclictest` 各 5/5（含 400 进程 `hackbench`）、`iozone` 各 20/20、`iperf` 各 6/6、`netperf` 各 5/5。
+- **运行库与微基准**：`libctest-musl` 217/217，`libctest-glibc` 179/217、零超时。`lmbench-musl` 跑通 18 项，不能折算为判分器的 36 个指标。
+- **UnixBench**：两套原盘各取得 24/27 项正向指标。另在临时环境补同源 `sort.src` 和脚本执行权限后各 27/27。
+- **比赛冻结版 Linux 测试项目（LTP）**：扫描 5,660 个文件，musl 901/2,820、glibc 933/2,840 返回 0。无唤醒源和 init 非零退出单列，其他内核 panic 为 0。文件退出码只能用于定位问题。
+
+### 内核能力
+
+- **系统调用**：分发表覆盖 218 个 Linux syscall 入口，处理信号帧并校验 `#[repr(C)]` 用户接口布局。入口数不代表完整兼容的调用数。
+- **体系结构与真板平台**：RISC-V 64-bit 共用陷入、页表和时钟路径，支持 QEMU `virt` 与 VisionFive2。
+- **内存管理**：支持按需缺页、写时复制、文件映射、锁页记账及物理帧回收。
+- **任务、调度与容器化隔离**：支持进程、用户线程、`futex`、实时抢占、六类命名空间和 cgroup v2。
+- **IPC、终端与事件通知**：提供 System V IPC、POSIX 消息队列、串口行规程、信号、管道和事件等待。
+- **文件系统与公共块缓存**：统一挂载 Ext4、FAT32、内存文件系统与回环镜像，支持写穿缓存在线调容。
+- **设备驱动与回环网络**：接入 VirtIO 块设备、UART 和 SDHC 控制器，支持独立网络命名空间内的双栈回环。
+
+### 已知边界与全国赛规划
+
+- [区域赛验收](docs/design-report.md#3-region-001-验收总表)尚未全套通过。`libctest-glibc` 剩余 38 项，`lmbench-glibc` 未完成全组复验，两套 LTP 均有非零退出和超时。真板未跑完整 12 组。
+- [CORE-001](specs/CORE-001.md) 尚未支持 `SIGEV_THREAD`、用户命名空间或 pidfd 的 `setns`、多核对称处理（SMP）、多核 `cpuset` 和物理网卡等能力。
+- 真板 p3 是 FAT16，挂载返回 `EINVAL`，该次 `sdcheck` 未通过。缺少实时时钟（RTC）初值时，文件时间采用单调时基，热复位后 `make` 可能报告时间戳超前，同秒修改也有漏编风险。
+- LoongArch64、星云 2K1000LA、当届新增兼容测试与复杂负载，以及真实按需读盘的分层可导航小世界图（HNSW）检索留待[全国赛 N1](docs/roadmap.md)。
+
+## 成果展示
+
+### 系统结构
+
+从上往下看，双运行库程序、兼容评测集与系统内原生工具链通过同一层 Linux 系统调用分发边界进入五列并行的 `Rust no_std` 公共内核核心（任务调度与容器隔离、虚拟内存管理、零 `unsafe` 文件系统与块缓存、终端与设备驱动层、事件通信与网络栈），再经统一硬件抽象层对接 RISC-V 64 双平台（QEMU `virt` 与 StarFive VisionFive2 真板）及全国赛 LoongArch 64 扩展规划。
+
+<p align="center"><img src="./docs/figures/architecture.svg" alt="FocOS 系统分层架构" width="880"></p>
+
+### VisionFive2 真板冷启动与物理断电持久化
+
+以下两幅终端画面渲染自 8 GiB StarFive VisionFive2（JH7110）真实 UART0（`115200 8N1`）归档会话（已隐去 EEPROM 序列号与网卡 MAC）。左图展示 U-Boot `booti` 交接、`DMA32` 内存裁剪、定时中断抢占与自有 `Uart16550` 串口交互回显；右图展示在物理 SD `mmcblk0p6` 上完成编译构建后，同时断开电源与串口供电 5 秒、撤除写授权冷启动并执行块缓存 `cold` 重置，在只读保护生效的前提下直接运行断电前编译产物（分别返回 `7` 与 `11`）。
+
+| VisionFive2 8 GiB 冷启动、抢占与串口回显 | 物理 SD 断电 5 秒后冷重置只读复验 |
 | --- | --- |
-| 分层与平台扩展 | [架构与职责](docs/architecture.md) · [平台推进顺序](docs/roadmap.md#多平台怎样推进) |
-| 测试版本和通过标准 | [功能验证](docs/verification.md) |
-| 缓存实验与图表 | [性能实验](docs/benchmarks.md) |
-| 赛规、来源与 AI 记录 | [来源](docs/references.md) · [AI 使用](docs/ai-usage.md) |
+| <img src="./docs/figures/runs/run-vf2-boot.png" alt="VisionFive2 真板冷启动与抢占回显" width="100%"> | <img src="./docs/figures/runs/run-vf2-persist.png" alt="VisionFive2 物理 SD 断电只读复验" width="100%"> |
 
-## 仓库结构
+### 基础用户态、BusyBox Shell 与比赛测例运行
 
-代码看 `kernel/`，规格看 `specs/`，操作入口看 `docs/`，按模块职责组织如下（仅维护顶级模块概览）：
+在 QEMU RISC-V `virt` 环境中，FocOS 启动后可进入交互式 BusyBox `sh`，统一挂载并访问 Ext4 根文件系统、`/proc`、`/dev`、`/sys/block/vda` 与 `tmpfs`，并在独立挂载命名空间内连续执行 2025 比赛基础系统调用测例组。
+
+| BusyBox sh 交互与虚拟文件系统 | 2025 比赛基础系统调用测例运行 |
+| --- | --- |
+| <img src="./docs/figures/runs/run-shell-vfs.png" alt="FocOS BusyBox sh 交互与虚拟文件系统" width="100%"> | <img src="./docs/figures/runs/run-basic-suite.png" alt="FocOS 运行 2025 基础系统调用测例" width="100%"> |
+
+### 系统内交互编辑与 C 编译构建能力
+
+依托 `TtyConsole` 行规程、按需缺页、写时复制与文件型私有映射，FocOS 可在系统内部直接运行全屏交互式 Vim 9.1 编辑 C 源码，并由 GCC 14.2.0 与 GNU Make 4.4.1 完成多文件工程全量编译、单文件修改后的增量重编链接及清理重建闭环。
+
+| Vim 9.1 全屏交互编辑 C 源码 | GCC 14.2 编译与 Make 4.4 增量构建 |
+| --- | --- |
+| <img src="./docs/figures/runs/run-vim-edit.png" alt="FocOS 系统内 Vim 9.1 全屏交互编辑 C 源码" width="100%"> | <img src="./docs/figures/runs/run-gcc-make.png" alt="FocOS 系统内 GCC 编译与 Make 增量构建" width="100%"> |
+
+### 系统内版本管理与脚本解释器
+
+除编辑与编译链路外，FocOS 还能在系统内部运行 Git 2.49.1 完成本地仓库初始化、C 源码暂存、提交落盘与彩色统计日志输出，并完整运行官方比赛盘的 Lua 脚本与浮点/文件 I/O 测例组（9/9 通过）。
+
+| 系统内 Git 2.49 建仓提交与统计日志 | Lua 脚本解释器与文件/浮点测例运行 |
+| --- | --- |
+| <img src="./docs/figures/runs/run-git-vcs.png" alt="FocOS 系统内运行 Git 2.49 建仓与提交" width="100%"> | <img src="./docs/figures/runs/run-lua-suite.png" alt="FocOS 运行 Lua 脚本测例组" width="100%"> |
+
+### VisionFive2 真板与 QEMU FAT32 块缓存实验图表
+
+两平台均以本机直通模式为基线。热点随机读在物理 SD 上的整轮中位耗时改善 6.45x，在 VirtIO 上的单请求中位延迟改善 2.53x。两者统计量不同，具体版本、内存预算与离散程度见[性能实验](docs/benchmarks.md)。
+
+| VisionFive2 物理 SD · 直通与写穿 | VisionFive2 物理 SD · 容量曲线 |
+| --- | --- |
+| ![SD 对照](./docs/figures/fat32-cache-visionfive2-comparison.svg) | ![SD 容量](./docs/figures/fat32-cache-visionfive2-capacity-curve.svg) |
+
+| QEMU VirtIO · 直通与写穿 | QEMU VirtIO · 容量曲线 |
+| --- | --- |
+| ![VirtIO 对照](./docs/figures/fat32-cache-qemu-comparison.svg) | ![VirtIO 容量](./docs/figures/fat32-cache-qemu-capacity-curve.svg) |
+
+### 核心实测证据索引
+
+| 环境与操作 | 核对结果 | 仓库记录 |
+| --- | --- | --- |
+| VisionFive2 冷启动 | 内存交接、时钟抢占与自有 UART 回显 | [启动串口](docs/evidence/BOARD-001-20261218.txt) |
+| SD 写保护与 FAT32 | 整盘与 p3 拒写，p5 同步后断电，24,576 B 逐字节读回 | [存储记录](docs/evidence/IO-FS-001-20261218.txt) |
+| 物理 SD 工具链 | Vim、GCC、Make 完成编辑构建，断电只读复验返回 7、11 | [工具记录](docs/evidence/TOOLS-001-20261220.txt) |
+| FAT32 七轮对照 | 交替运行直通与写穿，另测 9 个容量点 | [真板](docs/data/fat32-cache-visionfive2/results.json) · [QEMU](docs/data/fat32-cache-qemu/results.json) |
+| QEMU 2025 冻结盘 | 双 libc 原 11 组逐项结果与 LTP 扫描缺口 | [验收表](docs/design-report.md#3-region-001-验收总表) · [LTP](docs/reference/issue23-ltp.md) |
+| 参考 Linux 差分 | 五组 251/251 一致 | [版本与分组](docs/design-report.md#31-自动化回归与参考-linux-差分) · [契约](specs/CORE-001.md) |
+
+## 项目结构
 
 ```text
 Focos/
-├── README.md                          # 项目首页与模块导航
-├── LICENSE / LICENSE-CC-BY-SA-4.0     # 源码 Apache-2.0 与文档 CC-BY-SA 4.0 许可
-├── AGENTS.md                          # 冲刺期开发、依赖复用与协作约定
-├── Makefile                           # 构建、检查、QEMU 冒烟与官方测试入口
-├── Cargo.toml / Cargo.lock            # Rust 工作区与依赖锁定
-├── rust-toolchain.toml                # 固定 Rust 版本、组件与目标
-├── kernel/                            # Rust no_std 内核
-│   ├── Cargo.toml / build.rs          # 内核构建与平台配置
-│   └── src/                           # arch / platform / drivers / mm / block / fs / hal / sched / net（回环）/ process（用户进程、管道与 I/O 等待）
-├── user/                              # 静态用户态入口 init、runner、fatbench、boardcheck、sdcheck 与共用 Linux ABI
-├── scripts/                           # 官方测试入口（official_test.py）、LTP 扫描（ltp_scan.py）、FAT32 缓存实验/绘图与 QEMU 冒烟脚本
-├── specs/                             # 用户进程 CORE-001、测试入口 TEST-001 与区域赛范围 REGION-001 等
-├── tests/                             # 往届测例清单、固定来源与用户态验收程序（含 ELF 测试解释器）
-└── docs/                              # 上手指南、架构设计、路线、实验与参考资料
+├── 区域赛文档.pdf                 面向赛事评审的完整系统设计文档（PDF）
+├── Makefile                       构建、检查与 QEMU 验证入口
+├── Cargo.toml / Cargo.lock        Rust 工作区与依赖版本
+├── rust-toolchain.toml            工具链与编译目标
+├── kernel/
+│   └── src/
+│       ├── arch/                  RISC-V 陷入、上下文与页表
+│       ├── platform/              QEMU 与 VisionFive2 启动、资源装配
+│       ├── drivers/               VirtIO、UART 与 SD 控制器
+│       ├── mm/                    堆、页帧与地址空间
+│       ├── process/               任务、系统调用与隔离
+│       ├── block/                 分区、块缓存与统计
+│       ├── fs/                    VFS、磁盘文件系统与终端
+│       ├── sched.rs               调度与抢占
+│       ├── net.rs                 回环网络
+│       ├── hal.rs                 硬件抽象接口
+│       └── klog.rs                内核日志
+├── user/                          静态用户态工具与共用 ABI
+├── scripts/                       镜像测试、差分、实验采集与绘图
+├── specs/                         行为规格与区域赛验收范围
+├── tests/                         测例清单、来源与用户态验收程序
+└── docs/                          设计、实验、矢量图表、运行截图与实测证据
 ```
 
-固定约定：Rust 内核；FAT32 基础与缓存研究；硬件差异按架构、板级、驱动分层，通过统一接口提供给公共内核；公有 upstream + 成员 fork + PR；保持 `main` 可构建。源码采用 [Apache-2.0](LICENSE) 开源许可，文档与规格采用 [CC-BY-SA 4.0](LICENSE-CC-BY-SA-4.0) 许可。GitHub 不能替代赛方 GitLab 提交；个人资料与凭据不入库。
+完整的环境准备、QEMU/真板构建命令与测例复现流程见 [docs/getting-started.md](docs/getting-started.md)。
+
+## 开源许可、参考与引用
+
+源码采用 [Apache-2.0](LICENSE) 开源许可，文档与规格采用 [CC-BY-SA 4.0](LICENSE-CC-BY-SA-4.0) 许可。
+
+- **核心依赖**：`rsext4`、`smoltcp` 和 `virtio-drivers` 分别提供 Ext4、回环协议栈与虚拟块设备支持。`buddy_system_allocator`、`fdt` 和 `elf` 用于堆管理、设备树与程序解析。
+- **设计与接口**：多平台职责划分参考 KernelX，用户态接口对照 Linux UAPI 头文件，比赛测例来源包括 `oscomp/testsuits-for-oskernel`。
+
+版本、授权与贡献范围见[完整来源与许可证说明](docs/references.md)和 [AI 辅助与人工复核记录](docs/ai-usage.md)。比赛交付以赛方指定 GitLab 仓库为准。

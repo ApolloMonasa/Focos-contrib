@@ -24,10 +24,10 @@
 | Trap、进程、Syscall、驱动、Ext4/VFS、用户态兼容 | QEMU 实测与官方测试入口（`scripts/official_test.py`） |
 | 真板驱动、持久化与块缓存实验 | VisionFive2 板上冷启动实测与配对原始数据 |
 
-- 当前 CI 门禁（`bootstrap`）执行 `make check`：格式、`clippy -D warnings`、Rust/Python 单测、RISC-V 构建及 QEMU `128M`/`1G` 双配置启动冒烟。
+- 当前 CI 门禁（`bootstrap`）执行 `make check` 与 `make vf2-smoke`：覆盖格式、`clippy -D warnings`、Rust/Python 单测、RISC-V 双平台构建及 QEMU `128M`/`1G`/双核真板镜像启动与持久化冒烟。
 - `main` 分支保留 `bootstrap` 必过检查，并已将 `enforce_admins` 设为 `false`，常规自验通过的 PR 可由管理员快速合入，不因多人排队审批阻塞主干；所有最终交付仍由团队成员人工复核负责。
 
 ## 性能回归与提交边界
 
 - 性能结论必须保留提交 SHA、设备/镜像、命令与 7 轮配对原始数据；写回计时含同步，失败脏块不得丢弃。
-- 个人资料、凭据与本地 `devdoc/` 严禁入库；重要 AI 辅助改动在 [ai-usage.md](ai-usage.md) 记录。
+- 个人资料、凭据与本地研究目录严禁入库；重要 AI 辅助改动在 [ai-usage.md](ai-usage.md) 记录。

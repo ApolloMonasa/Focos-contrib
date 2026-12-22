@@ -1,0 +1,176 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="940" viewBox="0 0 1400 940" role="img" aria-labelledby="arch-title arch-desc">
+  <title id="arch-title">FocOS 系统分层架构</title>
+  <desc id="arch-desc">从用户态工作负载经 Linux 系统调用层进入五列并行的 Rust no_std 公共内核核心，再通过统一硬件抽象层连接 RISC-V 64 双平台（QEMU virt 与 StarFive VisionFive2 真板）以及全国赛 N1 规划的 LoongArch 64 扩展。</desc>
+  <defs>
+    <marker id="arrow-solid" markerWidth="9" markerHeight="9" refX="7.4" refY="4.5" orient="auto" markerUnits="strokeWidth">
+      <path d="M1.2,1.2 L7.6,4.5 L1.2,7.8" fill="none" stroke="#1e293b" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arrow-plan" markerWidth="9" markerHeight="9" refX="7.4" refY="4.5" orient="auto" markerUnits="strokeWidth">
+      <path d="M1.2,1.2 L7.6,4.5 L1.2,7.8" fill="none" stroke="#92400e" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <style>
+      text { font-family: 'Noto Sans CJK SC', 'Source Han Sans SC', 'PingFang SC', 'Microsoft YaHei', 'Helvetica Neue', Arial, sans-serif; }
+      .box { stroke: #1e293b; stroke-width: 1.65; }
+      .subbox { stroke: #334155; stroke-width: 1.2; }
+      .plan-box { stroke: #b45309; stroke-width: 1.6; stroke-dasharray: 7 5; }
+      .boundary { stroke: #475569; stroke-width: 1.45; stroke-dasharray: 7 6; }
+      .arrow { stroke: #1e293b; stroke-width: 1.75; fill: none; marker-end: url(#arrow-solid); }
+      .arrow-plan { stroke: #92400e; stroke-width: 1.65; stroke-dasharray: 5 4; fill: none; marker-end: url(#arrow-plan); }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="1400" height="940" fill="#ffffff"/>
+  <rect x="18" y="14" width="1364" height="912" rx="14" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="186" y="48" font-size="21" font-weight="700" fill="#0f172a" text-anchor="start">FocOS 系统分层架构</text>
+  <text x="398" y="47" font-size="13.5" font-weight="500" fill="#64748b" text-anchor="start">Monolithic Rust no_std Kernel Architecture</text>
+  <rect class="box" x="836" y="33" width="16" height="12" rx="3" fill="#f8fafc"/>
+  <text x="859" y="43.5" font-size="12" font-weight="500" fill="#334155" text-anchor="start">区域赛已实现并实测</text>
+  <rect class="plan-box" x="992" y="33" width="16" height="12" rx="3" fill="#fef3c7"/>
+  <text x="1015" y="43.5" font-size="12" font-weight="500" fill="#78350f" text-anchor="start">全国赛 N1 跨架构规划</text>
+  <line class="boundary" x1="1164" y1="39" x2="1188" y2="39"/>
+  <text x="1195" y="43.5" font-size="12" font-weight="500" fill="#334155" text-anchor="start">特权级与平台装配边界</text>
+  <text x="164" y="110" font-size="15.5" font-weight="700" fill="#1e293b" text-anchor="end">用户态空间</text>
+  <text x="164" y="128" font-size="11.5" font-weight="500" fill="#64748b" text-anchor="end">User Space</text>
+  <text x="164" y="216" font-size="15.5" font-weight="700" fill="#1e293b" text-anchor="end">系统调用层</text>
+  <text x="164" y="234" font-size="11.5" font-weight="500" fill="#64748b" text-anchor="end">Syscall &amp; ABI</text>
+  <text x="164" y="444" font-size="15.5" font-weight="700" fill="#1e293b" text-anchor="end">公共内核层</text>
+  <text x="164" y="462" font-size="11.5" font-weight="500" fill="#64748b" text-anchor="end">Shared Kernel Core</text>
+  <text x="164" y="680" font-size="15.5" font-weight="700" fill="#1e293b" text-anchor="end">硬件抽象层</text>
+  <text x="164" y="698" font-size="11.5" font-weight="500" fill="#64748b" text-anchor="end">Unified HAL</text>
+  <text x="164" y="778" font-size="15.5" font-weight="700" fill="#1e293b" text-anchor="end">体系结构层</text>
+  <text x="164" y="796" font-size="11.5" font-weight="500" fill="#64748b" text-anchor="end">ISA &amp; Firmware</text>
+  <text x="164" y="866" font-size="15.5" font-weight="700" fill="#1e293b" text-anchor="end">板级与硬件</text>
+  <text x="164" y="884" font-size="11.5" font-weight="500" fill="#64748b" text-anchor="end">Platforms &amp; SoCs</text>
+  <rect class="box" x="186" y="76" width="280" height="66" rx="9" fill="#f8fafc"/>
+  <text x="326" y="103" font-size="14.5" font-weight="700" fill="#0f172a" text-anchor="middle">双运行库用户程序</text>
+  <text x="326" y="126" font-size="12" font-weight="400" fill="#475569" text-anchor="middle">musl / glibc · BusyBox 工具集</text>
+  <rect class="box" x="482" y="76" width="280" height="66" rx="9" fill="#f8fafc"/>
+  <text x="622" y="103" font-size="14.5" font-weight="700" fill="#0f172a" text-anchor="middle">兼容性与性能基准集</text>
+  <text x="622" y="126" font-size="12" font-weight="400" fill="#475569" text-anchor="middle">系统调用 · 实时性 · 文件与网络测例</text>
+  <rect class="box" x="778" y="76" width="280" height="66" rx="9" fill="#f0f9ff"/>
+  <text x="918" y="103" font-size="14.5" font-weight="700" fill="#0f172a" text-anchor="middle">系统内原生开发工具链</text>
+  <text x="918" y="126" font-size="12" font-weight="400" fill="#475569" text-anchor="middle">Vim 编辑 · GCC 编译 · Make · Git</text>
+  <rect class="box" x="1074" y="76" width="280" height="66" rx="9" fill="#f8fafc"/>
+  <text x="1214" y="103" font-size="14.5" font-weight="700" fill="#0f172a" text-anchor="middle">隔离运行器与存储探针</text>
+  <text x="1214" y="126" font-size="12" font-weight="400" fill="#475569" text-anchor="middle">命名空间清理 · 缓存与断电校验</text>
+  <line class="boundary" x1="186" y1="167" x2="1354" y2="167"/>
+  <rect x="646" y="154" width="248" height="25" rx="6" fill="#ffffff" stroke="#94a3b8" stroke-width="1.1"/>
+  <text x="770" y="171" font-size="12" font-weight="600" fill="#334155" text-anchor="middle">U / S 特权级陷入与 ABI 边界</text>
+  <path class="arrow" d="M326 142 L326 191"/>
+  <path class="arrow" d="M622 142 L622 191"/>
+  <path class="arrow" d="M918 142 L918 191"/>
+  <path class="arrow" d="M1214 142 L1214 191"/>
+  <rect class="box" x="186" y="192" width="1168" height="54" rx="10" fill="#eaeff5"/>
+  <text x="770" y="215" font-size="15.5" font-weight="700" fill="#0f172a" text-anchor="middle">Linux 系统调用与陷入分发层</text>
+  <text x="770" y="235" font-size="12.5" font-weight="400" fill="#334155" text-anchor="middle">218 个系统调用分发入口   ·   用户地址权限校验与受控拷贝   ·   POSIX 信号栈帧构造与上下文恢复</text>
+  <path class="arrow" d="M770 246 L770 275"/>
+  <rect class="box" x="186" y="276" width="1168" height="350" rx="14" fill="#fbfcfe"/>
+  <text x="770" y="302" font-size="16" font-weight="700" fill="#0f172a" text-anchor="middle">FocOS 公共内核核心（Rust no_std  ·  平台无关策略与安全抽象）</text>
+  <rect class="box" x="204" y="316" width="212" height="294" rx="11" fill="#fff1f2"/>
+  <text x="310" y="341" font-size="15" font-weight="700" fill="#0f172a" text-anchor="middle">任务调度与容器隔离</text>
+  <text x="310" y="358" font-size="11" font-weight="600" fill="#475569" text-anchor="middle">Task, Sched &amp; Containers</text>
+  <line x1="216" y1="368" x2="404" y2="368" stroke="#cbd5e1" stroke-width="1"/>
+  <rect class="subbox" x="215" y="378" width="190" height="35" rx="6" fill="#ffffff"/>
+  <text x="310" y="400.5" font-size="12.8" font-weight="600" fill="#0f172a" text-anchor="middle">进程 / 线程 / Futex</text>
+  <rect class="subbox" x="215" y="423" width="190" height="35" rx="6" fill="#ffffff"/>
+  <text x="310" y="445.5" font-size="12.8" font-weight="600" fill="#0f172a" text-anchor="middle">实时抢占 (FIFO / RR)</text>
+  <rect class="subbox" x="215" y="468" width="190" height="35" rx="6" fill="#ffffff"/>
+  <text x="310" y="490.5" font-size="12.8" font-weight="600" fill="#0f172a" text-anchor="middle">Nice 权重赤字轮转</text>
+  <rect class="subbox" x="215" y="513" width="190" height="35" rx="6" fill="#ffffff"/>
+  <text x="310" y="535.5" font-size="12.8" font-weight="600" fill="#0f172a" text-anchor="middle">六类命名空间隔离树</text>
+  <rect class="subbox" x="215" y="558" width="190" height="35" rx="6" fill="#ffffff"/>
+  <text x="310" y="580.5" font-size="12.8" font-weight="600" fill="#0f172a" text-anchor="middle">cgroup v2 资源控制器</text>
+  <rect class="box" x="434" y="316" width="212" height="294" rx="11" fill="#fff7ed"/>
+  <text x="540" y="341" font-size="15" font-weight="700" fill="#0f172a" text-anchor="middle">虚拟内存管理</text>
+  <text x="540" y="358" font-size="11" font-weight="600" fill="#475569" text-anchor="middle">Virtual Memory Manager</text>
+  <line x1="446" y1="368" x2="634" y2="368" stroke="#cbd5e1" stroke-width="1"/>
+  <rect class="subbox" x="445" y="378" width="190" height="35" rx="6" fill="#ffffff"/>
+  <text x="540" y="400.5" font-size="12.8" font-weight="600" fill="#0f172a" text-anchor="middle">伙伴堆与 O(1) 页帧分配</text>
+  <rect class="subbox" x="445" y="423" width="190" height="35" rx="6" fill="#ffffff"/>
+  <text x="540" y="445.5" font-size="12.8" font-weight="600" fill="#0f172a" text-anchor="middle">Sv39 大页与地址空间</text>
+  <rect class="subbox" x="445" y="468" width="190" height="35" rx="6" fill="#ffffff"/>
+  <text x="540" y="490.5" font-size="12.8" font-weight="600" fill="#0f172a" text-anchor="middle">按需缺页与写时复制</text>
+  <rect class="subbox" x="445" y="513" width="190" height="35" rx="6" fill="#ffffff"/>
+  <text x="540" y="535.5" font-size="12.8" font-weight="600" fill="#0f172a" text-anchor="middle">文件映射与锁页记账</text>
+  <rect class="subbox" x="445" y="558" width="190" height="35" rx="6" fill="#ffffff"/>
+  <text x="540" y="580.5" font-size="12.8" font-weight="600" fill="#0f172a" text-anchor="middle">十项 RLIMIT 资源限额</text>
+  <rect class="box" x="664" y="316" width="212" height="294" rx="11" fill="#fefce8"/>
+  <text x="770" y="341" font-size="15" font-weight="700" fill="#0f172a" text-anchor="middle">文件系统与块缓存</text>
+  <text x="770" y="358" font-size="11" font-weight="600" fill="#475569" text-anchor="middle">0 unsafe Storage Stack</text>
+  <line x1="676" y1="368" x2="864" y2="368" stroke="#cbd5e1" stroke-width="1"/>
+  <rect class="subbox" x="675" y="378" width="190" height="35" rx="6" fill="#ffffff"/>
+  <text x="770" y="400.5" font-size="12.8" font-weight="600" fill="#0f172a" text-anchor="middle">统一 VFS 与挂载视图</text>
+  <rect class="subbox" x="675" y="423" width="91" height="35" rx="6" fill="#ffffff"/>
+  <text x="720.5" y="445.5" font-size="12.2" font-weight="600" fill="#0f172a" text-anchor="middle">可读写 Ext4</text>
+  <rect class="subbox" x="774" y="423" width="91" height="35" rx="6" fill="#ffffff"/>
+  <text x="819.5" y="445.5" font-size="12.2" font-weight="600" fill="#0f172a" text-anchor="middle">自研 FAT32</text>
+  <rect class="subbox" x="675" y="468" width="91" height="35" rx="6" fill="#ffffff"/>
+  <text x="720.5" y="490.5" font-size="12.2" font-weight="600" fill="#0f172a" text-anchor="middle">Tmp / DevFs</text>
+  <rect class="subbox" x="774" y="468" width="91" height="35" rx="6" fill="#ffffff"/>
+  <text x="819.5" y="490.5" font-size="12.2" font-weight="600" fill="#0f172a" text-anchor="middle">Proc / SysFs</text>
+  <rect class="subbox" x="675" y="513" width="190" height="35" rx="6" fill="#ffffff"/>
+  <text x="770" y="535.5" font-size="12.8" font-weight="600" fill="#0f172a" text-anchor="middle">回环块设备与文件事件</text>
+  <rect class="subbox" x="675" y="558" width="190" height="35" rx="6" fill="#ffffff"/>
+  <text x="770" y="580.5" font-size="12.8" font-weight="600" fill="#0f172a" text-anchor="middle">写穿 LRU 公共块缓存</text>
+  <rect class="box" x="894" y="316" width="212" height="294" rx="11" fill="#ecfdf5"/>
+  <text x="1000" y="341" font-size="15" font-weight="700" fill="#0f172a" text-anchor="middle">终端与设备驱动层</text>
+  <text x="1000" y="358" font-size="11" font-weight="600" fill="#475569" text-anchor="middle">Drivers &amp; Media Safety</text>
+  <line x1="906" y1="368" x2="1094" y2="368" stroke="#cbd5e1" stroke-width="1"/>
+  <rect class="subbox" x="905" y="378" width="190" height="35" rx="6" fill="#ffffff"/>
+  <text x="1000" y="400.5" font-size="12.8" font-weight="600" fill="#0f172a" text-anchor="middle">TTY 行规程与会话控制</text>
+  <rect class="subbox" x="905" y="423" width="190" height="35" rx="6" fill="#ffffff"/>
+  <text x="1000" y="445.5" font-size="12.8" font-weight="600" fill="#0f172a" text-anchor="middle">分区表校验与写保护</text>
+  <rect class="subbox" x="905" y="468" width="190" height="35" rx="6" fill="#ffffff"/>
+  <text x="1000" y="490.5" font-size="12.8" font-weight="600" fill="#0f172a" text-anchor="middle">VirtIO 块设备驱动</text>
+  <rect class="subbox" x="905" y="513" width="190" height="35" rx="6" fill="#ffffff"/>
+  <text x="1000" y="535.5" font-size="12.8" font-weight="600" fill="#0f172a" text-anchor="middle">16550 UART 串口驱动</text>
+  <rect class="subbox" x="905" y="558" width="190" height="35" rx="6" fill="#ffffff"/>
+  <text x="1000" y="580.5" font-size="12.8" font-weight="600" fill="#0f172a" text-anchor="middle">DW-MSHC SDHC 驱动</text>
+  <rect class="box" x="1124" y="316" width="212" height="294" rx="11" fill="#f5f3ff"/>
+  <text x="1230" y="341" font-size="15" font-weight="700" fill="#0f172a" text-anchor="middle">事件通信与网络栈</text>
+  <text x="1230" y="358" font-size="11" font-weight="600" fill="#475569" text-anchor="middle">IPC, Events &amp; Network</text>
+  <line x1="1136" y1="368" x2="1324" y2="368" stroke="#cbd5e1" stroke-width="1"/>
+  <rect class="subbox" x="1135" y="378" width="190" height="35" rx="6" fill="#ffffff"/>
+  <text x="1230" y="400.5" font-size="12.8" font-weight="600" fill="#0f172a" text-anchor="middle">epoll / timer / signalfd</text>
+  <rect class="subbox" x="1135" y="423" width="190" height="35" rx="6" fill="#ffffff"/>
+  <text x="1230" y="445.5" font-size="12.8" font-weight="600" fill="#0f172a" text-anchor="middle">管道 / splice / 异步通知</text>
+  <rect class="subbox" x="1135" y="468" width="190" height="35" rx="6" fill="#ffffff"/>
+  <text x="1230" y="490.5" font-size="12.8" font-weight="600" fill="#0f172a" text-anchor="middle">SysV IPC 与消息队列</text>
+  <rect class="subbox" x="1135" y="513" width="190" height="35" rx="6" fill="#ffffff"/>
+  <text x="1230" y="535.5" font-size="12.8" font-weight="600" fill="#0f172a" text-anchor="middle">多命名空间双栈协议栈</text>
+  <rect class="subbox" x="1135" y="558" width="190" height="35" rx="6" fill="#ffffff"/>
+  <text x="1230" y="580.5" font-size="12.8" font-weight="600" fill="#0f172a" text-anchor="middle">TCP / UDP 回环套接字</text>
+  <path class="arrow" d="M310 610 L310 655"/>
+  <path class="arrow" d="M540 610 L540 655"/>
+  <path class="arrow" d="M770 610 L770 655"/>
+  <path class="arrow" d="M1000 610 L1000 655"/>
+  <path class="arrow" d="M1230 610 L1230 655"/>
+  <rect class="box" x="186" y="656" width="1168" height="54" rx="10" fill="#e6f4f1"/>
+  <text x="770" y="679" font-size="15.5" font-weight="700" fill="#0f172a" text-anchor="middle">统一硬件抽象与设备接口层（HAL）</text>
+  <text x="770" y="699" font-size="12.5" font-weight="400" fill="#1e293b" text-anchor="middle">处理器陷入与上下文原语   ·   页表与地址转换同步   ·   单调时钟与中断屏蔽   ·   通用块设备与串口契约</text>
+  <line class="boundary" x1="186" y1="732" x2="1354" y2="732"/>
+  <rect x="640" y="719" width="260" height="25" rx="6" fill="#ffffff" stroke="#94a3b8" stroke-width="1.1"/>
+  <text x="770" y="736" font-size="12" font-weight="600" fill="#334155" text-anchor="middle">编译期架构绑定与设备树静态装配</text>
+  <path class="arrow" d="M572 710 L572 753"/>
+  <path class="arrow-plan" d="M1166 710 L1166 753"/>
+  <rect class="box" x="186" y="754" width="772" height="54" rx="10" fill="#eff6ff"/>
+  <text x="572" y="777" font-size="15" font-weight="700" fill="#0f172a" text-anchor="middle">RISC-V 64 体系结构与固件接口</text>
+  <text x="572" y="797" font-size="12.2" font-weight="400" fill="#1e3a8a" text-anchor="middle">S 态陷入与浮点/线程寄存器保存   ·   Sv39 三级页表与 SUM 保护   ·   OpenSBI 时钟抢占与系统复位</text>
+  <rect class="plan-box" x="978" y="754" width="376" height="54" rx="10" fill="#fffbeb"/>
+  <text x="1166" y="777" font-size="14.5" font-weight="700" fill="#78350f" text-anchor="middle">LoongArch 64 体系结构层（全国赛 N1）</text>
+  <text x="1166" y="797" font-size="12" font-weight="400" fill="#92400e" text-anchor="middle">多级页表映射  ·  例外与中断入口  ·  架构 ABI 转换</text>
+  <path class="arrow" d="M374 808 L374 835"/>
+  <path class="arrow" d="M770 808 L770 835"/>
+  <path class="arrow-plan" d="M1166 808 L1166 835"/>
+  <rect class="box" x="186" y="836" width="376" height="74" rx="10" fill="#dbeafe"/>
+  <text x="374" y="860" font-size="15" font-weight="700" fill="#0f172a" text-anchor="middle">QEMU RISC-V virt 虚拟平台</text>
+  <text x="374" y="880" font-size="12" font-weight="500" fill="#1e3a8a" text-anchor="middle">VirtIO-MMIO 存储 · 128M / 1G 双配置启动</text>
+  <text x="374" y="897" font-size="11.5" font-weight="400" fill="#1e40af" text-anchor="middle">12 组兼容评测与参考 Linux 251/251 差分</text>
+  <rect class="box" x="582" y="836" width="376" height="74" rx="10" fill="#d1fae5"/>
+  <text x="770" y="860" font-size="14.8" font-weight="700" fill="#0f172a" text-anchor="middle">StarFive VisionFive2 真板 (JH7110 8 GiB)</text>
+  <text x="770" y="880" font-size="12" font-weight="500" fill="#065f46" text-anchor="middle">U-Boot 多核仲裁 · DMA32 裁剪 · 自有 UART / SD</text>
+  <text x="770" y="897" font-size="11.5" font-weight="400" fill="#047857" text-anchor="middle">物理 SD 工具链编译、断电持久化与 7 轮缓存实验</text>
+  <rect class="plan-box" x="978" y="836" width="376" height="74" rx="10" fill="#fef3c7"/>
+  <text x="1166" y="860" font-size="14.5" font-weight="700" fill="#78350f" text-anchor="middle">QEMU virt / 星云 2K1000LA（全国赛 N1）</text>
+  <text x="1166" y="880" font-size="12" font-weight="500" fill="#92400e" text-anchor="middle">跨架构直接复用五列公共内核与零 unsafe 存储层</text>
+  <text x="1166" y="897" font-size="11.5" font-weight="400" fill="#92400e" text-anchor="middle">PCI / VirtIO 设备与星云实板控制器适配规划</text>
+</svg>

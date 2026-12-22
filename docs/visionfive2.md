@@ -1,6 +1,6 @@
 # VisionFive2 冷启动
 
-用队内 8 GiB 板卡从 SD 卡加载 FocOS。看到定时检查、串口回显和唯一一行 `FOCOS_BOOT_OK` 后，保存完整串口日志。
+本页以队内 8 GiB 开发板为例，从 SD 卡加载 FocOS，依次检查内存交接、定时抢占和串口收发。请从上电前开始记录串口，确认定时检查与回显符合预期，并在日志中找到唯一一行 `FOCOS_BOOT_OK`。后续存储实验另需核对分区布局和写授权。
 
 ## 配置基线
 
@@ -20,7 +20,9 @@ make vf2-smoke
 sha256sum target/vf2/focos-vf2.bin target/vf2/focos-vf2.elf
 ```
 
-将 `target/vf2/focos-vf2.bin` 复制到 SD 卡第 3 个 FAT 分区的根目录。插卡（重插卡与断电时同时拔开 Type-C 与 USB-TTL 放电 3–5 秒，避免串口反灌导致 BootROM 报 `dwmci_s: Response Timeout`），连接 UART0（GND→脚 6、RXD→脚 8、TXD→脚 10，VCC 不接），设置串口终端为 115200 8N1。上电后打断 U-Boot 自动启动，执行以下命令。
+将 `target/vf2/focos-vf2.bin` 复制到 SD 卡第 3 个 FAT 分区的根目录。重插卡或断电时，同时拔开 Type-C 与 USB-TTL 并放电 3–5 秒，避免串口反灌导致 BootROM 报 `dwmci_s: Response Timeout`。
+
+插卡后连接 UART0（GND→脚 6、RXD→脚 8、TXD→脚 10，VCC 不接），设置串口终端为 115200 8N1。上电后打断 U-Boot 自动启动，执行以下命令。
 
 ```text
 mmc dev 1
@@ -43,7 +45,7 @@ booti 0x60000000 - ${fdtcontroladdr}
 
 VisionFive2 8 GiB 在 `0ab7f62` 上通过整盘和 p3 裸写保护检查。p5 写入并同步 24,576 字节，断开 Type-C 与 USB-TTL 5 秒后冷启动，只读挂载并逐字节校验通过。`focos-vf2.bin` 的 SHA-256 为 `a07e7299ccd10dda52656e6d32bb82a08043ebe4d059faf2d37a6a39a742cfb0`。见 [SD 与 FAT32 真板证据](evidence/IO-FS-001-20261218.txt) 和 #9 [性能实验](benchmarks.md)。
 
-镜像由内核 `dw_mshc` 驱动接管 SD 卡。串口打印控制器地址、扇区数、寻址模式和总线宽度。空槽跳过。驱动轮询 FIFO 直接传输（PIO），关闭 DMA，全程 `INTMASK=0`，`driver_buffer_bytes=0`。每次 CMD24 写完等待 DAT0 释放，`flush` 再检查 DATA_BUSY 和 CMD13，确认卡无错误、已就绪且处于传输态。这里没有断电保护保证。
+内核启动后由 `dw_mshc` 驱动接管 SD 卡。探测时跳过空槽，并在串口打印控制器地址、扇区数、寻址模式和总线宽度，供操作者核对。驱动轮询 FIFO 直接传输（PIO），关闭 DMA，全程 `INTMASK=0`，`driver_buffer_bytes=0`。每次 CMD24 写完等待 DAT0 释放，`flush` 再检查 DATA_BUSY 和 CMD13，确认卡无错误、已就绪且处于传输态。这里没有断电保护保证。
 
 整盘 `/dev/mmcblk0` 永远只读。GPT 主头和主表项数组均须通过 CRC32，失败不回退到 MBR。传统 MBR 仅识别主分区。节点按原槽号编号，p1 到 p4 永远只读，其余默认只读。只有 `focos.sd-rw-part=5` 这样的显式参数才开放对应分区。GPT 未给备份头和备份表项数组留足空间、检测到的备份头校验失败，或 GPT、MBR 表项重叠、越界或范围无效时，整张卡禁用 `focos.sd-rw-part` 写权限，仅暴露合法且无重叠的只读分区。非法值、重复指定或小于 5 会停止启动。默认从内嵌 CPIO 启动。另可用 `root=/dev/mmcblk0p6` 指定已有的 Ext4 根卷。
 
@@ -82,10 +84,8 @@ lsblk -o NAME,SIZE,PARTLABEL,MOUNTPOINTS /dev/mmcblk0
 
 ## #25 开发工具真板验收（2026-12-20）
 
-8 GiB 真板从 p3 加载内核，用 `focos.sd-rw-part=6 root=/dev/mmcblk0p6 init=/bin/sh cwd=/root` 启动 Alpine Ext4 根卷。
-Vim 保存并重开文件，GCC 编译运行，两文件工程完成全量、增量、清理和重建。
+8 GiB 真板从 p3 加载内核，用 `focos.sd-rw-part=6 root=/dev/mmcblk0p6 init=/bin/sh cwd=/root` 启动 Alpine Ext4 根卷。在这个环境中，先用 Vim 保存并重开文件，再用 GCC 编译并运行程序，最后让 Make 对两文件工程依次完成全量构建、增量构建、清理和重建。
 
-同步退出后断开 Type-C 和 USB-TTL，等待 5 秒再上电。去掉 `focos.sd-rw-part=6`，其余参数不变。
-冷重置块缓存后，根卷拒绝写入。原文和副本逐字节一致，原有程序 `good`、`app` 分别返回 7、11。
+同步退出后断开 Type-C 和 USB-TTL，等待 5 秒再上电。去掉 `focos.sd-rw-part=6`，其余参数不变。冷重置块缓存后，根卷拒绝写入。原文和副本逐字节一致，原有程序 `good`、`app` 分别返回 7、11。
 
 见[工具基线](reference/tools-baseline.md)与[脱敏串口证据](evidence/TOOLS-001-20261220.txt)。
