@@ -5,7 +5,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::block::{BLOCK_SIZE, BlockDevice, BlockError};
+use crate::block::{BLOCK_SIZE, BlockDevice, BlockError, ReadHint};
 use crate::fs::error::FsError;
 use crate::fs::ext4::FsClock;
 use crate::fs::vfs::{FileTime, FsStats, NodeKind};
@@ -143,6 +143,8 @@ pub struct Fat32Fs<D: BlockDevice> {
     sectors_written: u64,
     nodes: BTreeMap<u64, FatNode>,
     slot_to_ino: BTreeMap<(u64, usize), u64>,
+    extents: BTreeMap<u64, Vec<(u32, u32)>>,
+    extent_gen: u64,
     next_ino: u64,
 }
 
@@ -351,6 +353,7 @@ impl<D: BlockDevice> Fat32Fs<D> {
             },
         );
 
+        let extent_gen = device.cache_generation();
         let mut fs = Self {
             device,
             clock,
@@ -362,6 +365,8 @@ impl<D: BlockDevice> Fat32Fs<D> {
             sectors_written: 0,
             nodes,
             slot_to_ino: BTreeMap::new(),
+            extents: BTreeMap::new(),
+            extent_gen,
             next_ino: ROOT_INO + 1,
         };
 
@@ -409,9 +414,69 @@ impl<D: BlockDevice> Fat32Fs<D> {
     }
 
     fn read_sector(&mut self, sector: u64, buf: &mut [u8; BLOCK_SIZE]) -> Result<(), FsError> {
-        self.device.read_block(sector, buf)?;
+        self.read_sector_hinted(sector, buf, ReadHint::Normal)
+    }
+
+    fn read_sector_hinted(
+        &mut self,
+        sector: u64,
+        buf: &mut [u8; BLOCK_SIZE],
+        hint: ReadHint,
+    ) -> Result<(), FsError> {
+        self.device.read_block_hinted(sector, buf, hint)?;
         self.sectors_read = self.sectors_read.saturating_add(1);
         Ok(())
+    }
+
+    fn compress_extents(chain: &[u32]) -> Vec<(u32, u32)> {
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        for &clus in chain {
+            if let Some(last) = runs.last_mut()
+                && last.0.saturating_add(last.1) == clus
+            {
+                last.1 = last.1.saturating_add(1);
+            } else {
+                runs.push((clus, 1u32));
+            }
+        }
+        runs
+    }
+
+    fn extent_total_clusters(runs: &[(u32, u32)]) -> u64 {
+        runs.iter().map(|&(_, len)| u64::from(len)).sum()
+    }
+
+    fn resolve_extent_cluster(runs: &[(u32, u32)], mut idx: usize) -> Option<u32> {
+        for &(start, len) in runs {
+            let len = len as usize;
+            if idx < len {
+                return Some(start + idx as u32);
+            }
+            idx -= len;
+        }
+        None
+    }
+
+    fn sync_extent_budget(&mut self) {
+        let bytes: usize = self
+            .extents
+            .values()
+            .map(|runs| 32 + runs.len() * core::mem::size_of::<(u32, u32)>())
+            .sum();
+        self.device.set_fat_extent_bytes(bytes);
+    }
+
+    fn invalidate_extents(&mut self, ino: u64) {
+        if self.extents.remove(&ino).is_some() {
+            self.sync_extent_budget();
+        }
+    }
+
+    fn clear_extents(&mut self) {
+        if !self.extents.is_empty() {
+            self.extents.clear();
+            self.sync_extent_budget();
+        }
     }
 
     fn write_sector(&mut self, sector: u64, buf: &[u8; BLOCK_SIZE]) -> Result<(), FsError> {
@@ -689,6 +754,16 @@ impl<D: BlockDevice> Fat32Fs<D> {
         offset_in_clus: usize,
         out: &mut [u8],
     ) -> Result<(), FsError> {
+        self.read_cluster_slice_hinted(cluster, offset_in_clus, out, ReadHint::Normal)
+    }
+
+    fn read_cluster_slice_hinted(
+        &mut self,
+        cluster: u32,
+        offset_in_clus: usize,
+        out: &mut [u8],
+        hint: ReadHint,
+    ) -> Result<(), FsError> {
         let mut sec_buf = [0u8; BLOCK_SIZE];
         let base = self.geo.cluster_first_sector(cluster);
         let mut done = 0;
@@ -697,7 +772,7 @@ impl<D: BlockDevice> Fat32Fs<D> {
             let sec_idx = (pos / BLOCK_SIZE) as u64;
             let sec_off = pos % BLOCK_SIZE;
             let take = (BLOCK_SIZE - sec_off).min(out.len() - done);
-            self.read_sector(base + sec_idx, &mut sec_buf)?;
+            self.read_sector_hinted(base + sec_idx, &mut sec_buf, hint)?;
             out[done..done + take].copy_from_slice(&sec_buf[sec_off..sec_off + take]);
             done += take;
         }
@@ -983,6 +1058,16 @@ impl<D: BlockDevice> Fat32Fs<D> {
     }
 
     pub fn read_at(&mut self, ino: u64, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        self.read_at_hinted(ino, offset, buf, ReadHint::Normal)
+    }
+
+    pub fn read_at_hinted(
+        &mut self,
+        ino: u64,
+        offset: u64,
+        buf: &mut [u8],
+        hint: ReadHint,
+    ) -> Result<usize, FsError> {
         let node = self.node(ino)?.clone();
         if node.kind == NodeKind::Directory {
             return Err(FsError::IsADirectory);
@@ -994,18 +1079,53 @@ impl<D: BlockDevice> Fat32Fs<D> {
         if to_read == 0 {
             return Ok(0);
         }
-        let chain = self.collect_chain(node.first_cluster)?;
         let clus_bytes = self.geo.bytes_per_clus;
-        if (chain.len() as u64) * (clus_bytes as u64) < offset + to_read as u64 {
+        let use_extents = self.device.fat_extents_enabled();
+        if !use_extents {
+            self.clear_extents();
+            let chain = self.collect_chain(node.first_cluster)?;
+            if (chain.len() as u64) * (clus_bytes as u64) < offset + to_read as u64 {
+                return Err(FsError::Corrupted);
+            }
+            let mut done = 0;
+            while done < to_read {
+                let pos = offset as usize + done;
+                let clus = chain[pos / clus_bytes];
+                let clus_off = pos % clus_bytes;
+                let take = (clus_bytes - clus_off).min(to_read - done);
+                self.read_cluster_slice_hinted(clus, clus_off, &mut buf[done..done + take], hint)?;
+                done += take;
+            }
+            return Ok(to_read);
+        }
+
+        let cur_gen = self.device.cache_generation();
+        if cur_gen != self.extent_gen {
+            self.clear_extents();
+            self.extent_gen = cur_gen;
+        }
+        if !self.extents.contains_key(&ino) {
+            let chain = self.collect_chain(node.first_cluster)?;
+            let runs = Self::compress_extents(&chain);
+            self.extents.insert(ino, runs);
+            self.sync_extent_budget();
+        }
+        let runs_total = Self::extent_total_clusters(self.extents.get(&ino).unwrap());
+        if runs_total * (clus_bytes as u64) < offset + to_read as u64 {
             return Err(FsError::Corrupted);
         }
         let mut done = 0;
         while done < to_read {
             let pos = offset as usize + done;
-            let clus = chain[pos / clus_bytes];
+            let clus_idx = pos / clus_bytes;
+            let clus = self
+                .extents
+                .get(&ino)
+                .and_then(|runs| Self::resolve_extent_cluster(runs, clus_idx))
+                .ok_or(FsError::Corrupted)?;
             let clus_off = pos % clus_bytes;
             let take = (clus_bytes - clus_off).min(to_read - done);
-            self.read_cluster_slice(clus, clus_off, &mut buf[done..done + take])?;
+            self.read_cluster_slice_hinted(clus, clus_off, &mut buf[done..done + take], hint)?;
             done += take;
         }
         Ok(to_read)
@@ -1116,6 +1236,7 @@ impl<D: BlockDevice> Fat32Fs<D> {
             }
             return Err(sync_err);
         }
+        self.invalidate_extents(ino);
         Ok(done)
     }
 
@@ -1192,6 +1313,7 @@ impl<D: BlockDevice> Fat32Fs<D> {
                 }
                 return Err(err);
             }
+            self.invalidate_extents(ino);
             return Ok(());
         }
 
@@ -1229,6 +1351,7 @@ impl<D: BlockDevice> Fat32Fs<D> {
                 self.free_chain(chain[needed])?;
             }
         }
+        self.invalidate_extents(ino);
         Ok(())
     }
 
@@ -1585,6 +1708,7 @@ impl<D: BlockDevice> Fat32Fs<D> {
             n.sfn_slot = None;
             n.slot_span = None;
         }
+        self.invalidate_extents(target.ino);
         Ok((target.ino, true))
     }
 
@@ -1615,6 +1739,7 @@ impl<D: BlockDevice> Fat32Fs<D> {
             n.sfn_slot = None;
             n.slot_span = None;
         }
+        self.invalidate_extents(target.ino);
         Ok((target.ino, true))
     }
 
@@ -1627,6 +1752,7 @@ impl<D: BlockDevice> Fat32Fs<D> {
         }
         self.free_chain(node.first_cluster)?;
         self.nodes.remove(&ino);
+        self.invalidate_extents(ino);
         Ok(())
     }
 
@@ -1749,6 +1875,7 @@ impl<D: BlockDevice> Fat32Fs<D> {
                 n.sfn_slot = None;
                 n.slot_span = None;
             }
+            self.invalidate_extents(dst.ino);
         }
 
         if let Some(span) = src_node.slot_span {
@@ -1878,7 +2005,13 @@ impl<D: BlockDevice> Fat32Fs<D> {
         }
     }
 
+    pub(crate) fn clear_extents_budget(&mut self) {
+        self.clear_extents();
+        self.device.set_fat_extent_bytes(0);
+    }
+
     pub fn unmount(&mut self) -> Result<(), FsError> {
+        self.clear_extents_budget();
         if !self.read_only {
             self.sync()?;
         }
@@ -2750,5 +2883,59 @@ mod tests {
             fs2.write_dir_slot(&[r2_chain[0]], entries_per_clus, &[0u8; DIR_ENTRY_SIZE]),
             Err(FsError::Corrupted)
         );
+    }
+
+    #[test]
+    fn fat32_extent_cache_skips_fat_reads_and_invalidates_on_mutation_and_cold_reset() {
+        use crate::block::BlockCache;
+        let disk = Fat32Fs::format(SparseBlockDevice::new(67_072, 8192)).unwrap();
+        let mut cache = BlockCache::new(disk, 4).unwrap();
+        cache.set_fat_extents_enabled(true);
+        let mut fs = Fat32Fs::mount(cache).unwrap();
+        let root = fs.root_inode();
+        let file = fs.create_file(root, "idx.bin", 0o644).unwrap();
+        let payload = alloc::vec![0x5a; 8192];
+        fs.write_at(file.ino, 0, &payload).unwrap();
+
+        let mut buf = [0u8; BLOCK_SIZE];
+        // First read populates extent cache.
+        fs.read_at(file.ino, 0, &mut buf).unwrap();
+        assert_eq!(buf, [0x5a; BLOCK_SIZE]);
+        assert!(fs.device.cache_stats().fat_extent_bytes > 0);
+        let before = fs.sectors_read();
+        // Second read at offset 4096 must only read 1 data sector (0 FAT sector reads).
+        fs.read_at(file.ino, 4096, &mut buf).unwrap();
+        assert_eq!(fs.sectors_read() - before, 1);
+
+        // Cold reset bumps cache_generation and clears extents.
+        fs.device.reset_telemetry(true);
+        let before_cold = fs.sectors_read();
+        fs.read_at(file.ino, 4096, &mut buf).unwrap();
+        assert!(fs.sectors_read() - before_cold > 1);
+        assert!(fs.extents.contains_key(&file.ino));
+
+        // Mutation invalidates extent entry.
+        fs.write_at(file.ino, 0, &[0x33; BLOCK_SIZE]).unwrap();
+        assert!(!fs.extents.contains_key(&file.ino));
+        fs.read_at(file.ino, 0, &mut buf).unwrap();
+        assert_eq!(buf, [0x33; BLOCK_SIZE]);
+        assert!(fs.extents.contains_key(&file.ino));
+
+        // Truncate (shrink) invalidates extent entry.
+        fs.truncate(file.ino, BLOCK_SIZE as u64).unwrap();
+        assert!(!fs.extents.contains_key(&file.ino));
+
+        // Truncate (expand) invalidates extent entry.
+        fs.read_at(file.ino, 0, &mut buf).unwrap();
+        assert!(fs.extents.contains_key(&file.ino));
+        fs.truncate(file.ino, 16_384).unwrap();
+        assert!(!fs.extents.contains_key(&file.ino));
+
+        // Unlink invalidates extent entry.
+        fs.read_at(file.ino, 0, &mut buf).unwrap();
+        assert!(fs.extents.contains_key(&file.ino));
+        fs.unlink(root, "idx.bin").unwrap();
+        assert!(!fs.extents.contains_key(&file.ino));
+        assert_eq!(fs.device.cache_stats().fat_extent_bytes, 0);
     }
 }

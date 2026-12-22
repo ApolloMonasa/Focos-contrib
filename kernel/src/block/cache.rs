@@ -6,7 +6,50 @@ use super::{BLOCK_SIZE, BlockDevice, BlockError};
 
 pub const MAX_CACHE_BLOCKS: usize = 16_384;
 pub const DEFAULT_CACHE_BLOCKS: usize = 512;
+pub const TWOQ_GHOST_ENTRIES: usize = 1024;
 const NONE: u32 = u32::MAX;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CachePolicy {
+    #[default]
+    Lru,
+    TwoQ,
+    Slru,
+}
+
+impl CachePolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lru => "lru",
+            Self::TwoQ => "2q",
+            Self::Slru => "slru",
+        }
+    }
+
+    pub const fn id(self) -> u64 {
+        match self {
+            Self::Lru => 0,
+            Self::TwoQ => 1,
+            Self::Slru => 2,
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "lru" => Some(Self::Lru),
+            "2q" => Some(Self::TwoQ),
+            "slru" => Some(Self::Slru),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReadHint {
+    #[default]
+    Normal,
+    NoReuse,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheConfigError {
@@ -50,6 +93,11 @@ pub struct BlockCacheStats {
     pub flush_requests: u64,
     pub evictions: u64,
     pub invalidations: u64,
+    pub policy: CachePolicy,
+    pub protected_blocks: usize,
+    pub ghost_bytes: usize,
+    pub fat_extents_enabled: bool,
+    pub fat_extent_bytes: usize,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -66,7 +114,10 @@ pub(super) struct SlotMeta {
     lru_next: u32,
     hash_next: u32,
     occupied: bool,
+    protected: bool,
 }
+
+const _: () = assert!(core::mem::size_of::<SlotMeta>() == 24);
 
 impl SlotMeta {
     const FREE: Self = Self {
@@ -75,6 +126,7 @@ impl SlotMeta {
         lru_next: NONE,
         hash_next: NONE,
         occupied: false,
+        protected: false,
     };
 }
 
@@ -82,6 +134,7 @@ struct CacheStorage {
     data: Box<[[u8; BLOCK_SIZE]]>,
     slots: Box<[SlotMeta]>,
     buckets: Box<[u32]>,
+    ghost: Box<[u64]>,
     #[cfg(test)]
     usage: Option<alloc::sync::Arc<test_hooks::SlabUsage>>,
 }
@@ -92,12 +145,13 @@ impl CacheStorage {
             data: Box::new([]),
             slots: Box::new([]),
             buckets: Box::new([]),
+            ghost: Box::new([]),
             #[cfg(test)]
             usage: None,
         }
     }
 
-    fn new(capacity: usize) -> Result<Self, CacheConfigError> {
+    fn new(capacity: usize, policy: CachePolicy) -> Result<Self, CacheConfigError> {
         if capacity > MAX_CACHE_BLOCKS {
             return Err(CacheConfigError::InvalidCapacity);
         }
@@ -125,6 +179,9 @@ impl CacheStorage {
         storage.data = slab(capacity, [0; BLOCK_SIZE])?;
         storage.slots = slab(capacity, SlotMeta::FREE)?;
         storage.buckets = slab((capacity * 2).next_power_of_two(), NONE)?;
+        if policy == CachePolicy::TwoQ {
+            storage.ghost = slab(TWOQ_GHOST_ENTRIES, u64::MAX)?;
+        }
         Ok(storage)
     }
 }
@@ -136,7 +193,8 @@ impl Drop for CacheStorage {
             usage.record_release(
                 core::mem::size_of_val(&*self.data)
                     + core::mem::size_of_val(&*self.slots)
-                    + core::mem::size_of_val(&*self.buckets),
+                    + core::mem::size_of_val(&*self.buckets)
+                    + core::mem::size_of_val(&*self.ghost),
             );
         }
     }
@@ -204,9 +262,17 @@ pub(crate) mod test_hooks {
 pub struct BlockCache<D> {
     inner: D,
     storage: CacheStorage,
+    policy: CachePolicy,
     lru_head: u32,
     lru_tail: u32,
+    prot_head: u32,
+    prot_tail: u32,
+    prot_len: usize,
     free_head: u32,
+    ghost_cursor: usize,
+    generation: u64,
+    fat_extents_enabled: bool,
+    fat_extent_bytes: usize,
     stats: BlockCacheStats,
 }
 
@@ -214,10 +280,18 @@ impl<D: BlockDevice> BlockCache<D> {
     pub fn new(inner: D, capacity_blocks: usize) -> Result<Self, CacheConfigError> {
         let mut cache = Self {
             inner,
-            storage: CacheStorage::new(capacity_blocks)?,
+            storage: CacheStorage::new(capacity_blocks, CachePolicy::Lru)?,
+            policy: CachePolicy::Lru,
             lru_head: NONE,
             lru_tail: NONE,
+            prot_head: NONE,
+            prot_tail: NONE,
+            prot_len: 0,
             free_head: NONE,
+            ghost_cursor: 0,
+            generation: 0,
+            fat_extents_enabled: false,
+            fat_extent_bytes: 0,
             stats: BlockCacheStats::default(),
         };
         cache.clear_cache();
@@ -240,8 +314,10 @@ impl<D: BlockDevice> BlockCache<D> {
     pub fn cache_stats(&self) -> BlockCacheStats {
         let capacity_blocks = self.storage.data.len();
         let data_budget_bytes = capacity_blocks * BLOCK_SIZE;
+        let ghost_bytes = core::mem::size_of_val(&*self.storage.ghost);
         let metadata_bytes = core::mem::size_of_val(&*self.storage.slots)
-            + core::mem::size_of_val(&*self.storage.buckets);
+            + core::mem::size_of_val(&*self.storage.buckets)
+            + ghost_bytes;
         BlockCacheStats {
             enabled: capacity_blocks != 0,
             capacity_blocks,
@@ -249,6 +325,11 @@ impl<D: BlockDevice> BlockCache<D> {
             resident_data_bytes: self.stats.resident_blocks * BLOCK_SIZE,
             metadata_bytes,
             total_cache_bytes: data_budget_bytes + metadata_bytes,
+            policy: self.policy,
+            protected_blocks: self.prot_len,
+            ghost_bytes,
+            fat_extents_enabled: self.fat_extents_enabled,
+            fat_extent_bytes: self.fat_extent_bytes,
             ..self.stats
         }
     }
@@ -262,16 +343,24 @@ impl<D: BlockDevice> BlockCache<D> {
         BlockDeviceTelemetry {
             cache,
             controller,
-            total_software_budget_bytes: cache.total_cache_bytes + driver_bytes,
+            total_software_budget_bytes: cache.total_cache_bytes
+                + cache.fat_extent_bytes
+                + driver_bytes,
         }
     }
 
     pub fn clear_cache(&mut self) {
         self.lru_head = NONE;
         self.lru_tail = NONE;
+        self.prot_head = NONE;
+        self.prot_tail = NONE;
+        self.prot_len = 0;
         self.free_head = NONE;
+        self.ghost_cursor = 0;
+        self.generation = self.generation.wrapping_add(1);
         self.stats.resident_blocks = 0;
         self.storage.buckets.fill(NONE);
+        self.storage.ghost.fill(u64::MAX);
         for (idx, slot) in self.storage.slots.iter_mut().enumerate().rev() {
             *slot = SlotMeta {
                 hash_next: self.free_head,
@@ -300,10 +389,48 @@ impl<D: BlockDevice> BlockCache<D> {
             // 先腾出旧缓存占用的堆空间。分配失败时保留直通状态。
             self.storage = CacheStorage::empty();
             self.reset_telemetry(true);
-            self.storage = CacheStorage::new(capacity_blocks)?;
+            self.storage = CacheStorage::new(capacity_blocks, self.policy)?;
         }
         self.reset_telemetry(true);
         Ok(())
+    }
+
+    pub fn configure_policy(&mut self, policy: CachePolicy) -> Result<(), CacheConfigError> {
+        if policy == self.policy {
+            self.reset_telemetry(true);
+            return Ok(());
+        }
+        let capacity_blocks = self.storage.data.len();
+        let needs_realloc = capacity_blocks > 0
+            && ((policy == CachePolicy::TwoQ) != (self.policy == CachePolicy::TwoQ));
+        if needs_realloc {
+            // 与 reconfigure 一致：先释放旧缓存，分配失败时保持直通状态。
+            self.storage = CacheStorage::empty();
+            self.policy = policy;
+            self.reset_telemetry(true);
+            self.storage = CacheStorage::new(capacity_blocks, policy)?;
+        } else {
+            self.policy = policy;
+        }
+        self.reset_telemetry(true);
+        Ok(())
+    }
+
+    pub fn set_fat_extents_enabled(&mut self, enabled: bool) {
+        self.fat_extents_enabled = enabled;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub fn fat_extents_enabled(&self) -> bool {
+        self.fat_extents_enabled
+    }
+
+    pub fn set_fat_extent_bytes(&mut self, bytes: usize) {
+        self.fat_extent_bytes = bytes;
+    }
+
+    pub fn cache_generation(&self) -> u64 {
+        self.generation
     }
 
     fn bucket(&self, block: u64) -> usize {
@@ -329,36 +456,123 @@ impl<D: BlockDevice> BlockCache<D> {
         None
     }
 
+    fn protected_cap(&self) -> usize {
+        (self.storage.data.len() * 3) / 4
+    }
+
     fn unlink_lru(&mut self, idx: u32) {
         let slot = self.storage.slots[idx as usize];
+        let (head, tail) = if slot.protected {
+            (&mut self.prot_head, &mut self.prot_tail)
+        } else {
+            (&mut self.lru_head, &mut self.lru_tail)
+        };
         if slot.lru_prev == NONE {
-            self.lru_head = slot.lru_next;
+            *head = slot.lru_next;
         } else {
             self.storage.slots[slot.lru_prev as usize].lru_next = slot.lru_next;
         }
         if slot.lru_next == NONE {
-            self.lru_tail = slot.lru_prev;
+            *tail = slot.lru_prev;
         } else {
             self.storage.slots[slot.lru_next as usize].lru_prev = slot.lru_prev;
         }
-    }
-
-    fn link_head(&mut self, idx: u32) {
-        let slot = &mut self.storage.slots[idx as usize];
-        slot.lru_prev = NONE;
-        slot.lru_next = self.lru_head;
-        if self.lru_head == NONE {
-            self.lru_tail = idx;
-        } else {
-            self.storage.slots[self.lru_head as usize].lru_prev = idx;
+        if slot.protected {
+            self.prot_len -= 1;
         }
-        self.lru_head = idx;
     }
 
-    fn touch(&mut self, idx: u32) {
-        if idx != self.lru_head {
-            self.unlink_lru(idx);
-            self.link_head(idx);
+    fn link_head(&mut self, idx: u32, protected: bool) {
+        let (head, tail) = if protected {
+            (&mut self.prot_head, &mut self.prot_tail)
+        } else {
+            (&mut self.lru_head, &mut self.lru_tail)
+        };
+        let old_head = *head;
+        let slot = &mut self.storage.slots[idx as usize];
+        slot.protected = protected;
+        slot.lru_prev = NONE;
+        slot.lru_next = old_head;
+        if old_head == NONE {
+            *tail = idx;
+        } else {
+            self.storage.slots[old_head as usize].lru_prev = idx;
+        }
+        *head = idx;
+        if protected {
+            self.prot_len += 1;
+        }
+    }
+
+    fn link_tail(&mut self, idx: u32, protected: bool) {
+        let (head, tail) = if protected {
+            (&mut self.prot_head, &mut self.prot_tail)
+        } else {
+            (&mut self.lru_head, &mut self.lru_tail)
+        };
+        let old_tail = *tail;
+        let slot = &mut self.storage.slots[idx as usize];
+        slot.protected = protected;
+        slot.lru_prev = old_tail;
+        slot.lru_next = NONE;
+        if old_tail == NONE {
+            *head = idx;
+        } else {
+            self.storage.slots[old_tail as usize].lru_next = idx;
+        }
+        *tail = idx;
+        if protected {
+            self.prot_len += 1;
+        }
+    }
+
+    fn demote_if_needed(&mut self) {
+        let cap = self.protected_cap();
+        while self.prot_len > cap && self.prot_tail != NONE {
+            let demote = self.prot_tail;
+            self.unlink_lru(demote);
+            self.link_head(demote, false);
+        }
+    }
+
+    fn record_ghost(&mut self, block: u64) {
+        if self.storage.ghost.is_empty() {
+            return;
+        }
+        self.storage.ghost[self.ghost_cursor] = block;
+        self.ghost_cursor = (self.ghost_cursor + 1) % self.storage.ghost.len();
+    }
+
+    fn in_ghost(&self, block: u64) -> bool {
+        !self.storage.ghost.is_empty() && self.storage.ghost.contains(&block)
+    }
+
+    fn touch_with_hint(&mut self, idx: u32, hint: ReadHint) {
+        match self.policy {
+            CachePolicy::Lru => {
+                if idx != self.lru_head {
+                    self.unlink_lru(idx);
+                    self.link_head(idx, false);
+                }
+            }
+            CachePolicy::TwoQ | CachePolicy::Slru => {
+                let protected = self.storage.slots[idx as usize].protected;
+                if protected {
+                    if idx != self.prot_head {
+                        self.unlink_lru(idx);
+                        self.link_head(idx, true);
+                    }
+                } else if hint == ReadHint::Normal {
+                    if self.protected_cap() > 0 {
+                        self.unlink_lru(idx);
+                        self.link_head(idx, true);
+                        self.demote_if_needed();
+                    } else if idx != self.lru_head {
+                        self.unlink_lru(idx);
+                        self.link_head(idx, false);
+                    }
+                }
+            }
         }
     }
 
@@ -379,10 +593,23 @@ impl<D: BlockDevice> BlockCache<D> {
         self.stats.resident_blocks -= 1;
     }
 
-    fn insert(&mut self, block: u64, buffer: &[u8]) {
+    fn evict_one(&mut self) {
+        let victim = if self.lru_tail != NONE {
+            self.lru_tail
+        } else {
+            self.prot_tail
+        };
+        let evicted_block = self.storage.slots[victim as usize].block;
+        self.remove(victim);
+        if self.policy == CachePolicy::TwoQ {
+            self.record_ghost(evicted_block);
+        }
+        self.stats.evictions += 1;
+    }
+
+    fn insert_with_hint(&mut self, block: u64, buffer: &[u8], hint: ReadHint) {
         if self.free_head == NONE {
-            self.remove(self.lru_tail);
-            self.stats.evictions += 1;
+            self.evict_one();
         }
         let idx = self.free_head;
         let bucket = self.bucket(block);
@@ -396,7 +623,16 @@ impl<D: BlockDevice> BlockCache<D> {
         };
         self.storage.buckets[bucket] = idx;
         self.storage.data[idx as usize].copy_from_slice(buffer);
-        self.link_head(idx);
+        let promote_ghost =
+            self.policy == CachePolicy::TwoQ && self.in_ghost(block) && self.protected_cap() > 0;
+        if self.policy == CachePolicy::Slru && hint == ReadHint::NoReuse {
+            self.link_tail(idx, false);
+        } else if promote_ghost {
+            self.link_head(idx, true);
+            self.demote_if_needed();
+        } else {
+            self.link_head(idx, false);
+        }
         self.stats.resident_blocks += 1;
     }
 }
@@ -417,17 +653,26 @@ impl<D: BlockDevice> BlockDevice for BlockCache<D> {
     }
 
     fn read_block(&mut self, block: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
+        self.read_block_hinted(block, buffer, ReadHint::Normal)
+    }
+
+    fn read_block_hinted(
+        &mut self,
+        block: u64,
+        buffer: &mut [u8],
+        hint: ReadHint,
+    ) -> Result<(), BlockError> {
         validate(&self.inner, block, buffer.len())?;
         self.stats.read_requests += 1;
         if let Some(idx) = self.find_slot(block) {
             self.stats.read_hits += 1;
-            self.touch(idx);
+            self.touch_with_hint(idx, hint);
             buffer.copy_from_slice(&self.storage.data[idx as usize]);
         } else {
             self.stats.read_misses += 1;
             self.inner.read_block(block, buffer)?;
             if !self.storage.data.is_empty() {
-                self.insert(block, buffer);
+                self.insert_with_hint(block, buffer, hint);
             }
         }
         Ok(())
@@ -451,9 +696,9 @@ impl<D: BlockDevice> BlockDevice for BlockCache<D> {
         }
         if let Some(idx) = existing {
             self.storage.data[idx as usize].copy_from_slice(buffer);
-            self.touch(idx);
+            self.touch_with_hint(idx, ReadHint::Normal);
         } else if !self.storage.data.is_empty() {
-            self.insert(block, buffer);
+            self.insert_with_hint(block, buffer, ReadHint::Normal);
         }
         Ok(())
     }
@@ -469,6 +714,18 @@ impl<D: BlockDevice> BlockDevice for BlockCache<D> {
 
     fn reset_controller_stats(&mut self) {
         self.inner.reset_controller_stats();
+    }
+
+    fn fat_extents_enabled(&self) -> bool {
+        self.fat_extents_enabled
+    }
+
+    fn set_fat_extent_bytes(&mut self, bytes: usize) {
+        self.fat_extent_bytes = bytes;
+    }
+
+    fn cache_generation(&self) -> u64 {
+        self.generation
     }
 }
 

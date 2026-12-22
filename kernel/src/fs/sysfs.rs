@@ -7,7 +7,7 @@ use alloc::{
     vec::Vec,
 };
 
-use crate::block::{BlockDeviceTelemetry, CacheConfigError, SharedBlockDevice};
+use crate::block::{BlockDeviceTelemetry, CacheConfigError, CachePolicy, SharedBlockDevice};
 
 use super::{DirEntry, Filesystem, FsError, FsStats, Metadata, NodeKind};
 
@@ -16,7 +16,13 @@ const SYS_BLOCK_DIR_INO: u64 = 2;
 const DEVICE_BASE: u64 = 16;
 const DEVICE_STRIDE: u64 = 16;
 
-const FILES: [&str; 3] = ["stats", "cache_blocks", "reset"];
+const FILES: [&str; 5] = [
+    "stats",
+    "cache_blocks",
+    "reset",
+    "cache_policy",
+    "fat_extents",
+];
 
 pub struct SysFs {
     block_devices: Vec<(String, Arc<dyn SharedBlockDevice>)>,
@@ -38,7 +44,7 @@ impl SysFs {
         let (_, dev) = self
             .block_devices
             .get(idx)
-            .filter(|_| node <= 3)
+            .filter(|_| node <= 5)
             .ok_or(FsError::NotFound)?;
         Ok((&**dev, node))
     }
@@ -56,6 +62,19 @@ impl SysFs {
                 dev.telemetry().unwrap_or_default().cache.capacity_blocks
             )),
             3 => Ok("cold|stats\n".to_string()),
+            4 => Ok(format!(
+                "{}\n",
+                dev.telemetry().unwrap_or_default().cache.policy.as_str()
+            )),
+            5 => Ok(format!(
+                "{}\n",
+                u8::from(
+                    dev.telemetry()
+                        .unwrap_or_default()
+                        .cache
+                        .fat_extents_enabled
+                )
+            )),
             _ => unreachable!(),
         }
     }
@@ -113,6 +132,11 @@ fn render_stats(telemetry: BlockDeviceTelemetry) -> String {
             "driver_readahead_bytes={}\n",
             "driver_buffer_bytes={}\n",
             "total_software_budget_bytes={}\n",
+            "cache_policy_id={}\n",
+            "cache_protected_blocks={}\n",
+            "cache_ghost_bytes={}\n",
+            "fat_extents_enabled={}\n",
+            "fat_extent_bytes={}\n",
         ),
         u8::from(cache.enabled),
         cache.capacity_blocks,
@@ -142,6 +166,11 @@ fn render_stats(telemetry: BlockDeviceTelemetry) -> String {
         ctrl.driver_readahead_bytes,
         ctrl.driver_buffer_bytes,
         telemetry.total_software_budget_bytes,
+        cache.policy.id(),
+        cache.protected_blocks,
+        cache.ghost_bytes,
+        u8::from(cache.fat_extents_enabled),
+        cache.fat_extent_bytes,
     )
 }
 
@@ -279,6 +308,28 @@ impl Filesystem for SysFs {
                 "stats" | "0" => dev.reset_telemetry(false)?,
                 _ => return Err(FsError::InvalidInput),
             },
+            4 => {
+                let policy = CachePolicy::parse(input).ok_or(FsError::InvalidInput)?;
+                dev.configure_cache_policy(policy)
+                    .map_err(|error| match error {
+                        CacheConfigError::InvalidCapacity => FsError::InvalidInput,
+                        CacheConfigError::NoMemory => FsError::NoMemory,
+                        CacheConfigError::Unsupported => FsError::Unsupported,
+                    })?;
+            }
+            5 => {
+                let enabled = match input {
+                    "0" => false,
+                    "1" => true,
+                    _ => return Err(FsError::InvalidInput),
+                };
+                dev.set_fat_extents_enabled(enabled)
+                    .map_err(|error| match error {
+                        CacheConfigError::InvalidCapacity => FsError::InvalidInput,
+                        CacheConfigError::NoMemory => FsError::NoMemory,
+                        CacheConfigError::Unsupported => FsError::Unsupported,
+                    })?;
+            }
             _ => unreachable!(),
         }
         Ok(data.len())
@@ -383,7 +434,15 @@ mod tests {
                 .iter()
                 .map(|entry| entry.name.as_str())
                 .collect::<Vec<_>>(),
-            [".", "..", "stats", "cache_blocks", "reset"]
+            [
+                ".",
+                "..",
+                "stats",
+                "cache_blocks",
+                "reset",
+                "cache_policy",
+                "fat_extents",
+            ]
         );
         assert_eq!(listing[1].ino, block.ino);
         assert_eq!(
@@ -452,7 +511,7 @@ mod tests {
         ] {
             assert!(text.lines().any(|entry| entry == line), "{line}");
         }
-        assert_eq!(text.lines().count(), 28);
+        assert_eq!(text.lines().count(), 33);
         let stats_ino = sys.lookup(dev.ino, "stats").unwrap().unwrap().ino;
         assert_eq!(sys.write_at(stats_ino, 0, b"0"), Err(FsError::ReadOnly));
         let mut prefix = [0; 8];
@@ -484,6 +543,34 @@ mod tests {
                 .read_submissions,
             1
         );
+
+        let policy_path = "/sys/block/vda2/cache_policy";
+        let extents_path = "/sys/block/vda2/fat_extents";
+        let n = read(policy_path, &mut buf);
+        assert_eq!(&buf[..n], b"lru\n");
+        let n = read(extents_path, &mut buf);
+        assert_eq!(&buf[..n], b"0\n");
+        assert_eq!(
+            open_control(policy_path).write(b"fifo"),
+            Err(FsError::InvalidInput)
+        );
+        assert_eq!(open_control(policy_path).write(b"2q\n"), Ok(3));
+        let n = read(policy_path, &mut buf);
+        assert_eq!(&buf[..n], b"2q\n");
+        assert_eq!(
+            disk.telemetry().unwrap().cache.ghost_bytes,
+            crate::block::TWOQ_GHOST_ENTRIES * core::mem::size_of::<u64>()
+        );
+        assert_eq!(open_control(policy_path).write(b"slru"), Ok(4));
+        assert_eq!(disk.telemetry().unwrap().cache.ghost_bytes, 0);
+        assert_eq!(
+            open_control(extents_path).write(b"2"),
+            Err(FsError::InvalidInput)
+        );
+        assert_eq!(open_control(extents_path).write(b"1\n"), Ok(2));
+        let n = read(extents_path, &mut buf);
+        assert_eq!(&buf[..n], b"1\n");
+        assert!(disk.telemetry().unwrap().cache.fat_extents_enabled);
     }
 
     #[test]

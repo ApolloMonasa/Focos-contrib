@@ -7,8 +7,9 @@ mod sparse;
 #[cfg(test)]
 pub(crate) use cache::test_hooks::fail_slab_allocation;
 pub use cache::{
-    BlockCache, BlockCacheStats, BlockDeviceTelemetry, CacheConfigError, ControllerStats,
-    CountingBlockDevice, DEFAULT_CACHE_BLOCKS, MAX_CACHE_BLOCKS,
+    BlockCache, BlockCacheStats, BlockDeviceTelemetry, CacheConfigError, CachePolicy,
+    ControllerStats, CountingBlockDevice, DEFAULT_CACHE_BLOCKS, MAX_CACHE_BLOCKS, ReadHint,
+    TWOQ_GHOST_ENTRIES,
 };
 pub use memory::MemoryDisk;
 pub use sparse::{
@@ -84,6 +85,25 @@ pub trait BlockDevice {
     }
 
     fn reset_controller_stats(&mut self) {}
+
+    fn read_block_hinted(
+        &mut self,
+        block: u64,
+        buffer: &mut [u8],
+        _hint: ReadHint,
+    ) -> Result<(), BlockError> {
+        self.read_block(block, buffer)
+    }
+
+    fn fat_extents_enabled(&self) -> bool {
+        false
+    }
+
+    fn set_fat_extent_bytes(&mut self, _bytes: usize) {}
+
+    fn cache_generation(&self) -> u64 {
+        0
+    }
 }
 
 impl<D: BlockDevice + ?Sized> BlockDevice for &mut D {
@@ -109,6 +129,27 @@ impl<D: BlockDevice + ?Sized> BlockDevice for &mut D {
 
     fn reset_controller_stats(&mut self) {
         (**self).reset_controller_stats();
+    }
+
+    fn read_block_hinted(
+        &mut self,
+        block: u64,
+        buffer: &mut [u8],
+        hint: ReadHint,
+    ) -> Result<(), BlockError> {
+        (**self).read_block_hinted(block, buffer, hint)
+    }
+
+    fn fat_extents_enabled(&self) -> bool {
+        (**self).fat_extents_enabled()
+    }
+
+    fn set_fat_extent_bytes(&mut self, bytes: usize) {
+        (**self).set_fat_extent_bytes(bytes);
+    }
+
+    fn cache_generation(&self) -> u64 {
+        (**self).cache_generation()
     }
 }
 

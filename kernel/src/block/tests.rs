@@ -1,7 +1,8 @@
 use super::{
     ArcBlockDevice, BLOCK_SIZE, BlockCache, BlockCacheStats, BlockDevice, BlockError,
-    CacheConfigError, ControllerStats, CountingBlockDevice, MAX_CACHE_BLOCKS, MemoryDisk,
-    MutexBlockDevice, PartitionBlockDevice, SharedBlockDevice, SparseBlockDevice,
+    CacheConfigError, CachePolicy, ControllerStats, CountingBlockDevice, MAX_CACHE_BLOCKS,
+    MemoryDisk, MutexBlockDevice, PartitionBlockDevice, ReadHint, SharedBlockDevice,
+    SparseBlockDevice, TWOQ_GHOST_ENTRIES,
     cache::{SlotMeta, test_hooks::slab_bytes},
     fail_slab_allocation, probe_mbr_partition,
 };
@@ -369,6 +370,59 @@ fn block_cache_lru_eviction_hit_miss_and_memory_budget_invariants() {
             stats.total_cache_bytes
         );
     }
+}
+
+#[test]
+fn block_cache_twoq_ghost_promotion_and_slru_noreuse_scan_resistance() {
+    let mut disk = SparseBlockDevice::new(32, 32);
+    for b in 0..32u64 {
+        disk.write_block(b, &[b as u8; BLOCK_SIZE]).unwrap();
+    }
+
+    // 1. 2Q charges ghost ring budget and promotes re-referenced evicted blocks.
+    let mut twoq = BlockCache::new(CountingBlockDevice::new(disk), 8).unwrap();
+    twoq.configure_policy(CachePolicy::TwoQ).unwrap();
+    let stats = twoq.cache_stats();
+    assert_eq!(stats.policy, CachePolicy::TwoQ);
+    assert_eq!(
+        stats.ghost_bytes,
+        TWOQ_GHOST_ENTRIES * core::mem::size_of::<u64>()
+    );
+    let mut buf = [0u8; BLOCK_SIZE];
+    // Fill 0..8, then evict 0 by reading 8 (0 enters ghost ring), then re-read 0.
+    for b in 0..=8 {
+        twoq.read_block(b, &mut buf).unwrap();
+    }
+    twoq.read_block(0, &mut buf).unwrap();
+    assert!(twoq.cache_stats().protected_blocks >= 1);
+
+    // 2. SLRU + ReadHint::NoReuse keeps hot protected blocks safe during cold scan.
+    let mut disk2 = SparseBlockDevice::new(32, 32);
+    for b in 0..32u64 {
+        disk2.write_block(b, &[b as u8; BLOCK_SIZE]).unwrap();
+    }
+    let mut slru = BlockCache::new(CountingBlockDevice::new(disk2), 8).unwrap();
+    slru.configure_policy(CachePolicy::Slru).unwrap();
+    assert_eq!(slru.cache_stats().ghost_bytes, 0);
+    // Warm blocks 0..4 twice so they enter Protected (cap = 8 * 3 / 4 = 6).
+    for _ in 0..2 {
+        for b in 0..4 {
+            slru.read_block_hinted(b, &mut buf, ReadHint::Normal)
+                .unwrap();
+        }
+    }
+    assert_eq!(slru.cache_stats().protected_blocks, 4);
+    // Scan 16 cold blocks with NoReuse.
+    for b in 10..26 {
+        slru.read_block_hinted(b, &mut buf, ReadHint::NoReuse)
+            .unwrap();
+    }
+    let before_recheck = slru.cache_stats().read_hits;
+    for b in 0..4 {
+        slru.read_block_hinted(b, &mut buf, ReadHint::Normal)
+            .unwrap();
+    }
+    assert_eq!(slru.cache_stats().read_hits - before_recheck, 4);
 }
 
 #[test]

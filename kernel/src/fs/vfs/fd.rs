@@ -46,6 +46,7 @@ pub struct OpenFileDescription {
     kind: NodeKind,
     flags: OpenFlags,
     offset: Mutex<u64>,
+    noreuse_range: Mutex<Option<(u64, u64)>>,
     path_hint: String,
     parent_entry: Option<(u64, String)>,
     silent_inotify: bool,
@@ -77,6 +78,7 @@ impl OpenFileDescription {
             kind,
             flags,
             offset: Mutex::new(0),
+            noreuse_range: Mutex::new(None),
             path_hint,
             parent_entry,
             silent_inotify,
@@ -159,6 +161,7 @@ impl OpenFileDescription {
             kind: self.kind,
             flags: OpenFlags::PATH,
             offset: Mutex::new(0),
+            noreuse_range: Mutex::new(None),
             path_hint: self.path_hint.clone(),
             parent_entry: self.parent_entry.clone(),
             silent_inotify: true,
@@ -395,12 +398,46 @@ impl OpenFileDescription {
         self.mount.fs.on_open(self.ino, flags)
     }
 
+    pub fn set_fadvise(&self, offset: u64, len: u64, advice: usize) {
+        const POSIX_FADV_NORMAL: usize = 0;
+        const POSIX_FADV_NOREUSE: usize = 5;
+        match advice {
+            POSIX_FADV_NORMAL => {
+                *self.noreuse_range.lock() = None;
+            }
+            POSIX_FADV_NOREUSE => {
+                let end = if len == 0 {
+                    u64::MAX
+                } else {
+                    offset.saturating_add(len)
+                };
+                *self.noreuse_range.lock() = Some((offset, end));
+            }
+            _ => {}
+        }
+    }
+
+    fn hint_for_read(&self, offset: u64, len: usize) -> crate::block::ReadHint {
+        match *self.noreuse_range.lock() {
+            Some((start, end)) => {
+                let read_end = offset.saturating_add(len as u64);
+                if offset < end && read_end > start {
+                    crate::block::ReadHint::NoReuse
+                } else {
+                    crate::block::ReadHint::Normal
+                }
+            }
+            None => crate::block::ReadHint::Normal,
+        }
+    }
+
     /// 定位读写供文件映射使用，保持文件描述符共享偏移不变。
     pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         if !self.readable() {
             return Err(FsError::BadFd);
         }
-        self.mount.fs.read_at(self.ino, offset, buf)
+        let hint = self.hint_for_read(offset, buf.len());
+        self.mount.fs.read_at_hinted(self.ino, offset, buf, hint)
     }
 
     pub fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
@@ -461,7 +498,8 @@ impl OpenFileDescription {
             return Err(FsError::IsADirectory);
         }
         let mut off = self.offset.lock();
-        let n = self.mount.fs.read_at(self.ino, *off, buf)?;
+        let hint = self.hint_for_read(*off, buf.len());
+        let n = self.mount.fs.read_at_hinted(self.ino, *off, buf, hint)?;
         *off = off.saturating_add(n as u64);
         drop(off);
         if n > 0 {
