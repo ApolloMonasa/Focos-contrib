@@ -1,0 +1,84 @@
+{
+  "schema": "focos-hnsw-trace-v1",
+  "workload_kind": "real_hnsw_search_node_trace_replay_storage_only",
+  "disclaimer": "Records real HNSW graph-search node cluster reads mapped 1:1 onto the 1,024 4 KiB clusters of /corpus.bin. Measures storage I/O and cache behavior only, not end-to-end query latency.",
+  "seed": "0x20261105484e5357",
+  "dataset": {
+    "num_nodes": 1024,
+    "dim": 64,
+    "num_topics": 32,
+    "topic_spread": 0.14,
+    "query_spread": 0.1,
+    "distance": "l2_squared_unit_normalized",
+    "cluster_packing": "1 node = 1 x 4 KiB FAT32 cluster in /corpus.bin"
+  },
+  "hnsw_params": {
+    "M": 6,
+    "M_max0": 12,
+    "efConstruction": 48,
+    "efSearch": 12,
+    "k": 5,
+    "max_level": 4,
+    "enter_point": 188,
+    "layer_node_counts": {
+      "L0": 1024,
+      "L1": 185,
+      "L2": 37,
+      "L3": 11,
+      "L4": 3
+    }
+  },
+  "verification": {
+    "exact_knn_queries": 9,
+    "recall_at_5": 1.0,
+    "recall_hits": 45,
+    "recall_total": 45
+  },
+  "trace_stats": {
+    "trace_len": 1024,
+    "trace_sha256": "93f72125847ba63fdaac36faebe789e962ba6a7b77f6a55b15029b8038ccd7a5",
+    "queries_covered": 9,
+    "avg_unique_nodes_per_query": 115.44,
+    "unique_clusters_accessed": 553,
+    "upper_layer_reads": 251,
+    "upper_layer_share_pct": 24.51,
+    "layer0_reads": 773,
+    "layer0_share_pct": 75.49,
+    "top_16_clusters_share_pct": 11.52,
+    "top_64_clusters_share_pct": 28.71,
+    "most_visited_clusters": [
+      {
+        "cluster": 188,
+        "reads": 9
+      },
+      {
+        "cluster": 365,
+        "reads": 9
+      },
+      {
+        "cluster": 837,
+        "reads": 9
+      },
+      {
+        "cluster": 476,
+        "reads": 9
+      },
+      {
+        "cluster": 168,
+        "reads": 9
+      },
+      {
+        "cluster": 540,
+        "reads": 9
+      },
+      {
+        "cluster": 739,
+        "reads": 9
+      },
+      {
+        "cluster": 296,
+        "reads": 9
+      }
+    ]
+  }
+}

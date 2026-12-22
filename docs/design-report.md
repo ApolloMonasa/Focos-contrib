@@ -143,7 +143,7 @@ QEMU `virt` 由固件交接内核。VisionFive2 的 U-Boot `booti` 读取 64 字
 1. **冻结盘尚未全通。** glibc 的 libctest 剩 38 项，lmbench 全组复验未完成。两套 LTP 都有非零退出和超时。BusyBox 判分差异与原盘 UnixBench 缺项保留在上表。
 2. **内核语义。** [CORE-001](../specs/CORE-001.md) 保留 `SIGEV_THREAD`、用户命名空间或 pidfd 的 `setns`、多核对称处理（SMP）、多核 `cpuset`、`/proc/config.gz` 等缺口。`RLIMIT_CORE/RSS/LOCKS/SIGPENDING/MSGQUEUE/RTTIME` 六项仅保存与回读。细粒度能力（Capability）检查尚未全覆盖，未实现完整 Linux 安全模块（LSM）和物理以太网卡驱动。
 3. **真板。** StarFive 官方 100 MiB p3 是 FAT16，`Fat32Fs` 挂载返回 `EINVAL`，该次 `sdcheck` 未通过。FAT32 在 p5 验收。DTB 无实时时钟（RTC）初值时 `FsClock` 回退到 `aclint-mtimer` 单调计数，热复位后 make 可报时间戳超前。12 组必测环境是 QEMU RISC-V，真板全量未运行。
-4. **全国赛 N1。** LoongArch QEMU、星云 2K1000LA 真板、2026 新增复杂负载与真实按需读盘的分层可导航小世界图（HNSW）查询留给 #11、#12，见[路线](roadmap.md)。
+4. **全国赛 N1。** LoongArch QEMU、星云 2K1000LA 真板、2026 新增复杂负载、FAT32 Extent 压缩 / SLRU 抗扫描缓存策略及真实按需读盘的分层可导航小世界图（HNSW）查询留给 #11、#12，见[路线](roadmap.md)。前置的 QEMU HNSW 搜索节点轨迹回放与大索引元数据推演已归档于[性能实验](benchmarks.md)。
 
 ## 4. 参照版本、第三方开源授权与本队增量贡献
 

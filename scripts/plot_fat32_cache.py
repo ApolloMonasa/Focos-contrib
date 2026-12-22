@@ -38,6 +38,20 @@ WORKLOADS = {
     "uniform_random": ("Uniform random", COBALT, "6,3", "square"),
     "sequential": ("Sequential", VERMILION, "2.5,2.5", "triangle"),
 }
+WORKLOAD_SPECS = {
+    "hot_random": ("Hot random", TEAL, "", "circle"),
+    "hnsw_trace": ("HNSW trace", PURPLE_META, "8,3,2,3", "diamond"),
+    "uniform_random": ("Uniform random", COBALT, "6,3", "square"),
+    "sequential": ("Sequential", VERMILION, "2.5,2.5", "triangle"),
+}
+WORKLOAD_ORDER = ("hot_random", "hnsw_trace", "uniform_random", "sequential")
+
+
+def active_workloads_from(rows):
+    present = {row["workload"] for row in rows}
+    if present == set(WORKLOADS):
+        return dict(WORKLOADS)
+    return {name: WORKLOAD_SPECS[name] for name in WORKLOAD_ORDER if name in present}
 
 
 class Svg:
@@ -214,11 +228,14 @@ def format_cache_mode(label, blocks):
 def comparison(data, path):
     summary = {(row["workload"], row["config_label"]): row for row in data["summary"]}
     values = list(summary.values())
+    active = active_workloads_from(values)
+    is_legacy3 = list(active) == list(WORKLOADS)
     meta = data["protocol_metadata"]
     svg = Svg(472, "FAT32 block cache · paired comparison")
     header_band(svg, meta, "Paired AB/BA Evaluation", values[0]["n_rounds"], "interleaved")
 
-    b0_blk, b1_blk = (summary[("hot_random", lbl)]["bcache_blocks"] for lbl in ("B0", "B1"))
+    first_w = next(iter(active))
+    b0_blk, b1_blk = (summary[(first_w, lbl)]["bcache_blocks"] for lbl in ("B0", "B1"))
 
     # Unified top scientific legend strip (y=75)
     b0_text = format_cache_mode("B0", b0_blk)
@@ -272,32 +289,50 @@ def comparison(data, path):
     svg.text(p3_l, 106, "(c) Cache hit rate & software buffer budget", size=13, bold=True)
     hit_y = draw_frame_and_yaxis(svg, p3_l, p3_r, c1_top, c1_bot, 100.0, "Hit rate (%)", pct=True)
 
-    bar_w = 22
-    short_names = {
-        "hot_random": "Hot random",
-        "uniform_random": "Uniform random",
-        "sequential": "Sequential",
-    }
+    if is_legacy3:
+        bar_w = 22
+        dx_pair = 14
+        short_names = {
+            "hot_random": "Hot random",
+            "uniform_random": "Uniform random",
+            "sequential": "Sequential",
+        }
+        group_centers = [54 + idx * 96 for idx in range(len(active))]
+        x_label_size = 11
+    else:
+        bar_w = 18
+        dx_pair = 11
+        short_names = {
+            "hot_random": "Hot rand.",
+            "hnsw_trace": "HNSW trace",
+            "uniform_random": "Uniform",
+            "sequential": "Sequential",
+        }
+        n_w = len(active)
+        span = 300.0 / n_w
+        group_centers = [span * (idx + 0.5) for idx in range(n_w)]
+        x_label_size = 9.8
 
-    for idx, workload in enumerate(WORKLOADS):
+    for idx, workload in enumerate(active):
         w_name = short_names[workload]
+        offset_x = group_centers[idx]
         # Centers in panel (a), (b), (c1)
-        c1 = p1_l + 54 + idx * 96
-        c2 = p2_l + 54 + idx * 96
-        c3 = p3_l + 54 + idx * 96
+        c1 = p1_l + offset_x
+        c2 = p2_l + offset_x
+        c3 = p3_l + offset_x
 
         for px_c, bot in ((c1, bottom), (c2, bottom), (c3, c1_bot)):
             svg.line(px_c, bot, px_c, bot + 4, AXIS_INK, 1.15)
-        svg.text(c1, bottom + 19, w_name, size=11, anchor="middle", color=INK, weight=500)
-        svg.text(c2, bottom + 19, w_name, size=11, anchor="middle", color=INK, weight=500)
-        svg.text(c3, c1_bot + 17, w_name, size=10.5, anchor="middle", color=INK, weight=500)
+        svg.text(c1, bottom + 19, w_name, size=x_label_size, anchor="middle", color=INK, weight=500)
+        svg.text(c2, bottom + 19, w_name, size=x_label_size, anchor="middle", color=INK, weight=500)
+        svg.text(c3, c1_bot + 17, w_name, size=min(x_label_size, 10.5), anchor="middle", color=INK, weight=500)
 
         r_b0 = summary[workload, "B0"]
         r_b1 = summary[workload, "B1"]
 
         for label, fill, stroke, dx in (
-            ("B0", NAVY, NAVY_DARK, -14),
-            ("B1", VERMILION, VERMILION_DARK, 14),
+            ("B0", NAVY, NAVY_DARK, -dx_pair),
+            ("B1", VERMILION, VERMILION_DARK, dx_pair),
         ):
             row = summary[workload, label]
             # (a) Latency bar + IQR whisker + stemmed p95 diamond
@@ -342,8 +377,8 @@ def comparison(data, path):
             ratio = b0_p50 / b1_p50
             b1_top = min(lat_y(b1_p50) - 4.5, lat_y(r_b1["p95_us"]["median"])) - 10
             lbl = f"{ratio:.2f}×" if ratio < 10 else f"{ratio:.1f}×"
-            svg.rect(c1 + 14 - 16, b1_top - 10, 32, 12.5, "#ffffff", radius=2, opacity=0.88)
-            svg.text(c1 + 14, b1_top, lbl, size=9.8, color=VERMILION_DARK, anchor="middle", bold=True)
+            svg.rect(c1 + dx_pair - 16, b1_top - 10, 32, 12.5, "#ffffff", radius=2, opacity=0.88)
+            svg.text(c1 + dx_pair, b1_top, lbl, size=9.8, color=VERMILION_DARK, anchor="middle", bold=True)
 
         b0_io = r_b0["ctrl_read_submissions"]["median"]
         b1_io = r_b1["ctrl_read_submissions"]["median"]
@@ -351,7 +386,7 @@ def comparison(data, path):
         if b0_io > 0 and b1_io < b0_io:
             red = 100.0 * (1.0 - b1_io / b0_io)
             stack_top = reads_y(b1_io + b1_hits) - 7
-            svg.text(c2 + 14, stack_top, f"-{red:.1f}%", size=9.8,
+            svg.text(c2 + dx_pair, stack_top, f"-{red:.1f}%", size=9.8,
                      color=VERMILION_DARK, anchor="middle", bold=True)
 
     # Panel (c2): Horizontal stacked Software Buffer Budget (KiB) [y=298..376]
@@ -380,7 +415,7 @@ def comparison(data, path):
         ("cache_data_budget_bytes", TEAL, "Cache data"),
     )
     for r_idx, cfg in enumerate(("B0", "B1")):
-        row = summary["hot_random", cfg]
+        row = summary[first_w, cfg]
         ry = c2_top + 11 + r_idx * 30
         svg.text(p3_l - 7, ry + 13, cfg, size=11, color=INK, anchor="end", bold=True)
         cur = 0.0
@@ -527,7 +562,11 @@ def curve_notes(indexed, meta):
                 f"{pin_cap} blocks ({pin_cap / 2:g} KiB): pins all {fat_sectors} FAT sectors, "
                 f"cutting submissions by {cliff:.1f}% ({fmt_num(base_reads)} to {fmt_num(pin_reads)})."
             )
-    hot, seq = reduction("hot_random", 512), reduction("sequential", 512)
+    hot, hnsw, seq = (
+        reduction("hot_random", 512),
+        reduction("hnsw_trace", 512),
+        reduction("sequential", 512),
+    )
     if hot is not None and seq is not None:
         single_pass = (
             params.get("requests", 0) * params.get("req_bytes", 0)
@@ -538,12 +577,17 @@ def curve_notes(indexed, meta):
             if single_pass
             else f"sequential I/O drops {seq:.1f}%."
         )
-        notes.append(f"512 blocks (256 KiB): hot-random I/O drops {hot:.1f}%; {seq_clause}")
+        hnsw_clause = f" HNSW-trace I/O drops {hnsw:.1f}%;" if hnsw is not None else ""
+        notes.append(f"512 blocks (256 KiB): hot-random I/O drops {hot:.1f}%;{hnsw_clause} {seq_clause}")
+    elif hnsw is not None:
+        notes.append(f"512 blocks (256 KiB): HNSW-trace I/O drops {hnsw:.1f}%.")
     return notes
 
 
 def capacity_curve(data, path):
     rows = data["capacity_curve_summary"]
+    active = active_workloads_from(rows)
+    is_legacy3 = list(active) == list(WORKLOADS)
     indexed = {(row["workload"], row["bcache_blocks"]): row for row in rows}
     capacities = sorted({blocks for _, blocks in indexed})
     meta = data["protocol_metadata"]
@@ -553,11 +597,12 @@ def capacity_curve(data, path):
 
     # Unified top scientific legend strip (y=76)
     ly = 76
-    for idx, (name, color, dash, shape) in enumerate(WORKLOADS.values()):
-        lx = 28 + idx * 176
+    step_x = 176 if is_legacy3 else 132
+    for idx, (name, color, dash, shape) in enumerate(active.values()):
+        lx = 28 + idx * step_x
         svg.line(lx, ly - 4, lx + 26, ly - 4, color, 2.2, dash=dash)
         svg.marker(lx + 13, ly - 4, shape, color, size=3.8)
-        svg.text(lx + 33, ly, name, size=11, color=INK, weight=500)
+        svg.text(lx + 33, ly, name, size=11 if is_legacy3 else 10.5, color=INK, weight=500)
 
     svg.line(575, ly - 9, 575, ly + 1, INK, 1.35)
     svg.line(571, ly - 9, 579, ly - 9, INK, 1.35)
@@ -640,7 +685,7 @@ def capacity_curve(data, path):
         )
 
         # Draw curves (lines first, then whiskers & distinct geometric markers on top)
-        for workload, (_, color, dash, _) in WORKLOADS.items():
+        for workload, (_, color, dash, _) in active.items():
             prev = None
             for blk in capacities:
                 px = positions[blk]
@@ -650,7 +695,7 @@ def capacity_curve(data, path):
                     svg.line(prev[0], prev[1], px, py, color, 2.15, dash=dash)
                 prev = (px, py)
 
-        for idx_w, (workload, (_, color, _, shape)) in enumerate(WORKLOADS.items()):
+        for idx_w, (workload, (_, color, _, shape)) in enumerate(active.items()):
             for blk in capacities:
                 stat = indexed[workload, blk][metric]
                 px = positions[blk]
@@ -678,10 +723,13 @@ def capacity_curve(data, path):
     svg.write(path)
 
 
-def plot(data, out_dir):
+def plot(data, out_dir, prefix=None):
     out_dir.mkdir(parents=True, exist_ok=True)
     environment = data["protocol_metadata"]["environment"]
-    prefix = "fat32-cache-qemu" if environment == "qemu_riscv64_virt" else "fat32-cache-visionfive2"
+    has_hnsw = any(row["workload"] == "hnsw_trace" for row in data.get("summary", ()))
+    if prefix is None:
+        base = "fat32-hnsw-trace" if has_hnsw else "fat32-cache"
+        prefix = f"{base}-qemu" if environment == "qemu_riscv64_virt" else f"{base}-visionfive2"
     comparison(data, out_dir / f"{prefix}-comparison.svg")
     if data["capacity_curve_summary"]:
         capacity_curve(data, out_dir / f"{prefix}-capacity-curve.svg")
@@ -691,8 +739,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--prefix", help="output SVG filename prefix")
     args = parser.parse_args()
-    plot(json.loads(args.input.read_text(encoding="utf-8")), args.out_dir)
+    plot(json.loads(args.input.read_text(encoding="utf-8")), args.out_dir, args.prefix)
 
 
 if __name__ == "__main__":

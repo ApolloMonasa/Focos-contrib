@@ -109,4 +109,50 @@ python3 -B scripts/plot_fat32_cache.py --input docs/data/fat32-cache-qemu/result
 
 保留 SHA、设备/固件、镜像、负载和随机种子、预算、预热/清缓存方式、计时范围、每轮结果。图表由脚本生成，标单位、样本数和波动；计时期间关闭逐请求串口输出。
 
-2025 测例用于兼容验收，其耗时与 FAT32 消融分开报告。HNSW 回放是可选存储负载，真实查询和双板比较在全国赛推进。参数与图表清单见 [实验细则](reference/experiment-protocol.md)。
+2025 测例用于兼容验收，其耗时与 FAT32 消融分开报告。以下 HNSW 搜索轨迹回放用于定量分析受限内存图检索的存储层访问特征；真实查询计算与双板比较在全国赛推进。参数与图表清单见 [实验细则](reference/experiment-protocol.md)。
+
+## 真实 HNSW 节点访问轨迹回放（QEMU VirtIO-MMIO，4 负载扩展）
+
+为验证项目立项时“AI 长期记忆索引按需读盘”的访存假设（不改动内核代码与既有真板 `p5` 基准镜像），宿主侧纯标准库脚本 [scripts/gen_hnsw_trace.py](../scripts/gen_hnsw_trace.py) 确定性构建了多层 HNSW 索引（种子 `0x20261105484e5357`，`N = 1,024` 节点、`D = 64` 维归一化向量、32 个主题聚簇、`M = 6`、`M_max0 = 12`、`efConstruction = 48`、`efSearch = 12`、`k = 5`），将 1,024 个节点一对一映射到 4 MiB `/corpus.bin` 的 1,024 个 4 KiB 簇。经暴力精确近邻逐查询核验，覆盖的 9 条独立查询取得 **`Recall@5 = 1.0000`（45/45）**。
+
+轨迹统计（[trace_manifest.json](data/fat32-hnsw-trace-qemu/trace_manifest.json)）：上层导航图（`L1+`）占 **`24.51%`**（251 次读），底层 `Layer 0` 占 **`75.49%`**（773 次读），平均每条查询触碰 **`115.44` 个唯一簇**（约 924 个数据扇区），其中 8 个入口/Hub 节点在 9 条查询中均被重复访问（9/9，Top-16 簇占 11.52%，Top-64 占 28.71%）。
+
+```sh
+python3 -B scripts/gen_hnsw_trace.py --write
+python3 -B scripts/fat32_cache_bench.py --workloads all4 --out-dir docs/data/fat32-hnsw-trace-qemu
+python3 -B scripts/plot_fat32_cache.py --input docs/data/fat32-hnsw-trace-qemu/results.json --out-dir docs/figures --prefix fat32-hnsw-trace-qemu
+```
+
+### QEMU 7 轮 AB/BA 与 9 点 × 7 轮容量消融（`2f101df`，308 行原始数据）
+
+> **边界说明**：本组数据仅衡量真实 HNSW 搜索节点轨迹在 QEMU VirtIO-MMIO 上的存储层块提交与缓存命中率，**不包含向量距离计算，不代表端到端查询延迟或 VisionFive2 物理 SD 实测耗时**。
+
+| 负载 | B0 (0 块) 整轮 ms / 读提交 | B1 (512 块) 整轮 ms / 读提交 | B1 命中率 / 降幅 | 1,024 块读提交 / 命中率 |
+| --- | ---: | ---: | ---: | ---: |
+| `hot_random` | 1006.07 / 17,408 | 395.50 / 1,145 | 93.42% / -93.42% | 1,129 / 93.51% |
+| `hnsw_trace` | 1009.31 / 17,408 | 671.69 / 8,137 | 53.26% / -53.26% | **6,881 / 60.47%** |
+| `uniform_random` | 1040.62 / 17,408 | 665.54 / 7,713 | 55.69% / -55.69% | 7,129 / 59.05% |
+| `sequential` | 1033.10 / 17,408 | 684.94 / 8,201 | 52.89% / -52.89% | 8,201 / 52.89% |
+
+**核心发现（LRU 扫描污染）**：尽管 `hnsw_trace` 的入口 Hub 节点跨查询复用率远高于均匀随机读，但在普通单队列 LRU 缓存下，容量处于 `64`（8,201 次）、`256`（8,177 次）和 `512` 块（8,137 次）时，其读提交**反而均高于 `uniform_random`**（8,137 / 7,977 / 7,713 次）。原因在于每条查询平均访问 `115.44` 个唯一簇（约 924 个数据扇区），缓存小于单次查询工作集时，底层 `Layer 0` 扩展会将刚读入的高频入口节点在下一条查询开始前冲出缓存；直到容量达到 `1,024` 块（512 KiB > 924 + 9 = 933 块）时，`hnsw_trace` 才骤降至 `6,881` 次（60.47%），反超 `uniform_random`。
+
+### 大索引规模下 FAT32 元数据放大推演
+
+| 索引文件规模 | 4 KiB 簇数 | 跨越 FAT 扇区 | 占 512 块缓存比例 | 单次读最少需槽位 |
+| --- | ---: | ---: | ---: | ---: |
+| 4 MiB（实测） | 1,024 | 9 | 1.76% | 17（8.5 KiB） |
+| 64 MiB（推演） | 16,384 | 129 | 25.20% | 137（68.5 KiB） |
+| 256 MiB（推演） | 65,536 | 513 | 100.20% | 521（260.5 KiB） |
+
+上述两项证据直接导出全国赛 N1 的优化顺序：① 零 `unsafe` FAT32 Extent 游标压缩（消除大索引元数据挤占）；② 同软件预算抗扫描双段替换（SLRU/2Q）+ `fadvise`；③ 只读文件按需缺页 `mmap` + `MADV_WILLNEED` 批量预取。
+
+### VisionFive2 免重刷 `p5` 复现命令（可选真板采集）
+
+```text
+mmc dev 1
+fatload mmc 1:3 0x60000000 focos-vf2.bin
+setenv bootargs "focos.user-init=/sbin/fatbench -- --dev=mmcblk0p5 --workload=hnsw_trace --ab-rounds=7 --b0=0 --b1=512"
+booti 0x60000000 - ${fdtcontroladdr}
+```
+
+[results.json](data/fat32-hnsw-trace-qemu/results.json) · [rounds.csv](data/fat32-hnsw-trace-qemu/rounds.csv) · [轨迹清单](data/fat32-hnsw-trace-qemu/trace_manifest.json) · [4 负载对照图](figures/fat32-hnsw-trace-qemu-comparison.svg) · [4 负载容量曲线](figures/fat32-hnsw-trace-qemu-capacity-curve.svg)

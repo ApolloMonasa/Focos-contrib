@@ -195,7 +195,7 @@ QEMU 与 VisionFive2 使用同一种指令集，固件交接的内存布局和�
 | VisionFive2 冷启动 | 内存交接、时钟抢占与自有 UART 回显 | [启动串口](docs/evidence/BOARD-001-20261218.txt) |
 | SD 写保护与 FAT32 | 整盘与 p3 拒写，p5 同步后断电，24,576 B 逐字节读回 | [存储记录](docs/evidence/IO-FS-001-20261218.txt) |
 | 物理 SD 工具链 | Vim、GCC、Make 完成编辑构建，断电只读复验返回 7、11 | [工具记录](docs/evidence/TOOLS-001-20261220.txt) |
-| FAT32 七轮对照 | 交替运行直通与写穿，另测 9 个容量点 | [真板](docs/data/fat32-cache-visionfive2/results.json) · [QEMU](docs/data/fat32-cache-qemu/results.json) |
+| FAT32 七轮对照 | 交替运行直通与写穿，另测 9 个容量点（含 QEMU HNSW 轨迹 4 负载扩展） | [真板](docs/data/fat32-cache-visionfive2/results.json) · [QEMU](docs/data/fat32-cache-qemu/results.json) · [HNSW 轨迹](docs/data/fat32-hnsw-trace-qemu/results.json) |
 | QEMU 2025 冻结盘 | 双 libc 原 11 组逐项结果与 LTP 扫描缺口 | [验收表](docs/design-report.md#3-region-001-验收总表) · [LTP](docs/reference/issue23-ltp.md) |
 | 参考 Linux 差分 | 五组 251/251 一致 | [版本与分组](docs/design-report.md#31-自动化回归与参考-linux-差分) · [契约](specs/CORE-001.md) |
 

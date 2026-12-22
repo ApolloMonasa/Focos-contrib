@@ -32,7 +32,20 @@ WORKLOAD_SEED = 0x202612080009CAFE
 HOT_BYTES = 128 * 1024
 MASK = (1 << 64) - 1
 WORKLOADS = ("hot_random", "uniform_random", "sequential")
+WORKLOADS_ALL4 = ("hot_random", "hnsw_trace", "uniform_random", "sequential")
 DEFAULT_CURVE = "0,4,8,16,17,64,256,512,1024"
+_HNSW_TRACE_CACHE = None
+
+
+def load_hnsw_trace():
+    global _HNSW_TRACE_CACHE
+    if _HNSW_TRACE_CACHE is None:
+        if __package__:
+            from . import gen_hnsw_trace as hnsw
+        else:
+            import gen_hnsw_trace as hnsw
+        _HNSW_TRACE_CACHE = hnsw.build_trace()
+    return _HNSW_TRACE_CACHE
 QEMU_NOTE = ("QEMU VirtIO-MMIO validates the cache, telemetry and plotting pipeline. "
              "Board performance requires physical VisionFive2 SD measurements (#2/#3/#6).")
 METRICS = (
@@ -149,6 +162,11 @@ def workload_offsets(workload, requests, req_bytes, file_bytes=CORPUS_BYTES,
     total = file_bytes // req_bytes
     hot = min(total, max(1, hot_bytes // req_bytes))
     rng = splitmix64(seed)
+    if workload == "hnsw_trace":
+        trace, _ = load_hnsw_trace()
+        for index in range(requests):
+            yield (trace[index % len(trace)] % total) * req_bytes
+        return
     for index in range(requests):
         if workload == "sequential":
             block = index % total
@@ -217,10 +235,10 @@ def parse_serial(serial):
         raise ValueError("serial capture ended before FATBENCH_DONE")
 
 
-def collect_batch(batch, schedule_entry, sequence, params, checksums):
+def collect_batch(batch, schedule_entry, sequence, params, checksums, workloads=WORKLOADS):
     number, label, blocks = schedule_entry
-    if [row["workload"] for row in batch] != list(WORKLOADS):
-        raise ValueError(f"run {sequence}: expected workloads {WORKLOADS}")
+    if [row["workload"] for row in batch] != list(workloads):
+        raise ValueError(f"run {sequence}: expected workloads {workloads}")
     for result in batch:
         for field, expected in {
             "round": number, "bcache_blocks": blocks, "cache_capacity_blocks": blocks,
@@ -274,14 +292,14 @@ def command_output(*args):
     return subprocess.check_output(args, cwd=ROOT, text=True).strip()
 
 
-def qemu_command(qemu, kernel, image, device, number, blocks, params):
+def qemu_command(qemu, kernel, image, device, number, blocks, params, workload_flag="all"):
     return [
         qemu, "-machine", "virt", "-bios", "default", "-m", "128M", "-smp", "1",
         "-nographic", "-no-reboot",
         "-drive", f"file={str(image).replace(',', ',,')},if=none,format=raw,id=x0,readonly=on",
         "-device", "virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0",
         "-append", (f"focos.bcache={blocks} rdinit=/sbin/fatbench -- --dev={device} "
-                    f"--file=corpus.bin --workload=all --bcache={blocks} --round={number} "
+                    f"--file=corpus.bin --workload={workload_flag} --bcache={blocks} --round={number} "
                     f"--requests={params['requests']} --req-bytes={params['req_bytes']} "
                     f"--seed={params['seed']}"),
         "-kernel", str(kernel),
@@ -317,6 +335,13 @@ def import_batches(paths):
 
 
 def execute(args, image, image_meta):
+    workload_flag = getattr(args, "workloads", "all")
+    if workload_flag == "all":
+        workloads = WORKLOADS
+    elif workload_flag == "all4":
+        workloads = WORKLOADS_ALL4
+    else:
+        workloads = (workload_flag,)
     params = {"requests": args.requests, "req_bytes": args.req_bytes, "file_bytes": CORPUS_BYTES,
               "hot_bytes": HOT_BYTES, "seed": f"0x{WORKLOAD_SEED:016x}"}
     with image.open("rb") as file:
@@ -324,7 +349,8 @@ def execute(args, image, image_meta):
         corpus = file.read(CORPUS_BYTES)
     checksums = {workload: boundary_checksum(
         corpus, workload_offsets(workload, args.requests, args.req_bytes), args.req_bytes
-    ) for workload in WORKLOADS}
+    ) for workload in workloads}
+    hnsw_profile = load_hnsw_trace()[1] if "hnsw_trace" in workloads else None
     schedules = [interleaved_schedule(args.rounds, args.b0_blocks, args.b1_blocks),
                  list(capacity_schedule(args.curve_rounds, args.capacity_curve))]
     external = bool(args.from_serial_log)
@@ -352,12 +378,14 @@ def execute(args, image, image_meta):
             "excluded": "Mount/open, cold reset, stat collection, close/unmount and serial output",
         },
         "image": image_meta,
-        "workload_params": {**params, "workloads": WORKLOADS, "concurrency": 1,
+        "workload_params": {**params, "workloads": workloads, "concurrency": 1,
                             "expected_checksums": checksums},
         "schedule": {"primary": schedules[0], "capacity_curve": schedules[1]},
         "summary_method": "Median and inclusive interpolated quartiles across rounds; IQR = q75 - q25",
         "ctrl_read_submissions_label": "Host-to-controller read submissions (主机向控制器提交读请求数)",
     }
+    if hnsw_profile is not None:
+        metadata["hnsw_trace_profile"] = hnsw_profile
     if external:
         metadata["image_provenance"] = "Locally generated reference; serial checksum verifies sampled bytes"
         metadata["serial_sources"] = [
@@ -390,7 +418,8 @@ def execute(args, image, image_meta):
             host_os_medium="Host page cache and storage caches left in their default state",
         )
         metadata["qemu_command_template"] = qemu_command(
-            args.qemu, "<kernel>", "<image>", args.device, "<round>", "<blocks>", params
+            args.qemu, "<kernel>", "<image>", args.device, "<round>", "<blocks>", params,
+            workload_flag,
         )
 
     sequence = 0
@@ -404,17 +433,19 @@ def execute(args, image, image_meta):
                 batch = next(imported, None)
                 if batch is None:
                     raise ValueError(f"serial capture missing batch for {entry}")
-                rows.extend(collect_batch(batch, entry, sequence, params, checksums))
+                rows.extend(collect_batch(batch, entry, sequence, params, checksums, workloads))
             else:
                 failure_log = args.out_dir / f"qemu-failure-{sequence}.log"
                 number, _, blocks = entry
-                command = qemu_command(args.qemu, kernel, image, args.device, number, blocks, params)
+                command = qemu_command(
+                    args.qemu, kernel, image, args.device, number, blocks, params, workload_flag
+                )
                 batch, hz, serial = run_qemu(command, args.timeout, failure_log)
                 try:
                     if metadata["timebase_hz"] not in (None, hz):
                         raise ValueError(f"QEMU timebase changed to {hz} Hz")
                     metadata["timebase_hz"] = hz
-                    rows.extend(collect_batch(batch, entry, sequence, params, checksums))
+                    rows.extend(collect_batch(batch, entry, sequence, params, checksums, workloads))
                 except (KeyError, TypeError, ValueError, ZeroDivisionError):
                     failure_log.write_text(serial, encoding="utf-8")
                     raise
@@ -441,6 +472,9 @@ def main():
     parser.add_argument("--curve-rounds", type=int, default=7)
     parser.add_argument("--qemu", default="qemu-system-riscv64")
     parser.add_argument("--timeout", type=float, default=30, help="seconds per QEMU process")
+    parser.add_argument("--workloads", default="all",
+                        choices=("all", "all4", *WORKLOADS_ALL4),
+                        help="workload selector ('all' keeps original 3; 'all4' adds hnsw_trace)")
     parser.add_argument("--device", default="vda", help="QEMU guest block device name")
     parser.add_argument("--from-serial-log", type=Path, action="append", default=[],
                         help="import VisionFive2 primary captures in AB/BA order (repeatable)")
