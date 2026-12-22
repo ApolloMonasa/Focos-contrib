@@ -374,6 +374,15 @@ pub trait Filesystem: Send + Sync {
     fn lookup(&self, parent: u64, name: &str) -> Result<Option<Metadata>, FsError>;
     fn read_dir(&self, dir_ino: u64) -> Result<Vec<DirEntry>, FsError>;
     fn read_at(&self, ino: u64, offset: u64, buf: &mut [u8]) -> Result<usize, FsError>;
+    fn read_at_hinted(
+        &self,
+        ino: u64,
+        offset: u64,
+        buf: &mut [u8],
+        _hint: crate::block::ReadHint,
+    ) -> Result<usize, FsError> {
+        self.read_at(ino, offset, buf)
+    }
     fn write_at(&self, ino: u64, offset: u64, data: &[u8]) -> Result<usize, FsError>;
     /// 原子追加写入文件末尾，返回 `(新文件末尾偏移, 写入字节数)`。
     fn append_at(&self, ino: u64, data: &[u8]) -> Result<(u64, usize), FsError> {

@@ -56,9 +56,10 @@ QEMU 与 VisionFive2 使用同一种指令集，固件交接的内存布局和�
 
 - **扇区索引**：以 512 B 为单位预分配槽位，用链式哈希查找扇区，槽内的侵入式双向索引维护最近最少使用（LRU）顺序。
 - **失败处理**：读成功后才替换队尾，读失败保留原条目。写穿先提交设备，失败就使旧槽失效，并把错误返回调用者。
-- **对照配置**：同一开关在直通模式 B0（0 块）和定容模式 B1 之间切换。`/sys/block/<dev>/{stats,cache_blocks,reset}` 支持查看控制器提交次数、在线调容和用 `cold` 清空缓存与计数。
+- **对照配置**：同一开关在直通模式 B0（0 块）和定容模式 B1 之间切换，并进一步支持 `lru`、`2q`（1,024 项幽灵环）、`slru` 双段抗扫描策略、FAT32 连续簇 Extent 区间缓存与 `fadvise64(POSIX_FADV_NOREUSE)` 跨层提示。`/sys/block/<dev>/{stats,cache_blocks,reset,cache_policy,fat_extents}` 统一导出控制器提交与总软件内存预算。
 - **热点复用**：VisionFive2 同卡 p5 上交替运行两种配置 7 轮。B1 取 512 块时，热点随机读整轮中位耗时从 5251.685 ms 降至 814.7685 ms，提速 **6.45x**，读提交减少 **93.42%**。
 - **容量阈值**：固定顺序读每次访问 9 个 FAT 扇区和 8 个数据扇区。在 4 到 16 块间实测的 4、8、16 块均发生循环逐出，命中率为 0%。从 16 增至 17 块后，9 个 FAT 扇区得以保留，读提交从 17,408 降至 8,201，减少 **52.89%**。
+- **64 MiB 落盘 HNSW 三层同预算加速**：在物理 SD 卡 64 MiB 图索引（16,384 簇、129 个 FAT 扇区，零跨查询用户态缓存，`Recall@5 = 0.9667`）上，32 B Extent 缓存消除 64/128 块下的 FAT 链抖动悬崖（物理读 **-94.05%**、总耗时提速 **18.42x**）；在 `<= 278,528 B` 严格同预算下，`SLRU + fadvise(NOREUSE) + Extent` 将单查询 p50 从 `640.54 ms` 降至 **`121.54 ms`（提速 5.27x，物理 SD 读再降 19.04%）**。
 
 这个阈值由实验卷的簇链布局和访问顺序决定。继续增大容量时，单遍顺序读没有可复用的数据扇区，随机读却可能再次访问同一块。
 
@@ -104,7 +105,7 @@ QEMU 与 VisionFive2 使用同一种指令集，固件交接的内存布局和�
 - **固定输入**：每组将同一个静态 ELF 分别交给 FocOS 和参考 RISC-V Linux `6.18.63-0-lts`，避免两次构建引入程序差异。
 - **逐项对照**：日志、调度、挂载命名空间、凭据与权限、锁页与资源限额五组历史差分共 **251/251** 一致。
 - **独立核验**：临时 Ext4 卷卸载后由宿主检查文件系统一致性，读回映射写入的字节与时间戳。源码审阅另查内核是否针对测例路径硬编码。
-- **持续回归**：`make check` 覆盖格式、静态检查、132 项宿主 Rust 单测、98 项 Python 单测和 QEMU 回归。`make vf2-smoke` 用双核 QEMU 检查真板构建的启动仲裁与跨实例读回。
+- **持续回归**：`make check` 覆盖格式、静态检查、134 项宿主 Rust 单测、102 项 Python 单测和 QEMU 回归。`make vf2-smoke` 用双核 QEMU 检查真板构建的启动仲裁与跨实例读回。
 
 参考 Linux 差分需要额外提供内核镜像。默认回归只跑 FocOS，差分结果也只说明这些契约覆盖的行为一致。
 
@@ -134,7 +135,7 @@ QEMU 与 VisionFive2 使用同一种指令集，固件交接的内存布局和�
 - [区域赛验收](docs/design-report.md#3-region-001-验收总表)尚未全套通过。`libctest-glibc` 剩余 38 项，`lmbench-glibc` 未完成全组复验，两套 LTP 均有非零退出和超时。真板未跑完整 12 组。
 - [CORE-001](specs/CORE-001.md) 尚未支持 `SIGEV_THREAD`、用户命名空间或 pidfd 的 `setns`、多核对称处理（SMP）、多核 `cpuset` 和物理网卡等能力。
 - 真板 p3 是 FAT16，挂载返回 `EINVAL`，该次 `sdcheck` 未通过。缺少实时时钟（RTC）初值时，文件时间采用单调时基，热复位后 `make` 可能报告时间戳超前，同秒修改也有漏编风险。
-- LoongArch64、星云 2K1000LA、当届新增兼容测试与复杂负载，以及真实按需读盘的分层可导航小世界图（HNSW）检索留待[全国赛 N1](docs/roadmap.md)。
+- LoongArch64、星云 2K1000LA、当届新增兼容测试与复杂负载，以及只读文件按需缺页 `mmap` + `MADV_WILLNEED` 预取与双板向量检索对比留待[全国赛 N1](docs/roadmap.md)。
 
 ## 成果展示
 
@@ -188,6 +189,10 @@ QEMU 与 VisionFive2 使用同一种指令集，固件交接的内存布局和�
 | --- | --- |
 | ![VirtIO 对照](./docs/figures/fat32-cache-qemu-comparison.svg) | ![VirtIO 容量](./docs/figures/fat32-cache-qemu-capacity-curve.svg) |
 
+| VisionFive2 物理 SD · 64 MiB HNSW 四模式消融 | VisionFive2 物理 SD · 64 MiB HNSW 容量曲线 |
+| --- | --- |
+| ![VisionFive2 HNSW 消融](./docs/figures/hnsw-storage-visionfive2-ablation.svg) | ![VisionFive2 HNSW 容量曲线](./docs/figures/hnsw-storage-visionfive2-capacity-curve.svg) |
+
 ### 核心实测证据索引
 
 | 环境与操作 | 核对结果 | 仓库记录 |
@@ -196,6 +201,7 @@ QEMU 与 VisionFive2 使用同一种指令集，固件交接的内存布局和�
 | SD 写保护与 FAT32 | 整盘与 p3 拒写，p5 同步后断电，24,576 B 逐字节读回 | [存储记录](docs/evidence/IO-FS-001-20261218.txt) |
 | 物理 SD 工具链 | Vim、GCC、Make 完成编辑构建，断电只读复验返回 7、11 | [工具记录](docs/evidence/TOOLS-001-20261220.txt) |
 | FAT32 七轮对照 | 交替运行直通与写穿，另测 9 个容量点（含 QEMU HNSW 轨迹 4 负载扩展） | [真板](docs/data/fat32-cache-visionfive2/results.json) · [QEMU](docs/data/fat32-cache-qemu/results.json) · [HNSW 轨迹](docs/data/fat32-hnsw-trace-qemu/results.json) |
+| 64 MiB HNSW 存储加速 | 三层零 `unsafe` 加速（Extent + 2Q/SLRU + `fadvise`），同预算 `<= 278.5 KiB` 真板 p50 提速 5.38x、消除 129-FAT 抖动悬崖 18.51x | [真板数据](docs/data/hnsw-storage-visionfive2/results.json) · [真板串口](docs/evidence/HNSW-001-20261222.txt) · [QEMU 数据](docs/data/hnsw-storage-qemu/results.json) |
 | QEMU 2025 冻结盘 | 双 libc 原 11 组逐项结果与 LTP 扫描缺口 | [验收表](docs/design-report.md#3-region-001-验收总表) · [LTP](docs/reference/issue23-ltp.md) |
 | 参考 Linux 差分 | 五组 251/251 一致 | [版本与分组](docs/design-report.md#31-自动化回归与参考-linux-差分) · [契约](specs/CORE-001.md) |
 

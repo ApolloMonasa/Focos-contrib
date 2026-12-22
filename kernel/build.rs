@@ -74,6 +74,7 @@ fn main() {
             ("init", "sbin/init"),
             ("runner", "sbin/runner"),
             ("fatbench", "sbin/fatbench"),
+            ("hnswbench", "sbin/hnswbench"),
             ("boardcheck", "sbin/boardcheck"),
             ("sdcheck", "sbin/sdcheck"),
         ] {

@@ -19,6 +19,12 @@ pub struct Fat32Filesystem<D: BlockDevice + Send + 'static> {
     inner: Mutex<Fat32Fs<D>>,
 }
 
+impl<D: BlockDevice + Send + 'static> Drop for Fat32Filesystem<D> {
+    fn drop(&mut self) {
+        self.inner.lock().clear_extents_budget();
+    }
+}
+
 impl<D: BlockDevice + Send + 'static> Fat32Filesystem<D> {
     pub fn new(fs: Fat32Fs<D>) -> Self {
         Self::with_dir_mask(fs, 0o022)
@@ -135,6 +141,16 @@ impl<D: BlockDevice + Send + 'static> Filesystem for Fat32Filesystem<D> {
 
     fn read_at(&self, ino: u64, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         self.inner.lock().read_at(ino, offset, buf)
+    }
+
+    fn read_at_hinted(
+        &self,
+        ino: u64,
+        offset: u64,
+        buf: &mut [u8],
+        hint: crate::block::ReadHint,
+    ) -> Result<usize, FsError> {
+        self.inner.lock().read_at_hinted(ino, offset, buf, hint)
     }
 
     fn write_at(&self, ino: u64, offset: u64, data: &[u8]) -> Result<usize, FsError> {

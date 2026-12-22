@@ -3309,6 +3309,7 @@ impl Scheduler {
                 if (c as i64) < 0 || d > 5 {
                     return Err(EINVAL);
                 }
+                node.set_fadvise(b as u64, c as u64, d);
                 0
             }
             nr::MEMFD_CREATE => {

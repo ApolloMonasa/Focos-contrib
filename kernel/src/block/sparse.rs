@@ -11,7 +11,7 @@ use spin::Mutex;
 
 use super::{
     BLOCK_SIZE, BlockCache, BlockDevice, BlockDeviceTelemetry, BlockError, CacheConfigError,
-    ControllerStats,
+    CachePolicy, ControllerStats, ReadHint,
 };
 
 /// 线程安全的共享块设备接口，供 `/dev` 块节点与挂载文件系统共用。
@@ -43,6 +43,33 @@ pub trait SharedBlockDevice: Send + Sync {
 
     fn reset_telemetry(&self, _drop_cache: bool) -> Result<(), BlockError> {
         Err(BlockError::Unsupported)
+    }
+
+    fn read_block_hinted(
+        &self,
+        block: u64,
+        buffer: &mut [u8],
+        _hint: ReadHint,
+    ) -> Result<(), BlockError> {
+        self.read_block(block, buffer)
+    }
+
+    fn configure_cache_policy(&self, _policy: CachePolicy) -> Result<(), CacheConfigError> {
+        Err(CacheConfigError::Unsupported)
+    }
+
+    fn set_fat_extents_enabled(&self, _enabled: bool) -> Result<(), CacheConfigError> {
+        Err(CacheConfigError::Unsupported)
+    }
+
+    fn fat_extents_enabled(&self) -> bool {
+        false
+    }
+
+    fn update_fat_extent_bytes(&self, _prev_bytes: usize, _next_bytes: usize) {}
+
+    fn cache_generation(&self) -> u64 {
+        0
     }
 }
 
@@ -144,6 +171,38 @@ impl<D: BlockDevice + Send> SharedBlockDevice for CachedBlockDevice<D> {
         self.inner.lock().reset_telemetry(drop_cache);
         Ok(())
     }
+
+    fn read_block_hinted(
+        &self,
+        block: u64,
+        buffer: &mut [u8],
+        hint: ReadHint,
+    ) -> Result<(), BlockError> {
+        self.inner.lock().read_block_hinted(block, buffer, hint)
+    }
+
+    fn configure_cache_policy(&self, policy: CachePolicy) -> Result<(), CacheConfigError> {
+        self.inner.lock().configure_policy(policy)
+    }
+
+    fn set_fat_extents_enabled(&self, enabled: bool) -> Result<(), CacheConfigError> {
+        self.inner.lock().set_fat_extents_enabled(enabled);
+        Ok(())
+    }
+
+    fn fat_extents_enabled(&self) -> bool {
+        self.inner.lock().fat_extents_enabled()
+    }
+
+    fn update_fat_extent_bytes(&self, prev_bytes: usize, next_bytes: usize) {
+        self.inner
+            .lock()
+            .update_fat_extent_bytes(prev_bytes, next_bytes);
+    }
+
+    fn cache_generation(&self) -> u64 {
+        self.inner.lock().cache_generation()
+    }
 }
 
 /// 将 `Arc<dyn SharedBlockDevice>` 适配为独占所有权的 `BlockDevice` 传给文件系统后端。
@@ -173,6 +232,27 @@ impl BlockDevice for ArcBlockDevice {
 
     fn reset_controller_stats(&mut self) {
         self.0.reset_controller_stats();
+    }
+
+    fn read_block_hinted(
+        &mut self,
+        block: u64,
+        buffer: &mut [u8],
+        hint: ReadHint,
+    ) -> Result<(), BlockError> {
+        self.0.read_block_hinted(block, buffer, hint)
+    }
+
+    fn fat_extents_enabled(&self) -> bool {
+        self.0.fat_extents_enabled()
+    }
+
+    fn update_fat_extent_bytes(&mut self, prev_bytes: usize, next_bytes: usize) {
+        self.0.update_fat_extent_bytes(prev_bytes, next_bytes);
+    }
+
+    fn cache_generation(&self) -> u64 {
+        self.0.cache_generation()
     }
 }
 
@@ -218,6 +298,35 @@ impl SharedBlockDevice for ReadOnlySharedBlockDevice {
 
     fn reset_telemetry(&self, drop_cache: bool) -> Result<(), BlockError> {
         self.0.reset_telemetry(drop_cache)
+    }
+
+    fn read_block_hinted(
+        &self,
+        block: u64,
+        buffer: &mut [u8],
+        hint: ReadHint,
+    ) -> Result<(), BlockError> {
+        self.0.read_block_hinted(block, buffer, hint)
+    }
+
+    fn configure_cache_policy(&self, policy: CachePolicy) -> Result<(), CacheConfigError> {
+        self.0.configure_cache_policy(policy)
+    }
+
+    fn set_fat_extents_enabled(&self, enabled: bool) -> Result<(), CacheConfigError> {
+        self.0.set_fat_extents_enabled(enabled)
+    }
+
+    fn fat_extents_enabled(&self) -> bool {
+        self.0.fat_extents_enabled()
+    }
+
+    fn update_fat_extent_bytes(&self, prev_bytes: usize, next_bytes: usize) {
+        self.0.update_fat_extent_bytes(prev_bytes, next_bytes);
+    }
+
+    fn cache_generation(&self) -> u64 {
+        self.0.cache_generation()
     }
 }
 
@@ -300,6 +409,42 @@ impl SharedBlockDevice for PartitionBlockDevice {
 
     fn reset_telemetry(&self, drop_cache: bool) -> Result<(), BlockError> {
         self.inner.reset_telemetry(drop_cache)
+    }
+
+    fn read_block_hinted(
+        &self,
+        block: u64,
+        buffer: &mut [u8],
+        hint: ReadHint,
+    ) -> Result<(), BlockError> {
+        if buffer.len() != BLOCK_SIZE {
+            return Err(BlockError::InvalidBufferLength);
+        }
+        if block >= self.block_count {
+            return Err(BlockError::OutOfBounds);
+        }
+        self.inner
+            .read_block_hinted(self.start_block + block, buffer, hint)
+    }
+
+    fn configure_cache_policy(&self, policy: CachePolicy) -> Result<(), CacheConfigError> {
+        self.inner.configure_cache_policy(policy)
+    }
+
+    fn set_fat_extents_enabled(&self, enabled: bool) -> Result<(), CacheConfigError> {
+        self.inner.set_fat_extents_enabled(enabled)
+    }
+
+    fn fat_extents_enabled(&self) -> bool {
+        self.inner.fat_extents_enabled()
+    }
+
+    fn update_fat_extent_bytes(&self, prev_bytes: usize, next_bytes: usize) {
+        self.inner.update_fat_extent_bytes(prev_bytes, next_bytes);
+    }
+
+    fn cache_generation(&self) -> u64 {
+        self.inner.cache_generation()
     }
 }
 

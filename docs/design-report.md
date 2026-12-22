@@ -68,15 +68,15 @@ QEMU `virt` 由固件交接内核。VisionFive2 的 U-Boot `booti` 读取 64 字
 
 同一份磁盘数据可以出现在不同任务的目录树中。为了让挂载与卸载只改变相应的视图，`SharedVfsCore` 持有共享后端，`MountNamespace` 保存每个挂载视图。原生 `ProcFs`、`SysFs`、`DevFs` 分别暴露进程、块统计和设备。`/dev/loop0..7` 用文件模拟块设备，`LO_FLAGS_AUTOCLEAR` 先标记待解绑，再随引用释放完成解绑。
 
-`rsext4` 提供可读写 Ext4，承载原版比赛和 Alpine 工具镜像。自研 [Fat32Fs](../kernel/src/fs/fat32.rs) 严格检查引导扇区参数块（BPB），支持长短文件名、跨簇读写、簇链分配回收与同步落盘。
+`rsext4` 提供可读写 Ext4，承载原版比赛和 Alpine 工具镜像。自研 [Fat32Fs](../kernel/src/fs/fat32.rs) 严格检查引导扇区参数块（BPB），支持长短文件名、跨簇读写、簇链分配回收与同步落盘；并可按需开启按 inode 游程编码的连续簇区间缓存（Extent Cache，修改/截断/删除/卸载及冷重置时自动失效），消除大文件的重复 FAT 链遍历。
 
-[BlockCache](../kernel/src/block/cache.rs) 在驱动上方按 512 B 扇区工作。缓存初始化时预分配槽位，通过链式哈希查找扇区，并用槽内双向索引维护最近最少使用（LRU）顺序。容量为零走 B0 直通，固定容量走 B1。读成功才替换 `lru_tail`，写穿先提交下层，失败则失效旧槽并传播错误。`focos.bcache=<N>` 指定初值。`/sys/block/<dev>/{stats,cache_blocks,reset}` 分别提供控制器提交统计、在线调容和重置，写 `cold` 同时清空缓存与计数。
+[BlockCache](../kernel/src/block/cache.rs) 在驱动上方按 512 B 扇区工作。缓存初始化时预分配槽位（`SlotMeta` 固定 24 B），通过链式哈希查找扇区，并用侵入式双向索引维护试用段（Probation）与保护段（Protected，上限 `3/4`），支持默认 `lru`、带 1,024 项幽灵环的 `2q` 及配合 `fadvise64(POSIX_FADV_NOREUSE)` 只读提示的 `slru` 三种策略。容量为零走 B0 直通，固定容量走写穿缓存。读成功才替换淘汰槽，写穿先提交下层，失败则失效旧槽并传播错误。`focos.bcache=<N>` 指定初值。`/sys/block/<dev>/{stats,cache_blocks,reset,cache_policy,fat_extents}` 提供控制器统计、在线调容、冷重置、替换策略切换与 FAT32 Extent 开关，并将幽灵环和 Extent 字节一并计入 `total_software_budget_bytes`。
 
 ## 3. REGION-001 验收总表
 
 ### 3.1 自动化回归与参考 Linux 差分
 
-[Makefile](../Makefile) 的 `make check` 运行 rustfmt、Clippy（`-D warnings`）、132 项宿主 Rust 单测和 98 项 Python 单测。QEMU 验证 128M/1G 启动、VirtIO 落盘，`process_smoke.py` 在 Ext4 卸载后调用 `e2fsck -fn` 和 `debugfs`。另跑 `make vf2-smoke`，用双核 QEMU 检查 VisionFive2 构建的启动仲裁、抢占、串口和临时 FAT32 盘跨实例读回。两条命令在原验收记录中均通过。
+[Makefile](../Makefile) 的 `make check` 运行 rustfmt、Clippy（`-D warnings`）、134 项宿主 Rust 单测和 102 项 Python 单测。QEMU 验证 128M/1G 启动、VirtIO 落盘，`process_smoke.py` 在 Ext4 卸载后调用 `e2fsck -fn` 和 `debugfs`。另跑 `make vf2-smoke`，用双核 QEMU 检查 VisionFive2 构建的启动仲裁、抢占、串口和临时 FAT32 盘跨实例读回。两条命令均通过。
 
 默认回归只在 FocOS 上执行契约程序。为核对相同输入在参考系统中的行为，历史差分运行时另给各脚本传入 `--linux-kernel`，每组将同一个静态 ELF 分别交给 FocOS 和 RISC-V Linux `6.18.63-0-lts`。参考 Image SHA-256 为 `7745b858c72bbd6e1b368e6057f5ec166319da6319ccf2cd0f40e8b609b6e638`。对两端输出逐项比较后，五组 **251/251，零差异**。本次文档整理未重跑参考 Linux。
 
@@ -138,12 +138,20 @@ QEMU `virt` 由固件交接内核。VisionFive2 的 U-Boot `booti` 读取 64 字
 | --- | --- |
 | ![VisionFive2 FAT32 块缓存配对评估](./figures/fat32-cache-visionfive2-comparison.svg) | ![VisionFive2 FAT32 块缓存容量曲线](./figures/fat32-cache-visionfive2-capacity-curve.svg) |
 
+在此基础上，为检验受限内存向量图检索（HNSW）在真实物理 SD 卡上的存储加速效果，我们在同卡 `mmcblk0p5` 上放置 64 MiB 三层 HNSW 磁盘索引 `/hnsw.idx`（16,384 个 4 KiB 簇、跨越 129 个 FAT 扇区，零跨查询用户态缓存，12 条查询精确核验 `Recall@5 = 0.9667`），在严格同软件内存预算（`<= 278,528 B`）下运行 `/sbin/hnswbench` 7 轮正反交错消融与 5 点容量曲线（[脱敏证据](evidence/HNSW-001-20261222.txt)、[真板数据](data/hnsw-storage-visionfive2/results.json)）：
+- **消除 129-FAT 扇区抖动悬崖**：在 64 与 128 块预算下，`b1_lru` 因 FAT 链循环逐出产生 `112,888` 次物理 SD 读（总耗时 `36.27 s`）；启用 `32 B` Extent 缓存的 `b2_lru_ext` 降至 `6,721` 次（`-94.05%`，总耗时 `1.97 s`，**提速 18.42x**）。
+- **512 块同预算三层协同加速**：单查询 p50 延迟从 `b1_lru` 的 `640.54 ms` 依次降至 `b2_lru_ext` 的 `154.10 ms`（**4.16x**）、`b3_2q_ext`（495 块 + 8 KiB 幽灵环，零用户提示）的 `136.85 ms`（物理读 `-13.33%`，**4.68x**）以及 `b4_slru_fadv_ext`（511 块 + `POSIX_FADV_NOREUSE`）的 **`121.54 ms`（物理读降至 `5,441` 次、`-19.04%`，总提速 5.27x）**。
+
+| VisionFive2 物理 SD · 64 MiB HNSW 四模式消融 | VisionFive2 物理 SD · 64 MiB HNSW 容量曲线 |
+| --- | --- |
+| ![VisionFive2 HNSW 消融](./figures/hnsw-storage-visionfive2-ablation.svg) | ![VisionFive2 HNSW 容量曲线](./figures/hnsw-storage-visionfive2-capacity-curve.svg) |
+
 ### 3.5 未达标项与已知边界
 
 1. **冻结盘尚未全通。** glibc 的 libctest 剩 38 项，lmbench 全组复验未完成。两套 LTP 都有非零退出和超时。BusyBox 判分差异与原盘 UnixBench 缺项保留在上表。
 2. **内核语义。** [CORE-001](../specs/CORE-001.md) 保留 `SIGEV_THREAD`、用户命名空间或 pidfd 的 `setns`、多核对称处理（SMP）、多核 `cpuset`、`/proc/config.gz` 等缺口。`RLIMIT_CORE/RSS/LOCKS/SIGPENDING/MSGQUEUE/RTTIME` 六项仅保存与回读。细粒度能力（Capability）检查尚未全覆盖，未实现完整 Linux 安全模块（LSM）和物理以太网卡驱动。
 3. **真板。** StarFive 官方 100 MiB p3 是 FAT16，`Fat32Fs` 挂载返回 `EINVAL`，该次 `sdcheck` 未通过。FAT32 在 p5 验收。DTB 无实时时钟（RTC）初值时 `FsClock` 回退到 `aclint-mtimer` 单调计数，热复位后 make 可报时间戳超前。12 组必测环境是 QEMU RISC-V，真板全量未运行。
-4. **全国赛 N1。** LoongArch QEMU、星云 2K1000LA 真板、2026 新增复杂负载、FAT32 Extent 压缩 / SLRU 抗扫描缓存策略及真实按需读盘的分层可导航小世界图（HNSW）查询留给 #11、#12，见[路线](roadmap.md)。前置的 QEMU HNSW 搜索节点轨迹回放与大索引元数据推演已归档于[性能实验](benchmarks.md)。
+4. **全国赛 N1。** LoongArch QEMU、星云 2K1000LA 真板、2026 新增复杂负载、只读文件按需缺页 `mmap` + `MADV_WILLNEED` 预取及双板向量检索对比留给 #11、#12，见[路线](roadmap.md)。零 `unsafe` FAT32 Extent 缓存、`2Q`/`SLRU` + `fadvise(POSIX_FADV_NOREUSE)` 与 VisionFive2 64 MiB 落盘 HNSW 端到端实测已归档于[性能实验](benchmarks.md)。
 
 ## 4. 参照版本、第三方开源授权与本队增量贡献
 

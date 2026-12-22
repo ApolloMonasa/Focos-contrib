@@ -35,6 +35,8 @@ pub const MS_REC: usize = 16384;
 pub const MS_PRIVATE: usize = 1 << 18;
 pub const CLONE_NEWNS: usize = 0x0002_0000;
 pub const CLOCK_MONOTONIC: usize = 1;
+pub const POSIX_FADV_NORMAL: usize = 0;
+pub const POSIX_FADV_NOREUSE: usize = 5;
 pub const WNOHANG: usize = 1;
 pub const SIGCHLD: usize = 17;
 pub const SIGKILL: usize = 9;
@@ -171,6 +173,10 @@ pub fn pread64(fd: usize, buf: &mut [u8], offset: u64) -> Result<usize> {
         67,
         [fd, buf.as_mut_ptr() as usize, buf.len(), offset as usize, 0],
     )
+}
+
+pub fn fadvise64(fd: usize, offset: u64, len: u64, advice: usize) -> Result<usize> {
+    call(223, [fd, offset as usize, len as usize, advice, 0])
 }
 
 pub fn fstatat(fd: usize, path: &CStr, stat: &mut Stat, flags: usize) -> Result<usize> {

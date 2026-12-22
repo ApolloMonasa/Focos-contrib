@@ -1,0 +1,178 @@
+HNSW-001 VisionFive2 真板 64 MiB 落盘 HNSW 三层零 unsafe 存储加速实测证据（2026-12-22，Asia/Shanghai）
+
+操作者：团队成员在本地将新内核与 64 MiB 索引拷入物理 SD 卡并读回校验，上板采集完整 UART0 会话；脚本自动校验 88 行数据（含全节点 4 KiB 轨迹内容校验和与精确堆预算）并脱敏归档。
+硬件与固件：VisionFive2 8 GiB（JH7110，PCB rev 0xb2），OpenSBI VF2_515_v3.6.1
+（Boot HART 1，aclint-mtimer @ 4000000 Hz），U-Boot 2021.10。
+构建产物与哈希：
+- target/vf2/focos-vf2.bin：3,617,280 bytes，SHA-256 d20ab637b0cb5c76b297acc9147eb2c6db6716d4f2f86f92c5983ac1dc41b63f
+- target/vf2/focos-vf2.elf：104,189,944 bytes，SHA-256 e6b6bcb160f68a95aa49a7737e899313249376807dbfaca3f7d66e4fcf1cad42
+- target/vf2/hnsw.idx：67,108,864 bytes，SHA-256 2bb2de0963f748f40e9d6e374062efe2ef5b8b99edadd557dca6c18673b60f4c
+
+原始串口会话（仅保留在本地 Git 忽略目录，按原始字节计算）：
+- target/evidence/vf2-hnsw-storage.log：116,918 bytes，SHA-256 6b50fd11f267fcfeaa76188f7db0f4320d9d617aba3400ff7d1050b8fc014b2d
+
+脱敏与节选说明：去除上电杂字节与控制符，隐藏 EEPROM Product full SN 与 Ethernet MAC0/MAC1。
+保留完整 U-Boot/OpenSBI/内核启动交接、SDHC 探测、ablation 首末轮（第 1、7 轮）、curve 首点（64 块）
+与末点（512 块）原始 JSON 行及 HNSWBENCH_DONE / FOCOS_BOOT_OK 结束标志。完整 88 行见
+docs/data/hnsw-storage-visionfive2/{results.json,rounds.csv}。
+
+--- 串口节选开始 ---
+U-Boot SPL 2021.10 (Aug 23 2023 - 11:14:54 +0800)
+LPDDR4: 8G version: g8ad50857.
+Trying to boot from MMC2
+OpenSBI VF2_515_v3.6.1
+   ____                    _____ ____ _____
+  / __ \                  / ____|  _ \_   _|
+ | |  | |_ __   ___ _ __ | (___ | |_) || |
+ | |  | | '_ \ / _ \ '_ \ \___ \|  _ < | |
+ | |__| | |_) |  __/ | | |____) | |_) || |_
+  \____/| .__/ \___|_| |_|_____/|___/_____|
+        | |
+        |_|
+Platform Name             : StarFive VisionFive V2
+Platform Features         : medeleg
+Platform HART Count       : 5
+Platform IPI Device       : aclint-mswi
+Platform Timer Device     : aclint-mtimer @ 4000000Hz
+Platform Console Device   : uart8250
+Platform HSM Device       : ---
+Platform PMU Device       : ---
+Platform Reboot Device    : pm-reset
+Platform Shutdown Device  : pm-reset
+Platform Suspend Device   : ---
+Firmware Base             : 0x40000000
+Firmware Size             : 392 KB
+Firmware RW Offset        : 0x40000
+Runtime SBI Version       : 1.0
+Domain0 Name              : root
+Domain0 Boot HART         : 1
+Domain0 HARTs             : 0*,1*,2*,3*,4*
+Domain0 Region00          : 0x0000000002000000-0x000000000200ffff M: (I,R,W) S/U: ()
+Domain0 Region01          : 0x0000000040000000-0x000000004003ffff M: (R,X) S/U: ()
+Domain0 Region02          : 0x0000000040040000-0x000000004007ffff M: (R,W) S/U: ()
+Domain0 Region03          : 0x0000000000000000-0xffffffffffffffff M: (R,W,X) S/U: (R,W,X)
+Domain0 Next Address      : 0x0000000040200000
+Domain0 Next Arg1         : 0x0000000042200000
+Domain0 Next Mode         : S-mode
+Domain0 SysReset          : yes
+Domain0 SysSuspend        : yes
+Boot HART ID              : 1
+Boot HART Domain          : root
+Boot HART Priv Version    : v1.11
+Boot HART Base ISA        : rv64imafdcbx
+Boot HART ISA Extensions  : none
+Boot HART PMP Count       : 8
+Boot HART PMP Granularity : 4096
+Boot HART PMP Address Bits: 34
+Boot HART MHPM Count      : 2
+Boot HART MIDELEG         : 0x0000000000000222
+Boot HART MEDELEG         : 0x000000000000b109
+U-Boot 2021.10 (Aug 23 2023 - 11:14:54 +0800), Build: jenkins-VisionFive2-SDK-Components-172
+CPU:   rv64imacu_zba_zbb
+Model: StarFive VisionFive V2
+DRAM:  8 GiB
+cdns3_bind: unsupported dr_mode
+MMC:   sdio0@16010000: 0, sdio1@16020000: 1
+Loading Environment from SPIFlash... SF: Detected gd25lq128 with page size 256 Bytes, erase size 4 KiB, total 16 MiB
+*** Warning - bad CRC, using default environment
+StarFive EEPROM format v2
+--------EEPROM INFO--------
+Vendor : StarFive Technology Co., Ltd.
+Product full SN: [REDACTED]
+data version: 0x2
+PCB revision: 0xb2
+BOM revision: A
+Ethernet MAC0 address: [REDACTED-MAC]
+Ethernet MAC1 address: [REDACTED-MAC]
+--------EEPROM INFO--------
+In:    serial
+Out:   serial
+Err:   serial
+Model: StarFive VisionFive V2
+Net:   eth0: ethernet@16030000, eth1: ethernet@16040000
+Hit any key to stop autoboot:  2  1  0
+StarFive # mmc dev 1
+switch to partitions #0, OK
+mmc1 is current device
+StarFive # fatload mmc 1:3 0x60000000 focos-vf2.bin
+3617280 bytes read in 162 ms (21.3 MiB/s)
+StarFive # setenv bootargs "rdinit=/sbin/hnswbench -- --dev=mmcblk0p5 --suite=all"
+StarFive # booti 0x60000000 - ${fdtcontroladdr}
+Moving Image from 0x60000000 to 0x80200000, end=8258a000
+## Flattened Device Tree blob at f7fad930
+   Booting using the fdt blob at 0xf7fad930
+   Using Device Tree in place at 00000000f7fad930, end 00000000f7fbbf67
+Starting kernel ...
+clk u2_dw_i2c_clk_core already disabled
+clk u2_dw_i2c_clk_apb already disabled
+clk u5_dw_i2c_clk_core already disabled
+clk u5_dw_i2c_clk_apb already disabled
+[visionfive2] allocator uses largest of 2 free RAM ranges
+FocOS RAM: [0x40000000, 0x140000000) (4096 MiB), usable: [0x8258a000, 0xf7fad000), timebase: 4000000 Hz
+FocOS board: platform=visionfive2 hart=1 dtb=[0xf7fad930, 0xf7fb9000)
+FocOS uart: compat=snps,dw-apb-uart base=0x10000000 size=0x10000 shift=2 width=4 clocks=true resets=true irq=masked
+FocOS sdio: [
+    SdioResource {
+        base_pa: 0x16010000,
+        size: 0x10000,
+        ciu_clock_hz: Some(
+            0x2faf080,
+        ),
+        max_bus_hz: None,
+        bus_width: 0x4,
+        fifo_depth: Some(
+            0x20,
+        ),
+        compatible: "snps,dw-mshc",
+    },
+    SdioResource {
+        base_pa: 0x16020000,
+        size: 0x10000,
+        ciu_clock_hz: Some(
+            0x2faf080,
+        ),
+        max_bus_hz: None,
+        bus_width: 0x4,
+        fifo_depth: Some(
+            0x20,
+        ),
+        compatible: "snps,dw-mshc",
+    },
+]
+FocOS Sv39 active: root=0x8258a000, free_frames=481805
+FocOS dw-mshc: base=0x16010000 skipped ResponseTimeout
+FocOS dw-mshc: base=0x16020000 blocks=61067264 high_capacity=true width=4
+FocOS virtio-blk: none
+[94m
+  _____                   ___    ____
+ |  ___|   ___     ___   / _ \  / ___|
+ | |_     / _ \   / __| | | | | \___ \
+ |  _|   | (_) | | (__  | |_| |  ___) |
+ |_|      \___/   \___|  \___/  |____/
+[0m
+FocOS exec /sbin/hnswbench cwd=/
+HNSWBENCH_RESULT {"suite":"ablation","mode":"b1_lru","round":1,"base_blocks":512,"bcache_blocks":512,"queries":12,"top_k":5,"ef_search":9,"recall_hits":58,"recall_total":60,"node_fetches":824,"l1_fetches":192,"l0_fetches":632,"checksum":"0xba9e7ac680db24f0","wall_ns":8214141000,"min_ns":607138250,"p50_ns":640837000,"p95_ns":813553000,"max_ns":932551750,"mean_ns":684498041,"mount_open_ctrl_reads":530,"cache_enabled":1,"cache_capacity_blocks":512,"cache_resident_blocks":512,"cache_data_budget_bytes":262144,"cache_resident_data_bytes":262144,"cache_metadata_bytes":16384,"cache_total_bytes":278528,"cache_read_requests":112888,"cache_read_hits":106167,"cache_read_misses":6721,"cache_write_requests":0,"cache_write_hits":0,"cache_write_misses":0,"cache_flush_requests":0,"cache_evictions":6209,"cache_invalidations":0,"ctrl_present":1,"ctrl_read_submissions":6721,"ctrl_write_submissions":0,"ctrl_flush_submissions":0,"ctrl_read_bytes":3441152,"ctrl_write_bytes":0,"ctrl_failures":0,"ctrl_retries":0,"driver_cache_bytes":0,"driver_readahead_bytes":0,"driver_buffer_bytes":0,"total_software_budget_bytes":278528,"cache_policy_id":0,"cache_protected_blocks":0,"cache_ghost_bytes":0,"fat_extents_enabled":0,"fat_extent_bytes":0}
+HNSWBENCH_RESULT {"suite":"ablation","mode":"b2_lru_ext","round":1,"base_blocks":512,"bcache_blocks":511,"queries":12,"top_k":5,"ef_search":9,"recall_hits":58,"recall_total":60,"node_fetches":824,"l1_fetches":192,"l0_fetches":632,"checksum":"0xba9e7ac680db24f0","wall_ns":1956708250,"min_ns":125376500,"p50_ns":154313250,"p95_ns":184327750,"max_ns":257626500,"mean_ns":163045375,"mount_open_ctrl_reads":530,"cache_enabled":1,"cache_capacity_blocks":511,"cache_resident_blocks":511,"cache_data_budget_bytes":261632,"cache_resident_data_bytes":261632,"cache_metadata_bytes":16360,"cache_total_bytes":277992,"cache_read_requests":6721,"cache_read_hits":64,"cache_read_misses":6657,"cache_write_requests":0,"cache_write_hits":0,"cache_write_misses":0,"cache_flush_requests":0,"cache_evictions":6146,"cache_invalidations":0,"ctrl_present":1,"ctrl_read_submissions":6657,"ctrl_write_submissions":0,"ctrl_flush_submissions":0,"ctrl_read_bytes":3408384,"ctrl_write_bytes":0,"ctrl_failures":0,"ctrl_retries":0,"driver_cache_bytes":0,"driver_readahead_bytes":0,"driver_buffer_bytes":0,"total_software_budget_bytes":278024,"cache_policy_id":0,"cache_protected_blocks":0,"cache_ghost_bytes":0,"fat_extents_enabled":1,"fat_extent_bytes":32}
+HNSWBENCH_RESULT {"suite":"ablation","mode":"b3_2q_ext","round":1,"base_blocks":512,"bcache_blocks":495,"queries":12,"top_k":5,"ef_search":9,"recall_hits":58,"recall_total":60,"node_fetches":824,"l1_fetches":192,"l0_fetches":632,"checksum":"0xba9e7ac680db24f0","wall_ns":1729571500,"min_ns":111758500,"p50_ns":136971500,"p95_ns":167182500,"max_ns":257718250,"mean_ns":144117354,"mount_open_ctrl_reads":529,"cache_enabled":1,"cache_capacity_blocks":495,"cache_resident_blocks":495,"cache_data_budget_bytes":253440,"cache_resident_data_bytes":253440,"cache_metadata_bytes":24168,"cache_total_bytes":277608,"cache_read_requests":6721,"cache_read_hits":896,"cache_read_misses":5825,"cache_write_requests":0,"cache_write_hits":0,"cache_write_misses":0,"cache_flush_requests":0,"cache_evictions":5330,"cache_invalidations":0,"ctrl_present":1,"ctrl_read_submissions":5825,"ctrl_write_submissions":0,"ctrl_flush_submissions":0,"ctrl_read_bytes":2982400,"ctrl_write_bytes":0,"ctrl_failures":0,"ctrl_retries":0,"driver_cache_bytes":0,"driver_readahead_bytes":0,"driver_buffer_bytes":0,"total_software_budget_bytes":277640,"cache_policy_id":1,"cache_protected_blocks":256,"cache_ghost_bytes":8192,"fat_extents_enabled":1,"fat_extent_bytes":32}
+HNSWBENCH_RESULT {"suite":"ablation","mode":"b4_slru_fadv_ext","round":1,"base_blocks":512,"bcache_blocks":511,"queries":12,"top_k":5,"ef_search":9,"recall_hits":58,"recall_total":60,"node_fetches":824,"l1_fetches":192,"l0_fetches":632,"checksum":"0xba9e7ac680db24f0","wall_ns":1620952250,"min_ns":111495750,"p50_ns":121667500,"p95_ns":147856000,"max_ns":257334250,"mean_ns":135065854,"mount_open_ctrl_reads":529,"cache_enabled":1,"cache_capacity_blocks":511,"cache_resident_blocks":511,"cache_data_budget_bytes":261632,"cache_resident_data_bytes":261632,"cache_metadata_bytes":16360,"cache_total_bytes":277992,"cache_read_requests":6721,"cache_read_hits":1280,"cache_read_misses":5441,"cache_write_requests":0,"cache_write_hits":0,"cache_write_misses":0,"cache_flush_requests":0,"cache_evictions":4930,"cache_invalidations":0,"ctrl_present":1,"ctrl_read_submissions":5441,"ctrl_write_submissions":0,"ctrl_flush_submissions":0,"ctrl_read_bytes":2785792,"ctrl_write_bytes":0,"ctrl_failures":0,"ctrl_retries":0,"driver_cache_bytes":0,"driver_readahead_bytes":0,"driver_buffer_bytes":0,"total_software_budget_bytes":278024,"cache_policy_id":2,"cache_protected_blocks":256,"cache_ghost_bytes":0,"fat_extents_enabled":1,"fat_extent_bytes":32}
+... [中间省略 ablation 第 2..6 轮共 20 行，完整逐行数据见 docs/data/hnsw-storage-visionfive2/rounds.csv] ...
+HNSWBENCH_RESULT {"suite":"ablation","mode":"b1_lru","round":7,"base_blocks":512,"bcache_blocks":512,"queries":12,"top_k":5,"ef_search":9,"recall_hits":58,"recall_total":60,"node_fetches":824,"l1_fetches":192,"l0_fetches":632,"checksum":"0xba9e7ac680db24f0","wall_ns":8211245000,"min_ns":606886000,"p50_ns":640489750,"p95_ns":813058750,"max_ns":933365500,"mean_ns":684255604,"mount_open_ctrl_reads":530,"cache_enabled":1,"cache_capacity_blocks":512,"cache_resident_blocks":512,"cache_data_budget_bytes":262144,"cache_resident_data_bytes":262144,"cache_metadata_bytes":16384,"cache_total_bytes":278528,"cache_read_requests":112888,"cache_read_hits":106167,"cache_read_misses":6721,"cache_write_requests":0,"cache_write_hits":0,"cache_write_misses":0,"cache_flush_requests":0,"cache_evictions":6209,"cache_invalidations":0,"ctrl_present":1,"ctrl_read_submissions":6721,"ctrl_write_submissions":0,"ctrl_flush_submissions":0,"ctrl_read_bytes":3441152,"ctrl_write_bytes":0,"ctrl_failures":0,"ctrl_retries":0,"driver_cache_bytes":0,"driver_readahead_bytes":0,"driver_buffer_bytes":0,"total_software_budget_bytes":278528,"cache_policy_id":0,"cache_protected_blocks":0,"cache_ghost_bytes":0,"fat_extents_enabled":0,"fat_extent_bytes":0}
+HNSWBENCH_RESULT {"suite":"ablation","mode":"b2_lru_ext","round":7,"base_blocks":512,"bcache_blocks":511,"queries":12,"top_k":5,"ef_search":9,"recall_hits":58,"recall_total":60,"node_fetches":824,"l1_fetches":192,"l0_fetches":632,"checksum":"0xba9e7ac680db24f0","wall_ns":1953790250,"min_ns":125171750,"p50_ns":154017750,"p95_ns":183955500,"max_ns":257328750,"mean_ns":162802291,"mount_open_ctrl_reads":530,"cache_enabled":1,"cache_capacity_blocks":511,"cache_resident_blocks":511,"cache_data_budget_bytes":261632,"cache_resident_data_bytes":261632,"cache_metadata_bytes":16360,"cache_total_bytes":277992,"cache_read_requests":6721,"cache_read_hits":64,"cache_read_misses":6657,"cache_write_requests":0,"cache_write_hits":0,"cache_write_misses":0,"cache_flush_requests":0,"cache_evictions":6146,"cache_invalidations":0,"ctrl_present":1,"ctrl_read_submissions":6657,"ctrl_write_submissions":0,"ctrl_flush_submissions":0,"ctrl_read_bytes":3408384,"ctrl_write_bytes":0,"ctrl_failures":0,"ctrl_retries":0,"driver_cache_bytes":0,"driver_readahead_bytes":0,"driver_buffer_bytes":0,"total_software_budget_bytes":278024,"cache_policy_id":0,"cache_protected_blocks":0,"cache_ghost_bytes":0,"fat_extents_enabled":1,"fat_extent_bytes":32}
+HNSWBENCH_RESULT {"suite":"ablation","mode":"b3_2q_ext","round":7,"base_blocks":512,"bcache_blocks":495,"queries":12,"top_k":5,"ef_search":9,"recall_hits":58,"recall_total":60,"node_fetches":824,"l1_fetches":192,"l0_fetches":632,"checksum":"0xba9e7ac680db24f0","wall_ns":1728116250,"min_ns":111665500,"p50_ns":136849750,"p95_ns":167000250,"max_ns":257577500,"mean_ns":143996166,"mount_open_ctrl_reads":529,"cache_enabled":1,"cache_capacity_blocks":495,"cache_resident_blocks":495,"cache_data_budget_bytes":253440,"cache_resident_data_bytes":253440,"cache_metadata_bytes":24168,"cache_total_bytes":277608,"cache_read_requests":6721,"cache_read_hits":896,"cache_read_misses":5825,"cache_write_requests":0,"cache_write_hits":0,"cache_write_misses":0,"cache_flush_requests":0,"cache_evictions":5330,"cache_invalidations":0,"ctrl_present":1,"ctrl_read_submissions":5825,"ctrl_write_submissions":0,"ctrl_flush_submissions":0,"ctrl_read_bytes":2982400,"ctrl_write_bytes":0,"ctrl_failures":0,"ctrl_retries":0,"driver_cache_bytes":0,"driver_readahead_bytes":0,"driver_buffer_bytes":0,"total_software_budget_bytes":277640,"cache_policy_id":1,"cache_protected_blocks":256,"cache_ghost_bytes":8192,"fat_extents_enabled":1,"fat_extent_bytes":32}
+HNSWBENCH_RESULT {"suite":"ablation","mode":"b4_slru_fadv_ext","round":7,"base_blocks":512,"bcache_blocks":511,"queries":12,"top_k":5,"ef_search":9,"recall_hits":58,"recall_total":60,"node_fetches":824,"l1_fetches":192,"l0_fetches":632,"checksum":"0xba9e7ac680db24f0","wall_ns":1618965000,"min_ns":111447500,"p50_ns":121508750,"p95_ns":147569750,"max_ns":257041250,"mean_ns":134900187,"mount_open_ctrl_reads":529,"cache_enabled":1,"cache_capacity_blocks":511,"cache_resident_blocks":511,"cache_data_budget_bytes":261632,"cache_resident_data_bytes":261632,"cache_metadata_bytes":16360,"cache_total_bytes":277992,"cache_read_requests":6721,"cache_read_hits":1280,"cache_read_misses":5441,"cache_write_requests":0,"cache_write_hits":0,"cache_write_misses":0,"cache_flush_requests":0,"cache_evictions":4930,"cache_invalidations":0,"ctrl_present":1,"ctrl_read_submissions":5441,"ctrl_write_submissions":0,"ctrl_flush_submissions":0,"ctrl_read_bytes":2785792,"ctrl_write_bytes":0,"ctrl_failures":0,"ctrl_retries":0,"driver_cache_bytes":0,"driver_readahead_bytes":0,"driver_buffer_bytes":0,"total_software_budget_bytes":278024,"cache_policy_id":2,"cache_protected_blocks":256,"cache_ghost_bytes":0,"fat_extents_enabled":1,"fat_extent_bytes":32}
+HNSWBENCH_RESULT {"suite":"curve","mode":"b1_lru","round":1,"base_blocks":64,"bcache_blocks":64,"queries":12,"top_k":5,"ef_search":9,"recall_hits":58,"recall_total":60,"node_fetches":824,"l1_fetches":192,"l0_fetches":632,"checksum":"0xba9e7ac680db24f0","wall_ns":36266614000,"min_ns":2688170250,"p50_ns":2854422500,"p95_ns":3644213000,"max_ns":3968655750,"mean_ns":3022204166,"mount_open_ctrl_reads":530,"cache_enabled":1,"cache_capacity_blocks":64,"cache_resident_blocks":64,"cache_data_budget_bytes":32768,"cache_resident_data_bytes":32768,"cache_metadata_bytes":2048,"cache_total_bytes":34816,"cache_read_requests":112888,"cache_read_hits":0,"cache_read_misses":112888,"cache_write_requests":0,"cache_write_hits":0,"cache_write_misses":0,"cache_flush_requests":0,"cache_evictions":112824,"cache_invalidations":0,"ctrl_present":1,"ctrl_read_submissions":112888,"ctrl_write_submissions":0,"ctrl_flush_submissions":0,"ctrl_read_bytes":57798656,"ctrl_write_bytes":0,"ctrl_failures":0,"ctrl_retries":0,"driver_cache_bytes":0,"driver_readahead_bytes":0,"driver_buffer_bytes":0,"total_software_budget_bytes":34816,"cache_policy_id":0,"cache_protected_blocks":0,"cache_ghost_bytes":0,"fat_extents_enabled":0,"fat_extent_bytes":0}
+HNSWBENCH_RESULT {"suite":"curve","mode":"b2_lru_ext","round":1,"base_blocks":64,"bcache_blocks":63,"queries":12,"top_k":5,"ef_search":9,"recall_hits":58,"recall_total":60,"node_fetches":824,"l1_fetches":192,"l0_fetches":632,"checksum":"0xba9e7ac680db24f0","wall_ns":1968888500,"min_ns":142179750,"p50_ns":153878750,"p95_ns":183788000,"max_ns":256944000,"mean_ns":164060500,"mount_open_ctrl_reads":530,"cache_enabled":1,"cache_capacity_blocks":63,"cache_resident_blocks":63,"cache_data_budget_bytes":32256,"cache_resident_data_bytes":32256,"cache_metadata_bytes":2024,"cache_total_bytes":34280,"cache_read_requests":6721,"cache_read_hits":0,"cache_read_misses":6721,"cache_write_requests":0,"cache_write_hits":0,"cache_write_misses":0,"cache_flush_requests":0,"cache_evictions":6658,"cache_invalidations":0,"ctrl_present":1,"ctrl_read_submissions":6721,"ctrl_write_submissions":0,"ctrl_flush_submissions":0,"ctrl_read_bytes":3441152,"ctrl_write_bytes":0,"ctrl_failures":0,"ctrl_retries":0,"driver_cache_bytes":0,"driver_readahead_bytes":0,"driver_buffer_bytes":0,"total_software_budget_bytes":34312,"cache_policy_id":0,"cache_protected_blocks":0,"cache_ghost_bytes":0,"fat_extents_enabled":1,"fat_extent_bytes":32}
+HNSWBENCH_RESULT {"suite":"curve","mode":"b3_2q_ext","round":1,"base_blocks":64,"bcache_blocks":47,"queries":12,"top_k":5,"ef_search":9,"recall_hits":58,"recall_total":60,"node_fetches":824,"l1_fetches":192,"l0_fetches":632,"checksum":"0xba9e7ac680db24f0","wall_ns":1971241500,"min_ns":142319000,"p50_ns":154079750,"p95_ns":184018750,"max_ns":257378250,"mean_ns":164256562,"mount_open_ctrl_reads":529,"cache_enabled":1,"cache_capacity_blocks":47,"cache_resident_blocks":47,"cache_data_budget_bytes":24064,"cache_resident_data_bytes":24064,"cache_metadata_bytes":9832,"cache_total_bytes":33896,"cache_read_requests":6721,"cache_read_hits":0,"cache_read_misses":6721,"cache_write_requests":0,"cache_write_hits":0,"cache_write_misses":0,"cache_flush_requests":0,"cache_evictions":6674,"cache_invalidations":0,"ctrl_present":1,"ctrl_read_submissions":6721,"ctrl_write_submissions":0,"ctrl_flush_submissions":0,"ctrl_read_bytes":3441152,"ctrl_write_bytes":0,"ctrl_failures":0,"ctrl_retries":0,"driver_cache_bytes":0,"driver_readahead_bytes":0,"driver_buffer_bytes":0,"total_software_budget_bytes":33928,"cache_policy_id":1,"cache_protected_blocks":35,"cache_ghost_bytes":8192,"fat_extents_enabled":1,"fat_extent_bytes":32}
+HNSWBENCH_RESULT {"suite":"curve","mode":"b4_slru_fadv_ext","round":1,"base_blocks":64,"bcache_blocks":63,"queries":12,"top_k":5,"ef_search":9,"recall_hits":58,"recall_total":60,"node_fetches":824,"l1_fetches":192,"l0_fetches":632,"checksum":"0xba9e7ac680db24f0","wall_ns":1968741750,"min_ns":142165250,"p50_ns":153915500,"p95_ns":183779750,"max_ns":256903750,"mean_ns":164048312,"mount_open_ctrl_reads":529,"cache_enabled":1,"cache_capacity_blocks":63,"cache_resident_blocks":63,"cache_data_budget_bytes":32256,"cache_resident_data_bytes":32256,"cache_metadata_bytes":2024,"cache_total_bytes":34280,"cache_read_requests":6721,"cache_read_hits":0,"cache_read_misses":6721,"cache_write_requests":0,"cache_write_hits":0,"cache_write_misses":0,"cache_flush_requests":0,"cache_evictions":6658,"cache_invalidations":0,"ctrl_present":1,"ctrl_read_submissions":6721,"ctrl_write_submissions":0,"ctrl_flush_submissions":0,"ctrl_read_bytes":3441152,"ctrl_write_bytes":0,"ctrl_failures":0,"ctrl_retries":0,"driver_cache_bytes":0,"driver_readahead_bytes":0,"driver_buffer_bytes":0,"total_software_budget_bytes":34312,"cache_policy_id":2,"cache_protected_blocks":0,"cache_ghost_bytes":0,"fat_extents_enabled":1,"fat_extent_bytes":32}
+... [中间省略 curve 其余轮次共 52 行，完整逐行数据见 docs/data/hnsw-storage-visionfive2/rounds.csv] ...
+HNSWBENCH_RESULT {"suite":"curve","mode":"b1_lru","round":3,"base_blocks":512,"bcache_blocks":512,"queries":12,"top_k":5,"ef_search":9,"recall_hits":58,"recall_total":60,"node_fetches":824,"l1_fetches":192,"l0_fetches":632,"checksum":"0xba9e7ac680db24f0","wall_ns":8210559750,"min_ns":606762750,"p50_ns":640455250,"p95_ns":813047500,"max_ns":932817500,"mean_ns":684198375,"mount_open_ctrl_reads":530,"cache_enabled":1,"cache_capacity_blocks":512,"cache_resident_blocks":512,"cache_data_budget_bytes":262144,"cache_resident_data_bytes":262144,"cache_metadata_bytes":16384,"cache_total_bytes":278528,"cache_read_requests":112888,"cache_read_hits":106167,"cache_read_misses":6721,"cache_write_requests":0,"cache_write_hits":0,"cache_write_misses":0,"cache_flush_requests":0,"cache_evictions":6209,"cache_invalidations":0,"ctrl_present":1,"ctrl_read_submissions":6721,"ctrl_write_submissions":0,"ctrl_flush_submissions":0,"ctrl_read_bytes":3441152,"ctrl_write_bytes":0,"ctrl_failures":0,"ctrl_retries":0,"driver_cache_bytes":0,"driver_readahead_bytes":0,"driver_buffer_bytes":0,"total_software_budget_bytes":278528,"cache_policy_id":0,"cache_protected_blocks":0,"cache_ghost_bytes":0,"fat_extents_enabled":0,"fat_extent_bytes":0}
+HNSWBENCH_RESULT {"suite":"curve","mode":"b2_lru_ext","round":3,"base_blocks":512,"bcache_blocks":511,"queries":12,"top_k":5,"ef_search":9,"recall_hits":58,"recall_total":60,"node_fetches":824,"l1_fetches":192,"l0_fetches":632,"checksum":"0xba9e7ac680db24f0","wall_ns":1954665250,"min_ns":125179250,"p50_ns":154176250,"p95_ns":184123250,"max_ns":257283000,"mean_ns":162875187,"mount_open_ctrl_reads":530,"cache_enabled":1,"cache_capacity_blocks":511,"cache_resident_blocks":511,"cache_data_budget_bytes":261632,"cache_resident_data_bytes":261632,"cache_metadata_bytes":16360,"cache_total_bytes":277992,"cache_read_requests":6721,"cache_read_hits":64,"cache_read_misses":6657,"cache_write_requests":0,"cache_write_hits":0,"cache_write_misses":0,"cache_flush_requests":0,"cache_evictions":6146,"cache_invalidations":0,"ctrl_present":1,"ctrl_read_submissions":6657,"ctrl_write_submissions":0,"ctrl_flush_submissions":0,"ctrl_read_bytes":3408384,"ctrl_write_bytes":0,"ctrl_failures":0,"ctrl_retries":0,"driver_cache_bytes":0,"driver_readahead_bytes":0,"driver_buffer_bytes":0,"total_software_budget_bytes":278024,"cache_policy_id":0,"cache_protected_blocks":0,"cache_ghost_bytes":0,"fat_extents_enabled":1,"fat_extent_bytes":32}
+HNSWBENCH_RESULT {"suite":"curve","mode":"b3_2q_ext","round":3,"base_blocks":512,"bcache_blocks":495,"queries":12,"top_k":5,"ef_search":9,"recall_hits":58,"recall_total":60,"node_fetches":824,"l1_fetches":192,"l0_fetches":632,"checksum":"0xba9e7ac680db24f0","wall_ns":1727466500,"min_ns":111577000,"p50_ns":136758000,"p95_ns":166937750,"max_ns":257588500,"mean_ns":143941958,"mount_open_ctrl_reads":529,"cache_enabled":1,"cache_capacity_blocks":495,"cache_resident_blocks":495,"cache_data_budget_bytes":253440,"cache_resident_data_bytes":253440,"cache_metadata_bytes":24168,"cache_total_bytes":277608,"cache_read_requests":6721,"cache_read_hits":896,"cache_read_misses":5825,"cache_write_requests":0,"cache_write_hits":0,"cache_write_misses":0,"cache_flush_requests":0,"cache_evictions":5330,"cache_invalidations":0,"ctrl_present":1,"ctrl_read_submissions":5825,"ctrl_write_submissions":0,"ctrl_flush_submissions":0,"ctrl_read_bytes":2982400,"ctrl_write_bytes":0,"ctrl_failures":0,"ctrl_retries":0,"driver_cache_bytes":0,"driver_readahead_bytes":0,"driver_buffer_bytes":0,"total_software_budget_bytes":277640,"cache_policy_id":1,"cache_protected_blocks":256,"cache_ghost_bytes":8192,"fat_extents_enabled":1,"fat_extent_bytes":32}
+HNSWBENCH_RESULT {"suite":"curve","mode":"b4_slru_fadv_ext","round":3,"base_blocks":512,"bcache_blocks":511,"queries":12,"top_k":5,"ef_search":9,"recall_hits":58,"recall_total":60,"node_fetches":824,"l1_fetches":192,"l0_fetches":632,"checksum":"0xba9e7ac680db24f0","wall_ns":1619083750,"min_ns":111416500,"p50_ns":121499750,"p95_ns":147678500,"max_ns":257014750,"mean_ns":134910083,"mount_open_ctrl_reads":529,"cache_enabled":1,"cache_capacity_blocks":511,"cache_resident_blocks":511,"cache_data_budget_bytes":261632,"cache_resident_data_bytes":261632,"cache_metadata_bytes":16360,"cache_total_bytes":277992,"cache_read_requests":6721,"cache_read_hits":1280,"cache_read_misses":5441,"cache_write_requests":0,"cache_write_hits":0,"cache_write_misses":0,"cache_flush_requests":0,"cache_evictions":4930,"cache_invalidations":0,"ctrl_present":1,"ctrl_read_submissions":5441,"ctrl_write_submissions":0,"ctrl_flush_submissions":0,"ctrl_read_bytes":2785792,"ctrl_write_bytes":0,"ctrl_failures":0,"ctrl_retries":0,"driver_cache_bytes":0,"driver_readahead_bytes":0,"driver_buffer_bytes":0,"total_software_budget_bytes":278024,"cache_policy_id":2,"cache_protected_blocks":256,"cache_ghost_bytes":0,"fat_extents_enabled":1,"fat_extent_bytes":32}
+HNSWBENCH_DONE
+FocOS tasks: preemptions=0
+FocOS init exit=0
+FocOS: early S-mode boot
+FOCOS_BOOT_OK
+pmic_ops: cannot read pmic power register
+--- 串口节选结束 ---
