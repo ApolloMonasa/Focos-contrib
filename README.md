@@ -1,6 +1,6 @@
 # FocOS
 
-FocOS（读作 Focus）是从零开始自主设计、使用 Rust `no_std` 编写的类 UNIX 宏内核，当前版本面向 2026 年全国大学生计算机系统能力大赛操作系统设计赛华东区域赛“OS 原理”赛道。FocOS 以 RISC-V 64-bit 为主线，在 QEMU `virt` 和 StarFive VisionFive2（JH7110，8 GiB）开发板上运行，能够承载 Alpine/Linux 动态链接开发工具链与 2025 年初赛测例，并围绕物理 SD 卡上的自研 FAT32 文件系统与公共块缓存开展定量实验。内核源码（`kernel/src/`）包含 53,421 行 Rust 与 191 行汇编，连同静态用户态工具、Linux 差分契约测试与自动化评测脚本，全仓约 85,800 行代码，主线累计 120 余次提交。
+FocOS（读作 Focus）是从零开始自主设计、使用 Rust `no_std` 编写的类 UNIX 宏内核，当前版本面向 2026 年全国大学生计算机系统能力大赛操作系统设计赛华东区域赛“OS 原理”赛道。FocOS 以 RISC-V 64-bit 为主线，在 QEMU `virt` 和 StarFive VisionFive2（JH7110，8 GiB）开发板上运行，能够承载 Alpine/Linux 动态链接开发工具链与 2025 年初赛测例，并围绕物理 SD 卡上的自研 FAT32 文件系统与公共块缓存开展定量实验。内核源码（`kernel/src/`）包含 54,425 行 Rust 与 191 行汇编，连同静态用户态工具、Linux 差分契约测试与自动化评测脚本，全仓约 89,700 行代码，主线累计 125 余次提交。
 
 **开源仓库**　<https://github.com/MindScrath/Focos>
 
@@ -105,7 +105,7 @@ QEMU 与 VisionFive2 使用同一种指令集，固件交接的内存布局和�
 - **固定输入**：每组将同一个静态 ELF 分别交给 FocOS 和参考 RISC-V Linux `6.18.63-0-lts`，避免两次构建引入程序差异。
 - **逐项对照**：日志、调度、挂载命名空间、凭据与权限、锁页与资源限额五组历史差分共 **251/251** 一致。
 - **独立核验**：临时 Ext4 卷卸载后由宿主检查文件系统一致性，读回映射写入的字节与时间戳。源码审阅另查内核是否针对测例路径硬编码。
-- **持续回归**：`make check` 覆盖格式、静态检查、134 项宿主 Rust 单测、102 项 Python 单测和 QEMU 回归。`make vf2-smoke` 用双核 QEMU 检查真板构建的启动仲裁与跨实例读回。
+- **持续回归**：`make check` 覆盖格式、静态检查、135 项宿主 Rust 单测、103 项 Python 单测和 QEMU 回归。`make vf2-smoke` 用双核 QEMU 检查真板构建的启动仲裁与跨实例读回。
 
 参考 Linux 差分需要额外提供内核镜像。默认回归只跑 FocOS，差分结果也只说明这些契约覆盖的行为一致。
 
@@ -127,7 +127,7 @@ QEMU 与 VisionFive2 使用同一种指令集，固件交接的内存布局和�
 - **内存管理**：支持按需缺页、写时复制、文件映射、锁页记账及物理帧回收。
 - **任务、调度与容器化隔离**：支持进程、用户线程、`futex`、实时抢占、六类命名空间和 cgroup v2。
 - **IPC、终端与事件通知**：提供 System V IPC、POSIX 消息队列、串口行规程、信号、管道和事件等待。
-- **文件系统与公共块缓存**：统一挂载 Ext4、FAT32、内存文件系统与回环镜像，支持写穿缓存在线调容。
+- **文件系统与公共块缓存**：统一挂载 Ext4、FAT32（含连续簇 Extent 缓存）、内存文件系统与回环镜像，支持写穿缓存在线调容与双段抗扫描替换。
 - **设备驱动与回环网络**：接入 VirtIO 块设备、UART 和 SDHC 控制器，支持独立网络命名空间内的双栈回环。
 
 ### 已知边界与全国赛规划
@@ -201,7 +201,7 @@ QEMU 与 VisionFive2 使用同一种指令集，固件交接的内存布局和�
 | SD 写保护与 FAT32 | 整盘与 p3 拒写，p5 同步后断电，24,576 B 逐字节读回 | [存储记录](docs/evidence/IO-FS-001-20261218.txt) |
 | 物理 SD 工具链 | Vim、GCC、Make 完成编辑构建，断电只读复验返回 7、11 | [工具记录](docs/evidence/TOOLS-001-20261220.txt) |
 | FAT32 七轮对照 | 交替运行直通与写穿，另测 9 个容量点（含 QEMU HNSW 轨迹 4 负载扩展） | [真板](docs/data/fat32-cache-visionfive2/results.json) · [QEMU](docs/data/fat32-cache-qemu/results.json) · [HNSW 轨迹](docs/data/fat32-hnsw-trace-qemu/results.json) |
-| 64 MiB HNSW 存储加速 | 三层零 `unsafe` 加速（Extent + 2Q/SLRU + `fadvise`），同预算 `<= 278.5 KiB` 真板 p50 提速 5.38x、消除 129-FAT 抖动悬崖 18.51x | [真板数据](docs/data/hnsw-storage-visionfive2/results.json) · [真板串口](docs/evidence/HNSW-001-20261222.txt) · [QEMU 数据](docs/data/hnsw-storage-qemu/results.json) |
+| 64 MiB HNSW 存储加速 | 三层零 `unsafe` 加速（Extent + 2Q/SLRU + `fadvise`），同预算 `<= 278.5 KiB` 真板 p50 提速 5.27x、消除 129-FAT 抖动悬崖 18.42x | [真板数据](docs/data/hnsw-storage-visionfive2/results.json) · [真板串口](docs/evidence/HNSW-001-20261222.txt) · [QEMU 数据](docs/data/hnsw-storage-qemu/results.json) |
 | QEMU 2025 冻结盘 | 双 libc 原 11 组逐项结果与 LTP 扫描缺口 | [验收表](docs/design-report.md#3-region-001-验收总表) · [LTP](docs/reference/issue23-ltp.md) |
 | 参考 Linux 差分 | 五组 251/251 一致 | [版本与分组](docs/design-report.md#31-自动化回归与参考-linux-差分) · [契约](specs/CORE-001.md) |
 

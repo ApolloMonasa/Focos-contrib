@@ -144,7 +144,7 @@ python3 -B scripts/plot_fat32_cache.py --input docs/data/fat32-hnsw-trace-qemu/r
 | 64 MiB（推演） | 16,384 | 129 | 25.20% | 137（68.5 KiB） |
 | 256 MiB（推演） | 65,536 | 513 | 100.20% | 521（260.5 KiB） |
 
-上述两项证据直接导出全国赛 N1 的优化顺序：① 零 `unsafe` FAT32 Extent 游标压缩（消除大索引元数据挤占）；② 同软件预算抗扫描双段替换（SLRU/2Q）+ `fadvise`；③ 只读文件按需缺页 `mmap` + `MADV_WILLNEED` 批量预取。
+上述两项证据直接导出三层递进优化顺序：① 零 `unsafe` FAT32 Extent 游程压缩（消除大索引元数据挤占）；② 同软件预算抗扫描双段替换（SLRU/2Q）+ `fadvise`（①② 已在下节区域赛真板落地）；③ 只读文件按需缺页 `mmap` + `MADV_WILLNEED` 批量预取（全国赛 N1）。
 
 ### VisionFive2 免重刷 `p5` 复现命令（可选真板采集）
 
