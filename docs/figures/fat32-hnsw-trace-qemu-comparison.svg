@@ -1,0 +1,246 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="472" viewBox="0 0 1200 472" role="img">
+  <title>FAT32 block cache · paired comparison</title>
+  <defs>
+    <pattern id="hatch-hits" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <rect width="6" height="6" fill="#ccece6"/>
+      <line x1="0" y1="0" x2="0" y2="6" stroke="#0f766e" stroke-width="1.4" stroke-opacity="0.45"/>
+    </pattern>
+  </defs>
+  <rect x="0" y="0" width="1200" height="472" fill="#ffffff"/>
+  <rect x="1" y="1" width="1198" height="470" rx="4" fill="none" stroke="#d1d5db" stroke-width="1"/>
+  <g font-family="'Helvetica Neue', Arial, 'Liberation Sans', 'DejaVu Sans', 'Noto Sans CJK SC', sans-serif" font-variant-numeric="tabular-nums">
+    <text x="28.00" y="28.00" fill="#111827" font-size="15.5" text-anchor="start" font-weight="700">FAT32 Block Cache Paired AB/BA Evaluation  —  QEMU RISC-V virt (128M, 1 hart, VirtIO-MMIO)</text>
+    <text x="28.00" y="46.00" fill="#4b5563" font-size="11" text-anchor="start" font-weight="400">Reference pipeline paired with VisionFive2 SD protocol  ·  commit 2f101df11b*  ·  n=7 interleaved rounds × 1024 pread64(4 KiB)  ·  4 MiB corpus (9 FAT + 8192 data sectors)</text>
+    <line x1="24.00" y1="56.00" x2="1176.00" y2="56.00" stroke="#e5e7eb" stroke-width="1.0"/>
+    <rect x="28.00" y="67.00" width="13.00" height="10.00" fill="#1f4e79" stroke="#0f2942" stroke-width="1" rx="1.5"/>
+    <text x="46.00" y="76.00" fill="#111827" font-size="11" text-anchor="start" font-weight="500">B0: 0 blocks (bypass)</text>
+    <rect x="202.00" y="67.00" width="13.00" height="10.00" fill="#d95f02" stroke="#7c2d12" stroke-width="1" rx="1.5"/>
+    <text x="220.00" y="76.00" fill="#111827" font-size="11" text-anchor="start" font-weight="500">B1: 512 blocks (256 KiB write-through LRU)</text>
+    <rect x="488.00" y="67.00" width="13.00" height="10.00" fill="url(#hatch-hits)" stroke="#0f766e" stroke-width="1" rx="1.5"/>
+    <text x="506.00" y="76.00" fill="#111827" font-size="11" text-anchor="start" font-weight="500">Avoided I/O (cache hits)</text>
+    <polygon points="676.00,67.44 680.56,72.00 676.00,76.56 671.44,72.00" fill="#ffffff" stroke="#d95f02" stroke-width="1.7" stroke-linejoin="round"/>
+    <text x="687.00" y="76.00" fill="#111827" font-size="11" text-anchor="start" font-weight="500">Tail latency (median p95)</text>
+    <line x1="862.00" y1="67.00" x2="862.00" y2="77.00" stroke="#111827" stroke-width="1.35"/>
+    <line x1="858.00" y1="67.00" x2="866.00" y2="67.00" stroke="#111827" stroke-width="1.35"/>
+    <line x1="858.00" y1="77.00" x2="866.00" y2="77.00" stroke="#111827" stroke-width="1.35"/>
+    <text x="873.00" y="76.00" fill="#111827" font-size="11" text-anchor="start" font-weight="500">Q25–Q75 (IQR)</text>
+    <text x="86.00" y="106.00" fill="#111827" font-size="13" text-anchor="start" font-weight="700">(a) Per-request latency</text>
+    <line x1="82.00" y1="376.00" x2="86.00" y2="376.00" stroke="#1f2937" stroke-width="1.15"/>
+    <text x="79.00" y="379.80" fill="#1f2937" font-size="10.5" text-anchor="end" font-weight="400">0</text>
+    <line x1="86.00" y1="312.50" x2="386.00" y2="312.50" stroke="#e5e7eb" stroke-width="1.0" stroke-dasharray="3,3"/>
+    <line x1="82.00" y1="312.50" x2="86.00" y2="312.50" stroke="#1f2937" stroke-width="1.15"/>
+    <text x="79.00" y="316.30" fill="#1f2937" font-size="10.5" text-anchor="end" font-weight="400">1,000</text>
+    <line x1="86.00" y1="249.00" x2="386.00" y2="249.00" stroke="#e5e7eb" stroke-width="1.0" stroke-dasharray="3,3"/>
+    <line x1="82.00" y1="249.00" x2="86.00" y2="249.00" stroke="#1f2937" stroke-width="1.15"/>
+    <text x="79.00" y="252.80" fill="#1f2937" font-size="10.5" text-anchor="end" font-weight="400">2,000</text>
+    <line x1="86.00" y1="185.50" x2="386.00" y2="185.50" stroke="#e5e7eb" stroke-width="1.0" stroke-dasharray="3,3"/>
+    <line x1="82.00" y1="185.50" x2="86.00" y2="185.50" stroke="#1f2937" stroke-width="1.15"/>
+    <text x="79.00" y="189.30" fill="#1f2937" font-size="10.5" text-anchor="end" font-weight="400">3,000</text>
+    <line x1="82.00" y1="122.00" x2="86.00" y2="122.00" stroke="#1f2937" stroke-width="1.15"/>
+    <text x="79.00" y="125.80" fill="#1f2937" font-size="10.5" text-anchor="end" font-weight="400">4,000</text>
+    <rect x="86.00" y="122.00" width="300.00" height="254.00" fill="none" stroke="#1f2937" stroke-width="1.25"/>
+    <text x="32.00" y="249.00" fill="#111827" font-size="11.5" text-anchor="middle" font-weight="600" transform="rotate(-90 32.00 249.00)">Latency (µs / pread64)</text>
+    <text x="484.00" y="106.00" fill="#111827" font-size="13" text-anchor="start" font-weight="700">(b) Host-to-controller read submissions</text>
+    <line x1="480.00" y1="376.00" x2="484.00" y2="376.00" stroke="#1f2937" stroke-width="1.15"/>
+    <text x="477.00" y="379.80" fill="#1f2937" font-size="10.5" text-anchor="end" font-weight="400">0</text>
+    <line x1="484.00" y1="325.20" x2="784.00" y2="325.20" stroke="#e5e7eb" stroke-width="1.0" stroke-dasharray="3,3"/>
+    <line x1="480.00" y1="325.20" x2="484.00" y2="325.20" stroke="#1f2937" stroke-width="1.15"/>
+    <text x="477.00" y="329.00" fill="#1f2937" font-size="10.5" text-anchor="end" font-weight="400">5,000</text>
+    <line x1="484.00" y1="274.40" x2="784.00" y2="274.40" stroke="#e5e7eb" stroke-width="1.0" stroke-dasharray="3,3"/>
+    <line x1="480.00" y1="274.40" x2="484.00" y2="274.40" stroke="#1f2937" stroke-width="1.15"/>
+    <text x="477.00" y="278.20" fill="#1f2937" font-size="10.5" text-anchor="end" font-weight="400">10,000</text>
+    <line x1="484.00" y1="223.60" x2="784.00" y2="223.60" stroke="#e5e7eb" stroke-width="1.0" stroke-dasharray="3,3"/>
+    <line x1="480.00" y1="223.60" x2="484.00" y2="223.60" stroke="#1f2937" stroke-width="1.15"/>
+    <text x="477.00" y="227.40" fill="#1f2937" font-size="10.5" text-anchor="end" font-weight="400">15,000</text>
+    <line x1="484.00" y1="172.80" x2="784.00" y2="172.80" stroke="#e5e7eb" stroke-width="1.0" stroke-dasharray="3,3"/>
+    <line x1="480.00" y1="172.80" x2="484.00" y2="172.80" stroke="#1f2937" stroke-width="1.15"/>
+    <text x="477.00" y="176.60" fill="#1f2937" font-size="10.5" text-anchor="end" font-weight="400">20,000</text>
+    <line x1="480.00" y1="122.00" x2="484.00" y2="122.00" stroke="#1f2937" stroke-width="1.15"/>
+    <text x="477.00" y="125.80" fill="#1f2937" font-size="10.5" text-anchor="end" font-weight="400">25,000</text>
+    <rect x="484.00" y="122.00" width="300.00" height="254.00" fill="none" stroke="#1f2937" stroke-width="1.25"/>
+    <text x="430.00" y="249.00" fill="#111827" font-size="11.5" text-anchor="middle" font-weight="600" transform="rotate(-90 430.00 249.00)">Submissions (512 B block requests)</text>
+    <text x="872.00" y="106.00" fill="#111827" font-size="13" text-anchor="start" font-weight="700">(c) Cache hit rate &amp; software buffer budget</text>
+    <line x1="868.00" y1="248.00" x2="872.00" y2="248.00" stroke="#1f2937" stroke-width="1.15"/>
+    <text x="865.00" y="251.80" fill="#1f2937" font-size="10.5" text-anchor="end" font-weight="400">0%</text>
+    <line x1="872.00" y1="220.84" x2="1172.00" y2="220.84" stroke="#e5e7eb" stroke-width="1.0" stroke-dasharray="3,3"/>
+    <line x1="868.00" y1="220.84" x2="872.00" y2="220.84" stroke="#1f2937" stroke-width="1.15"/>
+    <text x="865.00" y="224.64" fill="#1f2937" font-size="10.5" text-anchor="end" font-weight="400">25%</text>
+    <line x1="872.00" y1="193.69" x2="1172.00" y2="193.69" stroke="#e5e7eb" stroke-width="1.0" stroke-dasharray="3,3"/>
+    <line x1="868.00" y1="193.69" x2="872.00" y2="193.69" stroke="#1f2937" stroke-width="1.15"/>
+    <text x="865.00" y="197.49" fill="#1f2937" font-size="10.5" text-anchor="end" font-weight="400">50%</text>
+    <line x1="872.00" y1="166.53" x2="1172.00" y2="166.53" stroke="#e5e7eb" stroke-width="1.0" stroke-dasharray="3,3"/>
+    <line x1="868.00" y1="166.53" x2="872.00" y2="166.53" stroke="#1f2937" stroke-width="1.15"/>
+    <text x="865.00" y="170.33" fill="#1f2937" font-size="10.5" text-anchor="end" font-weight="400">75%</text>
+    <line x1="872.00" y1="139.38" x2="1172.00" y2="139.38" stroke="#e5e7eb" stroke-width="1.0" stroke-dasharray="3,3"/>
+    <line x1="868.00" y1="139.38" x2="872.00" y2="139.38" stroke="#1f2937" stroke-width="1.15"/>
+    <text x="865.00" y="143.18" fill="#1f2937" font-size="10.5" text-anchor="end" font-weight="400">100%</text>
+    <rect x="872.00" y="122.00" width="300.00" height="126.00" fill="none" stroke="#1f2937" stroke-width="1.25"/>
+    <text x="828.00" y="185.00" fill="#111827" font-size="11.5" text-anchor="middle" font-weight="600" transform="rotate(-90 828.00 185.00)">Hit rate (%)</text>
+    <line x1="123.50" y1="376.00" x2="123.50" y2="380.00" stroke="#1f2937" stroke-width="1.15"/>
+    <line x1="521.50" y1="376.00" x2="521.50" y2="380.00" stroke="#1f2937" stroke-width="1.15"/>
+    <line x1="909.50" y1="248.00" x2="909.50" y2="252.00" stroke="#1f2937" stroke-width="1.15"/>
+    <text x="123.50" y="395.00" fill="#111827" font-size="9.8" text-anchor="middle" font-weight="500">Hot rand.</text>
+    <text x="521.50" y="395.00" fill="#111827" font-size="9.8" text-anchor="middle" font-weight="500">Hot rand.</text>
+    <text x="909.50" y="265.00" fill="#111827" font-size="9.8" text-anchor="middle" font-weight="500">Hot rand.</text>
+    <rect x="103.50" y="323.96" width="18.00" height="52.04" fill="#1f4e79" stroke="#0f2942" stroke-width="1.0"/>
+    <line x1="112.50" y1="322.50" x2="112.50" y2="329.20" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="109.00" y1="322.50" x2="116.00" y2="322.50" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="109.00" y1="329.20" x2="116.00" y2="329.20" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="112.50" y1="323.96" x2="112.50" y2="275.52" stroke="#0f2942" stroke-width="1.1" stroke-dasharray="2,2"/>
+    <polygon points="112.50,267.08 116.94,271.52 112.50,275.96 108.06,271.52" fill="#ffffff" stroke="#1f4e79" stroke-width="1.7" stroke-linejoin="round"/>
+    <rect x="501.50" y="199.13" width="18.00" height="176.87" fill="#1f4e79" stroke="#0f2942" stroke-width="1.0"/>
+    <line x1="510.50" y1="199.13" x2="510.50" y2="199.13" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="507.00" y1="199.13" x2="514.00" y2="199.13" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="507.00" y1="199.13" x2="514.00" y2="199.13" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <text x="898.50" y="243.00" fill="#4b5563" font-size="9.8" text-anchor="middle" font-weight="400">0%</text>
+    <rect x="125.50" y="359.10" width="18.00" height="16.90" fill="#d95f02" stroke="#7c2d12" stroke-width="1.0"/>
+    <line x1="134.50" y1="358.88" x2="134.50" y2="359.18" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="131.00" y1="358.88" x2="138.00" y2="358.88" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="131.00" y1="359.18" x2="138.00" y2="359.18" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="134.50" y1="359.10" x2="134.50" y2="335.28" stroke="#7c2d12" stroke-width="1.1" stroke-dasharray="2,2"/>
+    <polygon points="134.50,326.84 138.94,331.28 134.50,335.72 130.06,331.28" fill="#ffffff" stroke="#d95f02" stroke-width="1.7" stroke-linejoin="round"/>
+    <rect x="523.50" y="199.13" width="18.00" height="165.23" fill="url(#hatch-hits)" stroke="#0f766e" stroke-width="0.9"/>
+    <rect x="523.50" y="364.37" width="18.00" height="11.63" fill="#d95f02" stroke="#7c2d12" stroke-width="1.0"/>
+    <line x1="532.50" y1="364.37" x2="532.50" y2="364.37" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="529.00" y1="364.37" x2="536.00" y2="364.37" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="529.00" y1="364.37" x2="536.00" y2="364.37" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <rect x="911.50" y="146.52" width="18.00" height="101.48" fill="#d95f02" stroke="#7c2d12" stroke-width="1.0"/>
+    <text x="920.50" y="141.52" fill="#7c2d12" font-size="9.8" text-anchor="middle" font-weight="700">93%</text>
+    <rect x="118.50" y="311.28" width="32.00" height="12.50" fill="#ffffff" fill-opacity="0.88" rx="2"/>
+    <text x="134.50" y="321.28" fill="#7c2d12" font-size="9.8" text-anchor="middle" font-weight="700">3.08×</text>
+    <text x="532.50" y="192.13" fill="#7c2d12" font-size="9.8" text-anchor="middle" font-weight="700">-93.4%</text>
+    <line x1="198.50" y1="376.00" x2="198.50" y2="380.00" stroke="#1f2937" stroke-width="1.15"/>
+    <line x1="596.50" y1="376.00" x2="596.50" y2="380.00" stroke="#1f2937" stroke-width="1.15"/>
+    <line x1="984.50" y1="248.00" x2="984.50" y2="252.00" stroke="#1f2937" stroke-width="1.15"/>
+    <text x="198.50" y="395.00" fill="#111827" font-size="9.8" text-anchor="middle" font-weight="500">HNSW trace</text>
+    <text x="596.50" y="395.00" fill="#111827" font-size="9.8" text-anchor="middle" font-weight="500">HNSW trace</text>
+    <text x="984.50" y="265.00" fill="#111827" font-size="9.8" text-anchor="middle" font-weight="500">HNSW trace</text>
+    <rect x="178.50" y="323.90" width="18.00" height="52.10" fill="#1f4e79" stroke="#0f2942" stroke-width="1.0"/>
+    <line x1="187.50" y1="320.52" x2="187.50" y2="326.49" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="184.00" y1="320.52" x2="191.00" y2="320.52" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="184.00" y1="326.49" x2="191.00" y2="326.49" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="187.50" y1="323.90" x2="187.50" y2="271.79" stroke="#0f2942" stroke-width="1.1" stroke-dasharray="2,2"/>
+    <polygon points="187.50,263.35 191.94,267.79 187.50,272.23 183.06,267.79" fill="#ffffff" stroke="#1f4e79" stroke-width="1.7" stroke-linejoin="round"/>
+    <rect x="576.50" y="199.13" width="18.00" height="176.87" fill="#1f4e79" stroke="#0f2942" stroke-width="1.0"/>
+    <line x1="585.50" y1="199.13" x2="585.50" y2="199.13" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="582.00" y1="199.13" x2="589.00" y2="199.13" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="582.00" y1="199.13" x2="589.00" y2="199.13" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <text x="973.50" y="243.00" fill="#4b5563" font-size="9.8" text-anchor="middle" font-weight="400">0%</text>
+    <rect x="200.50" y="341.70" width="18.00" height="34.30" fill="#d95f02" stroke="#7c2d12" stroke-width="1.0"/>
+    <line x1="209.50" y1="340.90" x2="209.50" y2="343.62" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="206.00" y1="340.90" x2="213.00" y2="340.90" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="206.00" y1="343.62" x2="213.00" y2="343.62" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="209.50" y1="341.70" x2="209.50" y2="312.74" stroke="#7c2d12" stroke-width="1.1" stroke-dasharray="2,2"/>
+    <polygon points="209.50,304.30 213.94,308.74 209.50,313.18 205.06,308.74" fill="#ffffff" stroke="#d95f02" stroke-width="1.7" stroke-linejoin="round"/>
+    <rect x="598.50" y="199.13" width="18.00" height="94.19" fill="url(#hatch-hits)" stroke="#0f766e" stroke-width="0.9"/>
+    <rect x="598.50" y="293.33" width="18.00" height="82.67" fill="#d95f02" stroke="#7c2d12" stroke-width="1.0"/>
+    <line x1="607.50" y1="293.33" x2="607.50" y2="293.33" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="604.00" y1="293.33" x2="611.00" y2="293.33" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="604.00" y1="293.33" x2="611.00" y2="293.33" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <rect x="986.50" y="190.15" width="18.00" height="57.85" fill="#d95f02" stroke="#7c2d12" stroke-width="1.0"/>
+    <text x="995.50" y="185.15" fill="#7c2d12" font-size="9.8" text-anchor="middle" font-weight="700">53%</text>
+    <rect x="193.50" y="288.74" width="32.00" height="12.50" fill="#ffffff" fill-opacity="0.88" rx="2"/>
+    <text x="209.50" y="298.74" fill="#7c2d12" font-size="9.8" text-anchor="middle" font-weight="700">1.52×</text>
+    <text x="607.50" y="192.13" fill="#7c2d12" font-size="9.8" text-anchor="middle" font-weight="700">-53.3%</text>
+    <line x1="273.50" y1="376.00" x2="273.50" y2="380.00" stroke="#1f2937" stroke-width="1.15"/>
+    <line x1="671.50" y1="376.00" x2="671.50" y2="380.00" stroke="#1f2937" stroke-width="1.15"/>
+    <line x1="1059.50" y1="248.00" x2="1059.50" y2="252.00" stroke="#1f2937" stroke-width="1.15"/>
+    <text x="273.50" y="395.00" fill="#111827" font-size="9.8" text-anchor="middle" font-weight="500">Uniform</text>
+    <text x="671.50" y="395.00" fill="#111827" font-size="9.8" text-anchor="middle" font-weight="500">Uniform</text>
+    <text x="1059.50" y="265.00" fill="#111827" font-size="9.8" text-anchor="middle" font-weight="500">Uniform</text>
+    <rect x="253.50" y="322.52" width="18.00" height="53.48" fill="#1f4e79" stroke="#0f2942" stroke-width="1.0"/>
+    <line x1="262.50" y1="320.93" x2="262.50" y2="324.09" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="259.00" y1="320.93" x2="266.00" y2="320.93" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="259.00" y1="324.09" x2="266.00" y2="324.09" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="262.50" y1="322.52" x2="262.50" y2="272.96" stroke="#0f2942" stroke-width="1.1" stroke-dasharray="2,2"/>
+    <polygon points="262.50,264.52 266.94,268.96 262.50,273.40 258.06,268.96" fill="#ffffff" stroke="#1f4e79" stroke-width="1.7" stroke-linejoin="round"/>
+    <rect x="651.50" y="199.13" width="18.00" height="176.87" fill="#1f4e79" stroke="#0f2942" stroke-width="1.0"/>
+    <line x1="660.50" y1="199.13" x2="660.50" y2="199.13" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="657.00" y1="199.13" x2="664.00" y2="199.13" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="657.00" y1="199.13" x2="664.00" y2="199.13" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <text x="1048.50" y="243.00" fill="#4b5563" font-size="9.8" text-anchor="middle" font-weight="400">0%</text>
+    <rect x="275.50" y="342.99" width="18.00" height="33.01" fill="#d95f02" stroke="#7c2d12" stroke-width="1.0"/>
+    <line x1="284.50" y1="341.40" x2="284.50" y2="344.38" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="281.00" y1="341.40" x2="288.00" y2="341.40" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="281.00" y1="344.38" x2="288.00" y2="344.38" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="284.50" y1="342.99" x2="284.50" y2="314.23" stroke="#7c2d12" stroke-width="1.1" stroke-dasharray="2,2"/>
+    <polygon points="284.50,305.79 288.94,310.23 284.50,314.67 280.06,310.23" fill="#ffffff" stroke="#d95f02" stroke-width="1.7" stroke-linejoin="round"/>
+    <rect x="673.50" y="199.13" width="18.00" height="98.50" fill="url(#hatch-hits)" stroke="#0f766e" stroke-width="0.9"/>
+    <rect x="673.50" y="297.64" width="18.00" height="78.36" fill="#d95f02" stroke="#7c2d12" stroke-width="1.0"/>
+    <line x1="682.50" y1="297.64" x2="682.50" y2="297.64" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="679.00" y1="297.64" x2="686.00" y2="297.64" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="679.00" y1="297.64" x2="686.00" y2="297.64" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <rect x="1061.50" y="187.51" width="18.00" height="60.49" fill="#d95f02" stroke="#7c2d12" stroke-width="1.0"/>
+    <text x="1070.50" y="182.51" fill="#7c2d12" font-size="9.8" text-anchor="middle" font-weight="700">56%</text>
+    <rect x="268.50" y="290.23" width="32.00" height="12.50" fill="#ffffff" fill-opacity="0.88" rx="2"/>
+    <text x="284.50" y="300.23" fill="#7c2d12" font-size="9.8" text-anchor="middle" font-weight="700">1.62×</text>
+    <text x="682.50" y="192.13" fill="#7c2d12" font-size="9.8" text-anchor="middle" font-weight="700">-55.7%</text>
+    <line x1="348.50" y1="376.00" x2="348.50" y2="380.00" stroke="#1f2937" stroke-width="1.15"/>
+    <line x1="746.50" y1="376.00" x2="746.50" y2="380.00" stroke="#1f2937" stroke-width="1.15"/>
+    <line x1="1134.50" y1="248.00" x2="1134.50" y2="252.00" stroke="#1f2937" stroke-width="1.15"/>
+    <text x="348.50" y="395.00" fill="#111827" font-size="9.8" text-anchor="middle" font-weight="500">Sequential</text>
+    <text x="746.50" y="395.00" fill="#111827" font-size="9.8" text-anchor="middle" font-weight="500">Sequential</text>
+    <text x="1134.50" y="265.00" fill="#111827" font-size="9.8" text-anchor="middle" font-weight="500">Sequential</text>
+    <rect x="328.50" y="322.24" width="18.00" height="53.76" fill="#1f4e79" stroke="#0f2942" stroke-width="1.0"/>
+    <line x1="337.50" y1="320.41" x2="337.50" y2="329.80" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="334.00" y1="320.41" x2="341.00" y2="320.41" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="334.00" y1="329.80" x2="341.00" y2="329.80" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="337.50" y1="322.24" x2="337.50" y2="268.07" stroke="#0f2942" stroke-width="1.1" stroke-dasharray="2,2"/>
+    <polygon points="337.50,259.63 341.94,264.07 337.50,268.51 333.06,264.07" fill="#ffffff" stroke="#1f4e79" stroke-width="1.7" stroke-linejoin="round"/>
+    <rect x="726.50" y="199.13" width="18.00" height="176.87" fill="#1f4e79" stroke="#0f2942" stroke-width="1.0"/>
+    <line x1="735.50" y1="199.13" x2="735.50" y2="199.13" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="732.00" y1="199.13" x2="739.00" y2="199.13" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="732.00" y1="199.13" x2="739.00" y2="199.13" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <text x="1123.50" y="243.00" fill="#4b5563" font-size="9.8" text-anchor="middle" font-weight="400">0%</text>
+    <rect x="350.50" y="341.28" width="18.00" height="34.72" fill="#d95f02" stroke="#7c2d12" stroke-width="1.0"/>
+    <line x1="359.50" y1="339.87" x2="359.50" y2="342.29" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="356.00" y1="339.87" x2="363.00" y2="339.87" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="356.00" y1="342.29" x2="363.00" y2="342.29" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="359.50" y1="341.28" x2="359.50" y2="312.04" stroke="#7c2d12" stroke-width="1.1" stroke-dasharray="2,2"/>
+    <polygon points="359.50,303.60 363.94,308.04 359.50,312.48 355.06,308.04" fill="#ffffff" stroke="#d95f02" stroke-width="1.7" stroke-linejoin="round"/>
+    <rect x="748.50" y="199.13" width="18.00" height="93.54" fill="url(#hatch-hits)" stroke="#0f766e" stroke-width="0.9"/>
+    <rect x="748.50" y="292.68" width="18.00" height="83.32" fill="#d95f02" stroke="#7c2d12" stroke-width="1.0"/>
+    <line x1="757.50" y1="292.68" x2="757.50" y2="292.68" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="754.00" y1="292.68" x2="761.00" y2="292.68" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <line x1="754.00" y1="292.68" x2="761.00" y2="292.68" stroke="#111827" stroke-width="1.35" class="iqr-error-bar"/>
+    <rect x="1136.50" y="190.55" width="18.00" height="57.45" fill="#d95f02" stroke="#7c2d12" stroke-width="1.0"/>
+    <text x="1145.50" y="185.55" fill="#7c2d12" font-size="9.8" text-anchor="middle" font-weight="700">53%</text>
+    <rect x="343.50" y="288.04" width="32.00" height="12.50" fill="#ffffff" fill-opacity="0.88" rx="2"/>
+    <text x="359.50" y="298.04" fill="#7c2d12" font-size="9.8" text-anchor="middle" font-weight="700">1.55×</text>
+    <text x="757.50" y="192.13" fill="#7c2d12" font-size="9.8" text-anchor="middle" font-weight="700">-52.9%</text>
+    <text x="872.00" y="291.00" fill="#111827" font-size="11.5" text-anchor="start" font-weight="700">Total software buffer budget (KiB)</text>
+    <rect x="872.00" y="304.00" width="300.00" height="72.00" fill="none" stroke="#1f2937" stroke-width="1.2"/>
+    <line x1="872.00" y1="376.00" x2="872.00" y2="380.00" stroke="#1f2937" stroke-width="1.1"/>
+    <text x="872.00" y="392.00" fill="#1f2937" font-size="10" text-anchor="middle" font-weight="400">0</text>
+    <line x1="947.00" y1="304.00" x2="947.00" y2="376.00" stroke="#e5e7eb" stroke-width="1.0" stroke-dasharray="3,3"/>
+    <line x1="947.00" y1="376.00" x2="947.00" y2="380.00" stroke="#1f2937" stroke-width="1.1"/>
+    <text x="947.00" y="392.00" fill="#1f2937" font-size="10" text-anchor="middle" font-weight="400">100</text>
+    <line x1="1022.00" y1="304.00" x2="1022.00" y2="376.00" stroke="#e5e7eb" stroke-width="1.0" stroke-dasharray="3,3"/>
+    <line x1="1022.00" y1="376.00" x2="1022.00" y2="380.00" stroke="#1f2937" stroke-width="1.1"/>
+    <text x="1022.00" y="392.00" fill="#1f2937" font-size="10" text-anchor="middle" font-weight="400">200</text>
+    <line x1="1097.00" y1="304.00" x2="1097.00" y2="376.00" stroke="#e5e7eb" stroke-width="1.0" stroke-dasharray="3,3"/>
+    <line x1="1097.00" y1="376.00" x2="1097.00" y2="380.00" stroke="#1f2937" stroke-width="1.1"/>
+    <text x="1097.00" y="392.00" fill="#1f2937" font-size="10" text-anchor="middle" font-weight="400">300</text>
+    <line x1="1172.00" y1="376.00" x2="1172.00" y2="380.00" stroke="#1f2937" stroke-width="1.1"/>
+    <text x="1172.00" y="392.00" fill="#1f2937" font-size="10" text-anchor="middle" font-weight="400">400</text>
+    <text x="1022.00" y="407.00" fill="#111827" font-size="10.5" text-anchor="middle" font-weight="600">Memory Footprint (KiB)</text>
+    <text x="865.00" y="328.00" fill="#111827" font-size="11" text-anchor="end" font-weight="700">B0</text>
+    <rect x="872.00" y="315.00" width="6.39" height="18.00" fill="#64748b" stroke="#ffffff" stroke-width="0.6"/>
+    <text x="884.39" y="328.00" fill="#111827" font-size="10" text-anchor="start" font-weight="600">8.5 KiB</text>
+    <text x="865.00" y="358.00" fill="#111827" font-size="11" text-anchor="end" font-weight="700">B1</text>
+    <rect x="872.00" y="345.00" width="6.39" height="18.00" fill="#64748b" stroke="#ffffff" stroke-width="0.6"/>
+    <rect x="878.39" y="345.00" width="12.00" height="18.00" fill="#7c3aed" stroke="#ffffff" stroke-width="0.6"/>
+    <rect x="890.39" y="345.00" width="192.00" height="18.00" fill="#007256" stroke="#ffffff" stroke-width="0.6"/>
+    <text x="1088.39" y="358.00" fill="#111827" font-size="10" text-anchor="start" font-weight="600">280.5 KiB</text>
+    <rect x="850.00" y="422.00" width="10.00" height="8.00" fill="#64748b" rx="1.5"/>
+    <text x="864.00" y="429.50" fill="#4b5563" font-size="10" text-anchor="start" font-weight="400">DMA/bounce</text>
+    <rect x="958.00" y="422.00" width="10.00" height="8.00" fill="#7c3aed" rx="1.5"/>
+    <text x="972.00" y="429.50" fill="#4b5563" font-size="10" text-anchor="start" font-weight="400">LRU/hash meta</text>
+    <rect x="1066.00" y="422.00" width="10.00" height="8.00" fill="#007256" rx="1.5"/>
+    <text x="1080.00" y="429.50" fill="#4b5563" font-size="10" text-anchor="start" font-weight="400">Cache data</text>
+    <text x="236.00" y="416.00" fill="#111827" font-size="11" text-anchor="middle" font-weight="600">Workload</text>
+    <text x="634.00" y="416.00" fill="#111827" font-size="11" text-anchor="middle" font-weight="600">Workload</text>
+    <line x1="24.00" y1="441.00" x2="1176.00" y2="441.00" stroke="#e5e7eb" stroke-width="1.0"/>
+    <text x="28.00" y="458.00" fill="#4b5563" font-size="10.5" text-anchor="start" font-weight="400">Note: Submissions count host-to-controller block requests (excluding host OS page cache). Bars &amp; × labels report median (p50); diamonds denote median p95.</text>
+  </g>
+</svg>

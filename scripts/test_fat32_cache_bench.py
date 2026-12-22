@@ -235,6 +235,57 @@ class Fat32ExperimentTests(unittest.TestCase):
                 self.assertIn("10-blk FAT pin", pin10_text)
                 self.assertIn("10 blk (5 KiB) threshold", pin10_text)
 
+            with self.subTest("four_workload_hnsw_trace_svg"):
+                rows4 = [{"workload": workload, "config_label": label, "bcache_blocks": blocks,
+                          **dict.fromkeys(bench.METRICS, sample)}
+                         for workload in bench.WORKLOADS_ALL4
+                         for label, blocks in (("B0", 0), ("B1", 512))
+                         for sample in range(1, 8)]
+                data4 = {
+                    **fixture,
+                    "summary": bench.aggregate_summary(rows4),
+                    "capacity_curve_summary": bench.aggregate_summary(rows4, "bcache_blocks"),
+                }
+                src4 = root / "all4.json"
+                out4 = root / "all4"
+                src4.write_text(json.dumps(data4), encoding="utf-8")
+                subprocess.run([sys.executable, "-B", str(script), "--input", str(src4),
+                                "--out-dir", str(out4), "--prefix", "fat32-hnsw-trace-qemu"],
+                               check=True)
+                cmp4 = " ".join(ET.fromstring(
+                    (out4 / "fat32-hnsw-trace-qemu-comparison.svg").read_bytes()
+                ).itertext())
+                curve4 = " ".join(ET.fromstring(
+                    (out4 / "fat32-hnsw-trace-qemu-capacity-curve.svg").read_bytes()
+                ).itertext())
+                self.assertIn("HNSW trace", cmp4)
+                self.assertIn("HNSW trace", curve4)
+
+    def test_hnsw_trace_is_deterministic_recalled_and_matches_rust_table(self):
+        import re
+        if __package__:
+            from . import gen_hnsw_trace as hnsw
+        else:
+            import gen_hnsw_trace as hnsw
+
+        trace_a, manifest_a = hnsw.build_trace()
+        trace_b, manifest_b = hnsw.build_trace()
+        self.assertEqual(trace_a, trace_b)
+        self.assertEqual(manifest_a["trace_stats"]["trace_sha256"],
+                         manifest_b["trace_stats"]["trace_sha256"])
+        self.assertGreaterEqual(manifest_a["verification"]["recall_at_5"], 0.95)
+        self.assertEqual(len(trace_a), 1024)
+        self.assertTrue(all(0 <= blk < 1024 for blk in trace_a))
+
+        rust_path = Path(__file__).resolve().parents[1] / "user" / "fatbench" / "hnsw_trace.rs"
+        rust_text = rust_path.read_text(encoding="utf-8")
+        body = rust_text.split("= [", 1)[1].split("];", 1)[0]
+        rust_values = [int(tok) for tok in re.findall(r"\d+", body)]
+        self.assertEqual(rust_values, trace_a)
+
+        py_offsets = list(bench.workload_offsets("hnsw_trace", 1024, 4096))
+        self.assertEqual(py_offsets, [blk * 4096 for blk in trace_a])
+
 
 if __name__ == "__main__":
     unittest.main()

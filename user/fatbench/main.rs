@@ -3,6 +3,7 @@
 
 #[path = "../common/mod.rs"]
 mod common;
+mod hnsw_trace;
 
 use common::{fs, print, process, syscall::*};
 use core::{
@@ -19,6 +20,7 @@ const SECTOR_BYTES: usize = 512;
 #[derive(Clone, Copy)]
 enum Workload {
     HotRandom,
+    HnswTrace,
     UniformRandom,
     Sequential,
 }
@@ -27,6 +29,7 @@ impl Workload {
     fn name(self) -> &'static str {
         match self {
             Self::HotRandom => "hot_random",
+            Self::HnswTrace => "hnsw_trace",
             Self::UniformRandom => "uniform_random",
             Self::Sequential => "sequential",
         }
@@ -35,6 +38,10 @@ impl Workload {
     fn block(self, i: usize, rng: &mut u64, total: u64, hot: u64) -> u64 {
         match self {
             Self::Sequential => i as u64 % total,
+            Self::HnswTrace => {
+                u64::from(hnsw_trace::HNSW_TRACE_BLOCKS[i % hnsw_trace::HNSW_TRACE_BLOCKS.len()])
+                    % total
+            }
             Self::UniformRandom => splitmix64(rng) % total,
             Self::HotRandom => {
                 let pick_hot = splitmix64(rng) % 10 < 9;
@@ -94,7 +101,9 @@ impl<'a> Config<'a> {
                 "--workload" => {
                     config.workloads = match value {
                         "all" => &[HotRandom, UniformRandom, Sequential],
+                        "all4" => &[HotRandom, HnswTrace, UniformRandom, Sequential],
                         "hot_random" => &[HotRandom],
+                        "hnsw_trace" => &[HnswTrace],
                         "uniform_random" => &[UniformRandom],
                         "sequential" => &[Sequential],
                         _ => return Err(EINVAL),
@@ -125,7 +134,7 @@ impl<'a> Config<'a> {
             || (config.ab_rounds.is_some() && config.schedule.is_some())
             || (config.curve_rounds.is_some() && config.schedule.is_none())
             || ((config.ab_rounds.is_some() || config.curve_rounds.is_some())
-                && config.workloads.len() != 3)
+                && config.workloads.is_empty())
             || config.dev.is_empty()
             || config.dev.contains('/')
             || matches!(config.dev, "." | "..")
