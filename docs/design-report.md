@@ -158,7 +158,7 @@ QEMU `virt` 由固件交接内核。VisionFive2 的 U-Boot `booti` 读取 64 字
 
 本仓库从初始化提交 `46222643e3c2c2e25521684b0d30d37ab20abee6` 起从零构建，未 fork 或复制往届参赛作品代码。KernelX 固定快照 `12ac84b6` 仅供研究模块分工，未复制代码，未运行其内核。本队独立设计显式 `platform` 装配层、[HAL-001](../specs/HAL-001.md) 块同步语义和驱动之上的公共写穿缓存。
 
-RISC-V 用户信号帧对照 Linux v6.12 的用户接口（UAPI）头文件，`SO_RCVTIMEO` 的编号、参数布局和行为对照 Linux v6.18。寄存器保存恢复、超时与唤醒逻辑独立编写，详见[来源记录](references.md)。
+RISC-V 用户信号帧对照 Linux v6.12 的用户接口（UAPI）头文件，`SO_RCVTIMEO` 的编号、参数布局和行为对照 Linux v6.18。双段块缓存的抗扫描替换策略参考经典 2Q（Johnson & Shasha, VLDB 1994）与分段 LRU（Karedla et al., IEEE Computer 1994）算法文献。寄存器保存恢复、超时与唤醒、侵入式缓存队列及同字节软件预算逻辑均独立编写，详见[来源记录](references.md)。
 
 本队源码采用 [Apache-2.0](../LICENSE)，文档与规格采用 [CC-BY-SA 4.0](../LICENSE-CC-BY-SA-4.0)。前九项为[内核清单](../kernel/Cargo.toml)直接使用的 `no_std` 库，版本取自 [Cargo.lock](../Cargo.lock)。末项是宿主 Python 包。下列许可可与本项目源码许可并用。分发时保留各自许可及必要声明，双许可项可选 Apache-2.0，宿主工具不链接入内核。
 

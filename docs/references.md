@@ -30,6 +30,7 @@
 - [SBI System Reset](https://github.com/riscv-non-isa/riscv-sbi-doc/blob/master/src/ext-sys-reset.adoc)：启动关机规范。
 - [获奖作品索引](https://github.com/oscomp/os-competition-info/blob/main/os-kernel-winners.md)、[Starry Mix](https://github.com/Starry-Mix-THU/starry-mix)：针对具体问题阅读，记录版本、借鉴范围与本队增量。
 - [HNSW](https://arxiv.org/abs/1603.09320)、[DiskANN](https://papers.neurips.cc/paper/2019/hash/09853c7fb1d3f8ee67a61b6bf4a7f8e6-Abstract.html)、[MemGPT](https://arxiv.org/abs/2310.08560)：算法与应用动机；论文性能不是 FocOS 数据。
+- 抗扫描缓存替换算法：Johnson, T., & Shasha, D., *2Q: A Low Overhead High Performance Buffer Management Replacement Algorithm*, In Proc. 20th Int. Conf. Very Large Data Bases (VLDB), pp. 439–450, 1994；Karedla, R., Love, J. S., & Wherry, B. G., *Caching Strategies to Improve Disk System Performance*, IEEE Computer, 27(3): 38–46, 1994。内核基于 24 B 固定槽位侵入式双链表与同字节软件预算独立实现，详见 [缓存实验](benchmarks.md)。
 
 引入第三方代码前核对许可证，在源码和设计/答辩材料注明来源。AI 辅助与人工复核见 [记录](ai-usage.md)。
 
