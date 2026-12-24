@@ -32,8 +32,7 @@ pub fn local_irqs_enabled() -> bool {
 ///   或跨核内存屏障。
 /// - 内核 panic 的终止路径不承诺恢复中断状态后继续运行。
 ///
-/// 关中断与恢复之间使用编译器屏障，阻止闭包内外的访存越过边界；
-/// 依据和负例见 `docs/reference/local-irq-critical-section.md`。
+/// 关中断与恢复之间使用编译器屏障，阻止闭包内外的访存越过边界。
 #[inline]
 pub fn with_local_irqs_disabled<R>(f: impl FnOnce() -> R) -> R {
     // SAFETY: csrrc 只清除 sstatus.SIE 并返回旧值，不访问内存。

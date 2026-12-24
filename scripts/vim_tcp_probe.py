@@ -5,7 +5,7 @@
 环境所见）；改成宿主只监听 127.0.0.1 的临时端口、QEMU 用 `-serial tcp:` 连过来
 之后就稳定了。TCP 只承载串口，客体仍然走 UART 与 TTY。
 
-用法（在仓库根目录、按 `docs/reference/tools-baseline.md` 构建好内核的前提下）：
+用法（在仓库根目录、按 `docs/launch.md` 构建好内核的前提下）：
 
     python -B scripts/vim_tcp_probe.py --mode p0
     python -B scripts/vim_tcp_probe.py --mode p1

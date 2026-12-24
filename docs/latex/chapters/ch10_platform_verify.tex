@@ -1,0 +1,160 @@
+\section{开发板适配与系统测试}
+
+在前文各子系统设计的基础上，本章介绍FocOS在StarFive VisionFive2物理开发板上的启动引导、内存与SD卡分区规划及原生编译工具链运行情况，随后说明系统的隔离测试方法、与标准Linux内核的行为对照结果、部分评测边界原因以及真实运行终端截图。
+
+\subsection{StarFive VisionFive2开发板适配}
+
+VisionFive2开发板搭载JH7110处理器（包含4个SiFive U74应用核与1个S7监控核）、8 GiB内存及MicroSD存储卡槽。基于前文所述的平台抽象层，FocOS仅需提供板级资源配置与标准引导入口汇编，即可与QEMU模拟平台共用全部核心内核代码。
+
+\subsubsection{内核镜像头与多核启动主核选举}
+
+VisionFive2板载U-Boot引导程序通过\code{booti}命令装载内核二进制文件，要求镜像起始处具备标准的64字节Linux RISC-V \code{Image}引导头以指明加载偏移与镜像长度。同时，由于上电引导阶段可能有多个处理器核先后进入内核入口地址，启动汇编（\code{entry.S}）在数据段设置主核认领标志（\code{boot\_hart\_claimed}），利用原子交换指令（\code{amoswap.w.aq}）执行主核选举：唯一胜出的主启动核负责初始化启动栈、清零\code{.bss}段并跳转进入Rust内核主函数\code{kernel\_main}，其余从核立即进入\code{wfi}低功耗休眠等待状态：
+
+\begin{minted}{asm}
+_start_real:
+    csrw sie, zero
+    csrci sstatus, 2
+    li t1, 1
+    la t2, boot_hart_claimed
+    amoswap.w.aq t0, t1, (t2)
+    bnez t0, .Lpark
+    csrw satp, zero
+    sfence.vma
+    la sp, boot_stack_top
+    # 清零 .bss 段并将 hart 编号 (a0) 与设备树物理地址 (a1) 传入 kernel_main
+    ...
+    fence.i
+    tail kernel_main
+.Lpark:
+    wfi
+    j .Lpark
+\end{minted}
+
+\subsubsection{物理内存裁剪与SD卡分区布局}
+
+在内存交接方面，开发板U-Boot固件设备树声明的起始物理内存位于\code{0x4000\_0000}。为兼顾32位外设寻址兼容性与内核2 MB大页恒等映射简洁性，板级策略将物理页帧分配上限设定在4 GiB边界（\code{0x1\_0000\_0000}），扣除内核镜像自身占用与就地设备树保留区后，将连续空闲物理内存（约1.84 GiB）交由页帧分配器管理。
+
+在存储介质规划方面，为在不影响开发板原有引导固件与Debian系统的前提下开展存储实验与原生工具链运行，SD卡在对原系统分区无损缩容后划分出专用的FAT32实验分区（\code{p5}）与Ext4工具链分区（\code{p6}）。开发板启动、分区保护与验证流程如图\ref{fig:vf2-boot}所示，各分区的写保护策略与用途如表\ref{tab:vf2-parts}所示。
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.95\textwidth]{figures/vf2-boot-persist.pdf}
+  \caption{VisionFive2开发板启动引导与SD卡分区保护结构}
+  \label{fig:vf2-boot}
+\end{figure}
+
+\begin{table}[H]
+  \centering
+  \small
+  \begin{tabular}{|c|c|c|>{\raggedright\arraybackslash}p{3.0cm}|>{\raggedright\arraybackslash}p{5.8cm}|}
+    \hline
+    \textbf{分区号} & \textbf{容量} & \textbf{文件系统} & \multicolumn{1}{c|}{\textbf{写保护策略}} & \multicolumn{1}{c|}{\textbf{主要用途}} \\
+    \hline
+    \code{p1--p2} & 固件预留 & Raw / SPL & 永久只读保护 & 存放U-Boot SPL与OpenSBI板级引导固件 \\
+    \hline
+    \code{p3} & 100 MB & FAT16 & 永久只读保护 & 存放\code{focos-vf2.bin}内核镜像与开发板原引导文件 \\
+    \hline
+    \code{p4} & 27.5 GiB & Ext4 & 永久只读保护 & 保留开发板原有Linux系统环境，确保无损共存 \\
+    \hline
+    \code{p5} & 264 MB & FAT32 & 按启动参数显式开放 & 运行块缓存对照实验与64 MB磁盘向量索引查询实验 \\
+    \hline
+    \code{p6} & 690 MB & Ext4 & 按启动参数显式开放 & 挂载Alpine开发工具链镜像，运行Vim、GCC与Make \\
+    \hline
+  \end{tabular}
+  \caption{VisionFive2开发板物理SD卡分区规划}
+  \label{tab:vf2-parts}
+\end{table}
+
+\subsubsection{开发板原生工具链运行验证}
+
+以SD卡\code{mmcblk0p6}分区作为Ext4根文件系统启动VisionFive2开发板后，FocOS可在系统内部直接运行Alpine RISC-V开发工具链：通过串口终端启动全屏编辑器Vim 9.1完成C语言多文件工程源码的交互编辑与保存（退出后终端行规程属性完整恢复）；调用GCC 14.2编译器完成正例编译与语法错误诊断测试；调用GNU Make 4.4执行多文件工程全量编译构建，并在修改单个源文件后借助根文件系统时间戳校准机制准确触发单文件增量重编译与重新链接。编译生成的可执行文件落盘同步后，经开发板断电重启以只读模式重新挂载校验，文件内容与程序运行结果均保持一致。
+
+\subsection{系统测试方法与运行展示}
+
+\subsubsection{隔离测试环境与标准Linux行为对照}
+
+为保证各组评测用例之间互不干扰且不在内核中掺入面向特定测试目录的特殊分支，FocOS通过轻量级内置初始程序（\code{/sbin/init}与\code{/sbin/runner}）组织评测执行：每组测试均在独立子进程中创建私有的挂载命名空间，利用目录与单文件绑定挂载动态装配运行环境，并在单组测试结束后自动清理后台残留进程、卸载私有挂载树并核查物理页帧完整回收。日常构建流程同时集成代码静态检查、宿主机单元测试以及Ext4卸载后的宿主侧\code{e2fsck}文件系统一致性复核。
+
+为验证核心系统调用与边界错误码是否严格符合标准UNIX/Linux语义，本项目针对内核日志、实时与普通调度、挂载命名空间隔离、身份凭据与文件权限、内存锁页与资源限额五个核心模块编写了静态编译测试套件，将同一份二进制程序分别运行于FocOS与标准RISC-V Linux内核之上逐项比对返回值与状态变化。如表\ref{tab:linux-diff}所示，五组共251项测试结果完全一致。
+
+\begin{table}[H]
+  \centering
+  \small
+  \setlength{\tabcolsep}{5pt}
+  \begin{tabular}{|>{\centering\arraybackslash}p{1.9cm}|>{\centering\arraybackslash}p{1.9cm}|>{\centering\arraybackslash}p{2.2cm}|>{\centering\arraybackslash}p{2.4cm}|>{\centering\arraybackslash}p{2.4cm}|>{\centering\arraybackslash}p{1.6cm}|}
+    \hline
+    \textbf{内核日志} & \textbf{进程调度} & \textbf{挂载隔离} & \textbf{权限与凭据} & \textbf{锁页与限额} & \textbf{总计} \\
+    \hline
+    37/37 & 57/57 & 39/39 & 64/64 & 54/54 & \textbf{251/251} \\
+    \hline
+  \end{tabular}
+  \caption{与标准RISC-V Linux内核的五组行为对照测试结果}
+  \label{tab:linux-diff}
+\end{table}
+
+\subsubsection{评测边界说明与真实运行截图}
+
+第1章表\ref{tab:overview-bench}已汇总FocOS在2026年国赛12组测试集上的整体通过情况：其中\code{basic}、\code{busybox}、\code{lua}、\code{libcbench}、\code{iozone}、\code{iperf}、\code{netperf}、\code{cyclictest}、\code{lmbench}九组在musl与glibc双运行库下均全部通过，\code{libctest}在musl下全部通过。针对表中尚未完全通过的余留边界项，客观原因说明如下：
+\begin{itemize}
+  \item \textbf{\code{libctest}（glibc动态与静态测试，179/217）}：全组运行零超时挂死，剩余38项未通过用例主要集中在glibc对部分浮点舍入异常环境、线程取消点细粒度展开以及少数边缘POSIX扩展接口的严格依赖。
+  \item \textbf{\code{unixbench}（24/27）}：原始评测镜像中缺少排序测试所需的同源输入数据文件（\code{sort.src}）及个别子脚本可执行权限位；在不修改原始评测盘内容的前提下通过24项，补齐缺失输入文件后27项可全部跑通。
+  \item \textbf{\code{ltp}（musl 901/2820，glibc 933/2840）}：对评测镜像\code{ltp/testcases/bin}目录下的可执行测试程序进行全量扫描（分母包含需特定命令行参数的辅助程序与依赖内核可选配置项的用例），musl与glibc下分别有901项与933项以退出码0正常通过（另有513项与509项返回配置跳过码32），未通过项主要涉及尚未实现的内核高级追踪接口、网络虚拟设备及剩余6项仅做回读保存的资源限制项。
+\end{itemize}
+
+图\ref{fig:run-vf2-boot}至图\ref{fig:run-lua-suite}分类展示了FocOS在VisionFive2物理开发板与QEMU模拟环境中的真实运行终端画面，涵盖开发板冷启动与定时抢占、SD卡落盘重启只读校验、BusyBox命令行与虚拟文件系统、基础系统调用测试、Vim全屏编辑、GCC编译与Make增量构建、Git版本提交以及Lua脚本运行场景。
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.86\textwidth,height=0.36\textheight,keepaspectratio]{../static/run-vf2-boot.png}
+  \caption{VisionFive2开发板启动引导、设备探测与定时中断抢占}
+  \label{fig:run-vf2-boot}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.86\textwidth,height=0.36\textheight,keepaspectratio]{../static/run-vf2-persist.png}
+  \caption{VisionFive2开发板SD卡重启只读挂载与文件持久化验证}
+  \label{fig:run-vf2-persist}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.86\textwidth,height=0.36\textheight,keepaspectratio]{../static/run-shell-vfs.png}
+  \caption{BusyBox交互式命令行与虚拟文件系统挂载查看}
+  \label{fig:run-shell-vfs}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.86\textwidth,height=0.36\textheight,keepaspectratio]{../static/run-basic-suite.png}
+  \caption{国赛basic基础系统调用测试集运行输出}
+  \label{fig:run-basic-suite}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.86\textwidth,height=0.36\textheight,keepaspectratio]{../static/run-vim-edit.png}
+  \caption{系统内部运行Vim 9.1全屏交互编辑C语言源码}
+  \label{fig:run-vim-edit}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.86\textwidth,height=0.36\textheight,keepaspectratio]{../static/run-gcc-make.png}
+  \caption{系统内部运行GCC 14.2编译与GNU Make增量构建}
+  \label{fig:run-gcc-make}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.86\textwidth,height=0.36\textheight,keepaspectratio]{../static/run-git-vcs.png}
+  \caption{系统内部运行Git初始化代码仓库与提交版本}
+  \label{fig:run-git-vcs}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.86\textwidth,height=0.36\textheight,keepaspectratio]{../static/run-lua-suite.png}
+  \caption{系统内部运行Lua脚本解释器与文件浮点测试集}
+  \label{fig:run-lua-suite}
+\end{figure}

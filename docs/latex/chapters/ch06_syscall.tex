@@ -1,0 +1,126 @@
+\section{系统调用与陷入处理}
+
+系统调用是用户态应用程序请求操作系统内核特权服务的标准受控入口。在RISC-V 64架构下，用户程序通过执行\code{ecall}指令从用户态（U态）陷入监管者态（S态），由系统调用号寄存器（\code{a7}）指定服务编号，由参数寄存器（\code{a0}～\code{a5}）传递最多6个参数，并通过\code{a0}寄存器接收返回值。除系统调用外，指令与数据缺页异常、非法指令异常以及定时器与外设中断均通过统一的陷入机制进入内核处理。
+
+\subsection{系统调用调用约定}
+
+FocOS严格遵循Linux RISC-V 64应用二进制接口（ABI）规范，统一在内核接口模块中定义系统调用编号、标志常量与跨特权级传输的C兼容数据结构（如文件状态、多路复用事件、时间规格、终端属性与进程通信控制结构），并通过编译期静态尺寸与字段偏移检查确保内核数据结构布局与musl、glibc两套标准C运行库完全一致。所有由用户态传入的缓冲区地址与字符串指针均须通过地址空间模块的区间合法性与页权限检查后方可读写。
+
+\subsection{用户态与内核态上下文切换}
+
+用户态与内核态之间的硬件现场保存与恢复由\code{kernel/src/arch/riscv64/trap.S}完成。在每次返回用户态前，内核将当前任务的用户上下文结构（\code{UserContext}）地址写入监管者态临时寄存器\code{sscratch}。一旦发生异常、系统调用或中断陷入，入口首条指令通过\code{csrrw t6, sscratch, t6}原子交换寄存器值：若交换后非零，表明陷入来自用户态，随即按固定偏移保存全部用户寄存器并切换回内核栈与内核页表；若为零，则表明异常发生在内核态内部，转入内核态异常处理分支。核心切换逻辑节选如下：
+
+\begin{minted}{asm}
+focos_enter_user:
+    mv t6, a0
+    sd sp, {kernel_sp}(t6)
+    csrw satp, a1
+    sfence.vma
+    # 清除 SPP/SIE/SUM/MXR 特权控制位，配置返回用户态与中断使能状态
+    li t0, 0xc0102
+    csrc sstatus, t0
+    li t0, 0x6020
+    csrs sstatus, t0
+    ld t0, {pc}(t6)
+    csrw sepc, t0
+    # 恢复浮点与通用寄存器，将 sscratch 指向当前任务 UserContext
+    csrw sscratch, t6
+    ld t6, 248(t6)
+    sret
+
+focos_trap_entry:
+    csrrw t6, sscratch, t6
+    beqz t6, .Lsupervisor
+    # 保存用户态寄存器，恢复内核页表与内核栈并返回陷入原因 (scause, stval)
+\end{minted}
+
+上下文切换路径包含两项关键的安全性与性能优化：第一，根据处理器状态寄存器中的浮点状态位（\code{sstatus.FS}）按需惰性保存与恢复浮点寄存器，减少纯整数系统调用的上下文搬运开销；第二，在执行\code{sret}返回用户态前显式清除内核特权模式位（\code{SPP}）、内核中断使能位（\code{SIE}）以及内核访问用户页允许位（\code{SUM}），确保特权权限不会遗留至用户态。与汇编布局对应的\code{UserContext}各字段职责如表\ref{tab:user-context}所示。
+
+\begin{table}[H]
+  \centering
+  \small
+  \begin{tabular}{|p{3.0cm}|p{11.4cm}|}
+    \hline
+    \textbf{字段名称} & \multicolumn{1}{c|}{\textbf{功能说明}} \\
+    \hline
+    \code{regs[32]} & 保存32个通用整数寄存器（含用户栈指针\code{sp}、线程局部存储指针\code{tp}及参数返回值寄存器\code{a0..a7}）。 \\
+    \hline
+    \code{pc} & 保存陷入时刻的用户态指令地址（\code{sepc}）；系统调用正常完成时前进4字节越过\code{ecall}指令。 \\
+    \hline
+    \code{fp[32]} & 保存32个双精度浮点寄存器，保障浮点运算任务在时钟抢占与信号处理前后的状态完整。 \\
+    \hline
+    \code{fcsr} & 保存浮点控制与舍入状态寄存器，信号上下文恢复时屏蔽高位保留位。 \\
+    \hline
+    \code{kernel\_sp} & 保存当前任务对应的内核栈顶指针，仅由内核陷入汇编维护，不暴露给用户态信号帧。 \\
+    \hline
+  \end{tabular}
+  \caption{用户态陷入上下文字段说明}
+  \label{tab:user-context}
+\end{table}
+
+\subsubsection{异常、中断与系统调用分类处理}
+
+完成硬件现场保存后，内核根据陷入原因寄存器（\code{scause}）对四类事件进行分类处理：
+\begin{enumerate}
+  \item \textbf{用户态环境调用}：读取\code{a7}与\code{a0..a5}寄存器参数，转入统一的系统调用分发器执行对应内核服务。
+  \item \textbf{指令与数据缺页异常}：交由当前进程地址空间模块判定是否属于合法的按需分配匿名页、自动向下扩栈、按需文件映射或写时复制页面；若属于非法越界或权限违例，则向当前进程投递段错误信号（\code{SIGSEGV}）。
+  \item \textbf{时钟定时中断}：更新系统时间片计数与内核定时器队列，检查处理器时间资源限额（\code{RLIMIT\_CPU}），并在时间片耗尽或更高优先级任务唤醒时触发抢占调度。
+  \item \textbf{未注册遗留中断屏蔽}：针对物理开发板多核引导固件可能遗留的监管者态软件中断，内核在捕获未绑定处理器的中断源后主动屏蔽本核对应中断使能位并记录诊断日志，防止返回用户态后在同一指令处反复陷入。
+\end{enumerate}
+
+陷入处理、系统调用分发、任务调度与信号返回的完整控制路径如图\ref{fig:trap-flow}所示。
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.95\textwidth]{figures/trap-syscall-flow.pdf}
+  \caption{陷入处理与系统调用分发流程}
+  \label{fig:trap-flow}
+\end{figure}
+
+\subsection{阻塞系统调用重启与错误码转换}
+
+系统调用分发器采用统一的匹配分支调用各子系统功能函数，所有内核内部错误均按POSIX规范映射为标准负错误码（如\code{-ENOENT}、\code{-EACCES}、\code{-ENOMEM}、\code{-EAGAIN}、\code{-EROFS}）写入返回值寄存器；尚未实现的调用号统一如实返回\code{-ENOSYS}。当系统调用因等待I/O数据、子进程退出、文件锁或互斥锁而无法立即完成时，处理函数返回结构化的阻塞等待条件并由调度器挂起当前任务；若睡眠期间被非屏蔽信号打断且该信号处理函数注册了自动重启标志（\code{SA\_RESTART}），内核在信号返回后自动回退程序计数器重新发起该系统调用，否则向用户态返回\code{-EINTR}。
+
+\subsection{系统调用分类汇总}
+
+FocOS当前共实现218个Linux RISC-V 64系统调用入口，覆盖文件与目录管理、进程与线程控制、命名空间与权限管理、虚拟内存操作、信号与定时器、进程间通信及网络套接字等全部核心类别，完整清单如表\ref{tab:syscall-list}所示。
+
+\begin{longtable}{|p{2.9cm}|c|p{9.8cm}|}
+  \hline
+  \textbf{功能类别} & \textbf{数量} & \multicolumn{1}{c|}{\textbf{已实现系统调用名称}} \\
+  \hline
+  \endfirsthead
+  \hline
+  \textbf{功能类别} & \textbf{数量} & \multicolumn{1}{c|}{\textbf{已实现系统调用名称}} \\
+  \hline
+  \endhead
+  文件读写与传输 & 27 & \code{openat, close, close\_range, read, write, readv, writev, pread64, pwrite64, preadv, pwritev, preadv2, pwritev2, lseek, truncate, ftruncate, fallocate, readahead, sendfile, copy\_file\_range, splice, tee, vmsplice, sync, fsync, fdatasync, fadvise64} \\
+  \hline
+  路径目录与元数据 & 27 & \code{getcwd, chdir, fchdir, chroot, mkdirat, mknodat, unlinkat, linkat, symlinkat, readlinkat, renameat, renameat2, getdents64, fstat, newfstatat, statx, statfs, fstatfs, faccessat, faccessat2, fchmod, fchmodat, fchmodat2, fchown, fchownat, utimensat, umask} \\
+  \hline
+  描述符控制与挂载 & 10 & \code{dup, dup3, fcntl, ioctl, flock, pipe2, mount, umount2, memfd\_create, kcmp} \\
+  \hline
+  进程与线程管理 & 17 & \code{clone, clone3, execve, exit, exit\_group, wait4, waitid, getpid, getppid, gettid, set\_tid\_address, get\_robust\_list, set\_robust\_list, futex, pidfd\_open, pidfd\_send\_signal, pidfd\_getfd} \\
+  \hline
+  命名空间与会话 & 8 & \code{unshare, setns, getpgid, setpgid, getsid, setsid, personality, prctl} \\
+  \hline
+  调度与优先级 & 17 & \code{sched\_yield, sched\_setscheduler, sched\_getscheduler, sched\_setparam, sched\_getparam, sched\_setattr, sched\_getattr, sched\_setaffinity, sched\_getaffinity, sched\_get\_priority\_max, sched\_get\_priority\_min, sched\_rr\_get\_interval, getpriority, setpriority, ioprio\_get, ioprio\_set, getcpu} \\
+  \hline
+  身份凭据与能力 & 18 & \code{getuid, geteuid, setuid, setreuid, setresuid, getresuid, setfsuid, getgid, getegid, setgid, setregid, setresgid, getresgid, setfsgid, getgroups, setgroups, capget, capset} \\
+  \hline
+  虚拟内存管理 & 16 & \code{brk, mmap, munmap, mprotect, mremap, msync, madvise, mincore, mlock, mlock2, munlock, mlockall, munlockall, membarrier, process\_vm\_readv, process\_vm\_writev} \\
+  \hline
+  信号处理 & 12 & \code{kill, tkill, tgkill, rt\_sigaction, rt\_sigprocmask, rt\_sigpending, rt\_sigtimedwait, rt\_sigqueueinfo, rt\_sigsuspend, rt\_sigreturn, sigaltstack, signalfd4} \\
+  \hline
+  时间与定时器 & 18 & \code{nanosleep, clock\_gettime, clock\_settime, clock\_getres, clock\_nanosleep, gettimeofday, settimeofday, getitimer, setitimer, timer\_create, timer\_settime, timer\_gettime, timer\_getoverrun, timer\_delete, timerfd\_create, timerfd\_settime, timerfd\_gettime, times} \\
+  \hline
+  多路复用与事件 & 10 & \code{epoll\_create1, epoll\_ctl, epoll\_pwait, epoll\_pwait2, ppoll, pselect6, eventfd2, inotify\_init1, inotify\_add\_watch, inotify\_rm\_watch} \\
+  \hline
+  进程间通信 & 14 & \code{msgget, msgsnd, msgrcv, msgctl, semget, semop, semtimedop, semctl, shmget, shmat, shmdt, shmctl, mq\_open, mq\_getsetattr} \\
+  \hline
+  网络与系统信息 & 24 & \code{socket, socketpair, bind, listen, accept, accept4, connect, shutdown, sendto, recvfrom, getsockname, getpeername, setsockopt, getsockopt, uname, sethostname, setdomainname, sysinfo, syslog, getrlimit, setrlimit, prlimit64, getrusage, getrandom} \\
+  \hline
+  \textbf{合计} & \textbf{218} & 支撑命令行交互、双标准C库运行、原生开发工具链、容器隔离与网络基准负载 \\
+  \hline
+  \caption{已实现系统调用分类汇总}\label{tab:syscall-list}
+\end{longtable}

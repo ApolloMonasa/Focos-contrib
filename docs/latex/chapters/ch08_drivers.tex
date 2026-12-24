@@ -1,0 +1,93 @@
+\section{设备驱动}
+
+设备驱动子系统位于硬件抽象层与上层文件系统、终端子系统之间，负责直接访问外设控制器寄存器，并将每一次硬件传输的完成状态或设备错误准确上报给内核核心层。FocOS遵循硬件资源动态探测、抽象接口隔离与有界超时轮询的设计原则，在QEMU模拟平台上实现了VirtIO块设备驱动，在StarFive VisionFive2开发板上独立实现了SD卡主机控制器驱动与通用串口控制器驱动。
+
+\subsection{设备树硬件资源探测}
+
+FocOS不在驱动代码中硬编码特定板卡的物理基地址、寄存器偏移间距或总线时钟频率。系统启动初期，平台初始化模块解析引导固件传入的扁平设备树（DTB），自动提取物理内存范围、保留内存区间、硬件时基频率以及串口控制器、虚拟块设备与SD卡控制器的寄存器资源描述，统一封装为启动信息结构（\code{BootInfo}）交由内核主流程按序完成驱动初始化：
+
+\begin{minted}{rust}
+pub struct BootInfo {
+    pub platform: &'static str,
+    pub boot_hart_id: usize,
+    pub bootargs: String,
+    pub ram: Range<usize>,
+    pub usable: Range<usize>,
+    pub timebase_hz: u64,
+    pub uart: Option<UartResource>,
+    pub virtio_mmio: Vec<usize>,
+    pub sdio: Vec<SdioResource>,
+}
+\end{minted}
+
+\subsection{块设备驱动与磁盘分区保护}
+
+不同平台的底层存储驱动统一实现以512字节扇区为基本单位的抽象块设备接口，向上对接第4章所述的通用块缓存与硬件提交统计模块。
+
+\subsubsection{虚拟块设备驱动}
+
+在QEMU模拟环境下，内核通过\code{VirtIOBlock}驱动管理基于内存映射I/O（VirtIO-MMIO）的虚拟磁盘。考虑到轮询等待过程中若设备发生超时提前返回，分配在函数调用栈上的临时缓冲区可能引发悬垂DMA访问风险，驱动将请求头、状态响应字节与扇区数据中转缓冲区统一分配在独立管理的堆对象中，同时检测设备缓存刷新特性位并如实统计底层读写与刷新提交次数。
+
+\subsubsection{SD卡控制器驱动}
+
+面向StarFive VisionFive2（JH7110）开发板的板载MicroSD卡槽，FocOS独立实现了Synopsys DesignWare移动存储主机控制器驱动（\code{DwMshc}）。为支持在宿主机测试环境中通过模拟寄存器直接验证卡识别协议与错误处理分支，驱动将底层寄存器与数据队列访问抽象为\code{MshcIo}接口：
+
+\begin{minted}{rust}
+pub trait MshcIo {
+    fn read(&mut self, reg: usize) -> u32;
+    fn write(&mut self, reg: usize, value: u32);
+    fn pop(&mut self, reg: usize, width: usize) -> u64;
+    fn push(&mut self, reg: usize, width: usize, value: u64);
+}
+
+pub struct DwMshc<I> {
+    io: I,
+    hz: u64,
+    now: fn() -> u64,
+    fifo: usize,
+    width: usize,
+    depth: usize,
+    rca: u32,
+    high_capacity: bool,
+    blocks: u64,
+    stats: ControllerStats,
+}
+\end{minted}
+
+在初始化阶段，驱动首先复位控制器并关闭控制器中断，以低频识别时钟依次发送复位（\code{CMD0}）、电压检查（\code{CMD8}）与高容量卡上电协商（\code{ACMD41}）命令完成卡片枚举（对开发板上未插卡的空控制器槽在响应超时后自动安全跳过），随后切换至工作频率并解析卡片容量信息。在数据传输阶段，驱动既支持单扇区精确读写（\code{CMD17}/\code{CMD24}），也支持面向大文件与可执行程序预读的连续多扇区批量读取（\code{CMD18}，带自动停止传输控制）；每次写入与刷新（\code{flush}）操作均严格等待数据线忙状态释放并发送状态查询命令（\code{CMD13}）确认存储卡返回传输就绪态，一旦硬件队列复位异常则立即隔离该设备并向上层返回I/O错误。
+
+\subsubsection{分区表解析与系统分区只读保护}
+
+在同一张物理SD卡上，通常同时存有板级引导固件、原有Linux发行版分区以及FocOS测试分区。为防止内核调试过程中误改写引导固件或原有系统分区，块设备层实现了GPT与MBR分区表校验及分级只读保护机制。解析GPT分区表时，内核完整校验主分区表头与备份分区表头的CRC32校验值，并对全部分区区间执行两两重叠与越界检查；一旦发现分区重叠或表头损坏，立即禁止整张磁盘的任何写入授权。
+
+在写权限放行策略上，系统强制执行三项安全约束：第一，整盘设备节点（如\code{mmcblk0}）及存放固件与原有系统的低编号分区（\code{p1..p4}）永久封装为只读设备；第二，仅当内核启动参数显式指定开放高编号专用测试分区且分区表完整性校验通过时，才允许对该分区执行写入；第三，根文件系统挂载完成后，内核立即调用\code{protect\_root\_device}将根分区对应的裸块设备节点及任何与之存在物理扇区交叠的设备切片统一包装为只读块设备，防止用户态程序绕过文件系统直接改写根分区磁盘块：
+
+\begin{minted}{rust}
+pub fn protect_root_device<S: AsRef<str>>(
+    blocks: &mut [(S, SharedDisk)],
+    root: &str,
+) -> Option<(SharedDisk, SharedDisk)> {
+    let root_disk = blocks.iter().find(|(name, _)| name.as_ref() == root)?.1.clone();
+    let root_extent = root_disk.storage_extent();
+    let protected_root: SharedDisk = if root_disk.read_only() {
+        root_disk.clone()
+    } else {
+        Arc::new(ReadOnlySharedBlockDevice(root_disk.clone()))
+    };
+    for (_, dev) in blocks {
+        let extent = dev.storage_extent();
+        if Arc::ptr_eq(dev, &root_disk) || extent == root_extent {
+            *dev = protected_root.clone();
+        } else if !dev.read_only() && extents_overlap(extent, root_extent) {
+            *dev = Arc::new(ReadOnlySharedBlockDevice(dev.clone()));
+        }
+    }
+    Some((root_disk, protected_root))
+}
+\end{minted}
+
+\subsection{串口字符设备驱动}
+
+在VisionFive2开发板上，若持续依赖底层SBI固件转发控制台字符，不仅每次收发均需跨越特权级陷入，也难以精细控制全屏编辑器所需的原始终端模式。为此，FocOS实现了兼容标准NS16550与Synopsys DW-APB UART的通用串口驱动（\code{Uart16550}）。驱动根据设备树提供的寄存器位宽与偏移移位参数（如JH7110平台上按32位字宽、4字节间距访问）校验外设地址映射合法性，直接复用引导固件已初始化的波特率配置接管物理串口。
+
+运行期间，驱动采用带单调时钟超时上限的状态轮询机制读写串口数据寄存器，防止外设异常导致内核无限期挂死；在系统正常关机或测试结束复位前，刷新接口同时等待发送保持寄存器空标志（\code{THRE}）与发送移位器完全空闲标志（\code{TEMT}），确保串口硬件队列中的最后一行输出完整发送至物理线缆后再执行关机。

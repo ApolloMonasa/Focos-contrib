@@ -1,0 +1,53 @@
+\section{网络子系统}
+
+网络子系统负责提供标准的BSD套接字编程接口，支撑进程间网络通信以及\code{libctest}、\code{iperf}与\code{netperf}等并发吞吐与请求响应延迟基准测试。FocOS基于\code{smoltcp}协议状态机引擎构建了内核网络模块，并在其上方独立设计了多网络命名空间隔离、TCP多连接并发监听、UDP同端口多流分发以及与文件描述符表和\code{epoll}事件多路复用的完整集成。
+
+\subsection{协议栈总体结构}
+
+当前版本的网络子系统以虚拟回环网卡（\code{lo}）作为底层传输设备，提供与具体硬件板卡无关的IPv4与IPv6双协议栈本地通信能力，并配套提供\code{AF\_UNIX}本地套接字对（\code{socketpair}）用于高效进程间双向流与数据报传输。事件多路复用机制与多命名空间网络协议栈的协作关系如图\ref{fig:ipc-net}所示。网络套接字层与底层网卡设备之间通过统一的收发接口分离，后续接入虚拟网卡或开发板板载以太网控制器时无需改动上层套接字逻辑与命名空间隔离机制。
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.95\textwidth]{figures/ipc-net-arch.pdf}
+  \caption{事件多路复用与多命名空间网络协议栈结构}
+  \label{fig:ipc-net}
+\end{figure}
+
+协议栈内部的重传与握手超时统一基于硬件抽象层读取的平台时钟频率换算为微秒级时间戳，确保在QEMU模拟环境与VisionFive2开发板不同时基频率下具备一致的超时精度。
+
+\subsection{网络命名空间隔离}
+
+为支持容器化网络隔离，内核按网络命名空间标识为每个独立的网络空间维护一套独立的协议栈实例（\code{Stack}），各自拥有独立的网络接口状态、TCP端口绑定表与UDP端口分发组：
+
+\begin{minted}{rust}
+struct UdpPort {
+    handle: SocketHandle,
+    members: Vec<SocketEntry>,
+}
+
+struct Stack {
+    iface: Interface,
+    device: Loopback,
+    sockets: SocketSet<'static>,
+    bound_tcp: Vec<(IpAddress, u16)>,
+    udp_ports: BTreeMap<u16, UdpPort>,
+    ns_alive: bool,
+    live_sockets: usize,
+}
+\end{minted}
+
+在生命周期管理上，协议栈实例同时跟踪所属命名空间的存活状态与当前关联的打开套接字数量。当某一网络命名空间内的全部进程退出时，内核将其协议栈标记为待回收状态；直至跨命名空间传递保留的最后一个关联套接字描述符关闭后，才安全销毁底层协议栈资源，避免产生无效句柄与内存泄漏。
+
+\subsection{传输层并发连接与端口分流}
+
+\subsubsection{UDP并发接收与端口复用分流}
+
+在高并发网络基准测试（如多线程\code{iperf} UDP测试）中，服务端常创建多个UDP套接字绑定至同一本地端口并发接收不同客户端数据流，而底层协议引擎的单个UDP句柄仅支持独占端口绑定。为此，FocOS在协议栈封装层设计了UDP端口聚合表：同一本地端口在底层共享一个协议栈接收端点，所有绑定至该端口的用户态套接字登记为该端口的成员列表。每当入站数据报到达时，内核优先按“源地址、源端口、目的地址、目的端口”精确四元组匹配已建立对端关联的套接字；若存在多个开启端口复用（\code{SO\_REUSEPORT}）的候选套接字，则按四元组流哈希值均匀分发至各成员独立的有界接收队列中，并在发送后立即推进出站轮询以降低往返延迟。
+
+\subsubsection{TCP多连接监听与半关闭管理}
+
+针对并发TCP连接到达场景，每个处于监听状态（\code{listen}）的服务端套接字在底层协议集中动态维护多个并行握手槽位，在每次收发轮询时自动补充空闲监听槽以处理并发连接请求。在连接状态与边界处理上，TCP层完整实现了IPv4与IPv6地址族匹配校验、非阻塞连接握手（返回\code{EINPROGRESS}）、按读端或写端独立关闭的半关闭状态转换（\code{shutdown}关闭写端时主动发送\code{FIN}报文并排空缓冲区）、接收超时控制（\code{SO\_RCVTIMEO}）以及对端关闭写端时的边缘挂断事件通知（\code{EPOLLRDHUP}）。
+
+\subsection{套接字文件抽象与多路复用集成}
+
+所有网络套接字均统一封装为内核打开文件对象接入进程文件描述符表，分配稳定的伪索引节点号以支持状态查询与\code{epoll}红黑树/映射表索引。套接字的阻塞读取、非阻塞连接完成等待以及发送缓冲区写满等待均直接接入第2章所述的调度器等待队列与多路复用等待集合；每当收到数据包或TCP连接状态变化时，网络模块同步更新对应套接字的读写事件计数，唤醒等待在该套接字或上层\code{epoll}实例上的任务。

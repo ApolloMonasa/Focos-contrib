@@ -1,0 +1,190 @@
+\section{内存管理}
+
+虚拟内存管理子系统负责管理物理内存资源，并为内核及各并发用户进程提供相互隔离、按需分配且可完整回收的虚拟地址空间。FocOS既需要运行在128 MB受限内存的QEMU模拟环境中，也需要适配配备大容量内存的VisionFive2开发板并运行GCC编译工具链与大型内存映射程序。本章依次介绍物理内存管理、内核堆与临时文件存储、三级页表虚拟地址空间布局，以及用户态按需缺页、文件页缓存与写时复制机制。
+
+\subsection{物理内存管理}
+
+\subsubsection{可用物理内存识别与保留区扣除}
+
+系统启动阶段，引导固件传入的设备树通常通过多处结构描述固件驻留区、设备树自身占用区以及板卡保留内存，且各保留区间可能彼此重叠或未按页面边界对齐。若直接逐段扣减，容易导致页边界处的固件内存被误纳入空闲池。为此，平台初始化模块实现了统一的可用物理内存裁剪逻辑：先将全部保留区间向外扩展至4 KiB页面边界，排序合并重叠区间后再从主物理内存范围中扣除，同时支持针对32位外设DMA寻址上限裁剪高端物理地址：
+
+\begin{minted}{rust}
+pub fn resolve_usable_ram(
+    ram: Range<usize>,
+    min_start: usize,
+    max_end: Option<usize>,
+    reserved: &[(usize, usize)],
+) -> Result<Vec<Range<usize>>, MemoryLayoutError> {
+    let start = page_ceil(min_start)?;
+    let end = ram.end.min(max_end.unwrap_or(ram.end)) & !(PAGE_SIZE - 1);
+    if start >= end {
+        return Err(MemoryLayoutError::NoUsableMemory);
+    }
+    let mut exclusions = Vec::new();
+    for &(base, len) in reserved {
+        if len == 0 { continue; }
+        let limit = base.checked_add(len).ok_or(MemoryLayoutError::AddressOverflow)?;
+        let low = (base & !(PAGE_SIZE - 1)).max(start);
+        let high = page_ceil(limit)?.min(end);
+        if low < high { exclusions.push(low..high); }
+    }
+    exclusions.sort_unstable_by_key(|range| range.start);
+    let mut free = Vec::new();
+    let mut cursor = start;
+    for range in exclusions {
+        if cursor < range.start { free.push(cursor..range.start); }
+        cursor = cursor.max(range.end);
+    }
+    if cursor < end { free.push(cursor..end); }
+    Ok(free)
+}
+\end{minted}
+
+在VisionFive2开发板上，为保证所有外设控制器在32位物理地址范围内均可安全寻址，板级配置将可分配物理页帧上限约束在4 GiB边界以内，扣除内核镜像与设备树保留区后将最大连续空闲物理内存段交由页帧分配器统一管理。
+
+\subsubsection{物理页帧分配与自动回收}
+
+针对单核运行环境下绝大多数内存请求均为单个4 KiB物理页的特点，内核采用“线性水位指针 + 空闲回收栈”管理物理页帧池。分配页帧时优先弹出回收栈顶的空闲页，栈空时再向上推进线性水位指针，分配与释放均为常数时间复杂度：
+
+\begin{minted}{rust}
+pub struct StackFrameAllocator {
+    start: usize,
+    current: usize,
+    end: usize,
+    recycled: Vec<usize>,
+}
+
+impl StackFrameAllocator {
+    pub fn alloc_checked(&mut self) -> Option<PhysPageNum> {
+        if let Some(ppn) = self.recycled.pop() {
+            Some(PhysPageNum(ppn))
+        } else if self.current < self.end {
+            let needed = (self.current - self.start) + 1;
+            if self.recycled.capacity() < needed {
+                self.recycled.try_reserve(needed - self.recycled.len()).ok()?;
+            }
+            let ppn = self.current;
+            self.current += 1;
+            Some(PhysPageNum(ppn))
+        } else {
+            None
+        }
+    }
+}
+\end{minted}
+
+为保证内存耗尽时的系统稳定性，分配器在首次从线性区间切分新物理页时，会提前为回收栈预留将来归还该页所需的容器容量。这一设计确保在系统内存耗尽、进程退出批量释放物理页时，回收路径不会因动态扩容失败而引发内核崩溃。此外，所有已分配物理页均通过带作用域生命周期的页帧句柄封装：分配时立即整页清零以防止跨进程残留数据泄露，最后一个引用释放时自动将物理页号归还至空闲回收栈。
+
+\subsection{内核堆分配与临时文件存储}
+
+内核态的动态数据结构、虚拟文件系统元数据、网络套接字缓冲区以及通用块缓存均由静态伙伴系统堆分配器管理。内核堆空间置于未初始化数据段（\code{.bss}），总容量配置为32 MB，既不增加内核启动镜像文件体积，又能满足块缓存动态调容与高并发进程测试的内核对象分配需求。堆分配器对外提供实时空闲余量查询接口，配合内核各子系统的可失败内存分配检查，使内核堆空间不足时能够直接向用户态返回内存不足错误码。
+
+针对\code{/tmp}与\code{/dev/shm}等内存临时文件系统，若直接将文件数据存放在内核堆上，写入数兆字节的临时编译文件便会挤占核心内核对象空间。为此，FocOS将临时文件系统的数据存储与内核堆分离，直接从物理页帧池按页申请存储块，并将默认可用上限控制在物理内存总量的50\%以内（同时预留安全页帧与内核堆余量），从而在不影响内核堆稳定性的前提下满足编译工具链的临时文件读写需求。
+
+\subsection{虚拟地址空间布局}
+
+\subsubsection{用户态与内核态地址空间划分}
+
+FocOS在RISC-V 64平台上基于Sv39三级页表机制构建39位虚拟地址空间。根页表包含512个表项，每个根表项覆盖1 GiB地址区间，系统将其按职责划分为三个区域：
+\begin{enumerate}
+  \item \textbf{用户虚拟地址空间（低2 GiB，根表项\code{0..2}）}：地址范围为\code{0x0000\_0000\_0000\_0000}至\code{0x0000\_0000\_7fff\_ffff}，由低到高依次布局可执行程序代码段与数据段、\code{brk}动态用户堆、匿名与文件内存映射区、共享内存挂接区，以及向低地址生长的用户栈与只读信号返回跳板页。
+  \item \textbf{内核物理内存恒等映射区（根表项\code{2..512}内）}：内核代码段按4 KiB页面映射为只读可执行，只读数据段映射为只读，数据段映射为可读写，其余物理内存采用2 MB大页建立恒等映射并设置全局页标志，减少页表层级占用与快表（TLB）未命中开销。
+  \item \textbf{高地址外设寄存器映射区}：将低端物理地址空间内的串口、中断控制器、定时器、虚拟块设备与SD卡控制器寄存器通过大页统一映射至内核高虚拟地址窗口，将低端虚拟地址完整留给用户进程。
+\end{enumerate}
+
+\subsubsection{共享内核页表映射与地址空间标识}
+
+若用户页表与内核页表完全独立，每次系统调用或中断进出内核都需切换两次页表基址寄存器并触发全局快表刷新。FocOS采用共享内核根页表项的设计：每个用户进程拥有独立的根页表页，其低位表项\code{[0..2)}维护进程私有的用户态映射，高位表项\code{[2..512)}在创建时直接复制内核根页表项。
+
+在此基础上，内核结合两项硬件机制兼顾访存性能与隔离安全。一方面，为用户地址空间分配硬件地址空间标识（ASID），并为共享内核页表项置位全局映射标志，在页面权限变更或解除映射时优先执行按虚拟地址与地址空间标识定向的局部快表刷新，避免频繁清空全局快表。另一方面，内核在返回用户态前强制清除处理器状态寄存器中的内核访问用户内存允许位（\code{SUM}），仅在经过边界与权限检查的内核安全拷贝函数内部短暂开启该标志位，防止内核代码意外解引用非法用户态指针；进程解除映射时还会自动回收完全空闲的中间级页表页。
+
+\subsection{用户空间按需分配与写时复制}
+
+每个进程的用户虚拟地址空间由\code{Memory}结构统一管理，采用有序映射表稀疏索引已分配的物理页面，并分别维护尚未分配物理页的匿名区间、自动扩栈区间、文件映射状态与资源记账字段。核心字段说明如表\ref{tab:memory-fields}所示。
+
+\begin{table}[H]
+  \centering
+  \small
+  \begin{tabular}{|p{3.8cm}|p{10.6cm}|}
+    \hline
+    \textbf{字段名称} & \multicolumn{1}{c|}{\textbf{功能说明}} \\
+    \hline
+    \code{table} & 进程持有的三级页表对象，管理虚拟页号到物理页号的映射及读写执行权限。 \\
+    \hline
+    \code{pages} & 按虚拟页号稀疏索引的已驻留页面表，涵盖私有匿名页、写时复制页、共享页与文件映射页。 \\
+    \hline
+    \code{lazy\_anon} & 已完成虚拟地址登记但尚未分配物理页帧的私有匿名映射区间列表。 \\
+    \hline
+    \code{growsdown} & 标记为向下自动扩展的用户栈映射区间，缺页时按栈限额与保护间隔规则动态延伸。 \\
+    \hline
+    \code{heap\_base / brk} & 用户态动态堆的起始地址与当前堆顶位置，配合数据段与虚拟内存限额检查。 \\
+    \hline
+    \code{virtual\_bytes / data\_bytes} & 增量维护当前进程占用的虚拟地址总字节数与私有可写数据段字节数。 \\
+    \hline
+    \code{locked\_bytes} & 记录当前被内存锁页接口锁定的字节总量，并同步导出至\code{/proc/<pid>/status}。 \\
+    \hline
+    \code{shm\_attachments} & 跟踪已挂接的共享内存段，在进程退出或地址空间销毁时自动递减引用并回收物理页。 \\
+    \hline
+  \end{tabular}
+  \caption{用户地址空间管理核心字段说明}
+  \label{tab:memory-fields}
+\end{table}
+
+\subsubsection{按需缺页分配、文件页缓存与自动栈扩展}
+
+为降低大型程序启动与大块内存申请时的初始化延迟和物理内存消耗，内核在以下核心路径上采用按需缺页加载与跨进程页面复用机制：
+\begin{enumerate}
+  \item \textbf{私有匿名映射与用户堆}：调用\code{mmap}创建私有匿名区或调用\code{brk}上调堆顶时，内核仅登记虚拟地址区间并校验地址空间配额，待程序首次读写触发缺页异常时才实际分配已清零的物理页并填入页表。
+  \item \textbf{文件按需映射与跨进程只读页缓存}：装载ELF可执行文件与动态链接库或建立文件内存映射时，页对齐区间按需登记至文件映射表，并优先复用全局干净文件页缓存中的已有物理页直接建立只读或写时复制页表项；首次触发文件缺页时按64 KiB连续窗口批量预读并预填相邻页表项，大幅降低GCC、Vim等大型工具链多进程反复启动时的磁盘读取与内存复制开销。对于携带代码段重定位标记的动态程序，仅在重定位阶段临时开放写权限，完成后立即恢复为只读可执行，严格保证页面不同时具备可写与可执行属性。
+  \item \textbf{用户栈自动向下扩展}：用户栈区间支持缺页自动向低地址扩展，扩展上限受进程栈大小限额（\code{RLIMIT\_STACK}）约束，且与下方相邻映射区之间强制保留保护间隔页，防止栈越界覆盖相邻数据区。
+  \item \textbf{页面主动释放与驻留查询}：支持通过\code{madvise}主动释放不再需要的物理页或预取即将访问的页面，并支持通过\code{mincore}及\code{/proc/<pid>/pagemap}查询虚拟页的物理驻留状态。
+\end{enumerate}
+
+\subsubsection{写时复制机制}
+
+父进程调用\code{fork}派生子进程时，若立即逐页拷贝整个地址空间，对于随后紧接着调用\code{execve}装载新程序的常见场景会造成严重的内存与处理器浪费。FocOS在\code{fork}路径上采用写时复制（Copy-on-Write，CoW）策略：父子进程同时清除私有可写页表项的写权限位并刷新对应快表项，共同引用同一物理页帧。当任一进程首次向该页写入并触发存储缺页异常时，内核检查物理页引用计数：若另一方已退出或已替换页面使引用计数降为1，则直接原地恢复写权限而无需内存拷贝；若仍处于多方共享状态，则分配新物理页、复制4 KiB页面内容并建立独立的可写映射。虚拟地址空间布局与写时复制状态转换如图\ref{fig:vm-layout-cow}所示。
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.96\textwidth]{figures/vm-layout-cow.pdf}
+  \caption{虚拟地址空间布局与写时复制流程}
+  \label{fig:vm-layout-cow}
+\end{figure}
+
+\subsubsection{内存锁页与进程资源限制}
+
+内核支持按虚拟内存区域粒度执行页面锁定与解锁（\code{mlock}/\code{munlock}/\code{mlockall}），被锁定区间在主动回收操作中保持常驻并准确计入进程锁定内存统计。与此同时，内核在内存分配、文件写入、进程派生与调度路径上强制执行十项标准资源限制（\code{RLIMIT}），具体拦截路径与处理规则汇总如表\ref{tab:rlimits}所示。
+
+\begin{table}[H]
+  \centering
+  \small
+  \linespread{1.20}\selectfont
+  \renewcommand{\arraystretch}{1.24}
+  \begin{tabular}{|>{\raggedright\arraybackslash}p{3.2cm}|>{\raggedright\arraybackslash}p{4.6cm}|>{\raggedright\arraybackslash}p{6.2cm}|}
+    \hline
+    \textbf{资源限制项} & \textbf{检查触发路径} & \multicolumn{1}{c|}{\textbf{执行语义说明}} \\
+    \hline
+    \code{RLIMIT\_STACK} & 程序装载、缺页自动扩栈 & 限制用户主栈与向下扩展映射区的最大深度。 \\
+    \hline
+    \code{RLIMIT\_NOFILE} & 打开文件、复制描述符、创建套接字 & 限制单进程同时打开的最大文件描述符数量。 \\
+    \hline
+    \code{RLIMIT\_RTPRIO} & 设置实时调度策略与优先级 & 约束非特权任务可申请的最高实时调度优先级。 \\
+    \hline
+    \code{RLIMIT\_NICE} & 调整普通任务优先级权重 & 约束非特权任务可提升的最高调度权重等级。 \\
+    \hline
+    \code{RLIMIT\_MEMLOCK} & 内存锁页、重映射扩容、管道调容 & 约束非特权任务可锁定的最大内存字节数。 \\
+    \hline
+    \code{RLIMIT\_AS} & 内存映射、堆扩展、重映射 & 基于虚拟地址总量增量记账拦截地址空间超限。 \\
+    \hline
+    \code{RLIMIT\_DATA} & 堆扩展、私有可写匿名映射 & 限制进程私有可写数据区总容量（共享映射除外）。 \\
+    \hline
+    \code{RLIMIT\_FSIZE} & 文件写入、扩容截断、预分配 & 写入超出文件大小上限时投递\code{SIGXFSZ}信号并返回超限错误。 \\
+    \hline
+    \code{RLIMIT\_NPROC} & 派生进程或线程 & 按真实用户标识统计活跃线程与待回收子进程总数，防止进程炸弹。 \\
+    \hline
+    \code{RLIMIT\_CPU} & 时钟中断与阻塞前检查 & 达到软上限每秒投递\code{SIGXCPU}信号，达到硬上限投递\code{SIGKILL}终止。 \\
+    \hline
+  \end{tabular}
+  \caption{进程与内存资源限制项}
+  \label{tab:rlimits}
+\end{table}

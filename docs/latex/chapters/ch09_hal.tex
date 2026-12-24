@@ -1,0 +1,68 @@
+\section{硬件抽象层设计}
+
+为使操作系统核心子系统在支持当前RISC-V 64双平台（QEMU模拟平台与VisionFive2开发板）的同时便于后续移植至其他指令集架构，FocOS将处理器特权级操作与板级硬件初始化集中放在\code{kernel/src/arch/}和\code{kernel/src/platform/}目录内部，并在上层提供统一的硬件抽象接口（\code{kernel/src/hal.rs}），使进程调度、虚拟内存高层管理、虚拟文件系统、通用块缓存、终端行规程与网络协议栈均只通过固定接口与底层硬件交互。
+
+\subsection{跨架构隔离边界与移植接口对应关系}
+
+当前版本的FocOS已完成RISC-V 64架构的实现与测试，并在模块划分阶段按照“核心子系统不直接依赖具体指令集寄存器”的原则划分了架构隔离边界。表\ref{tab:arch-mapping}列出了硬件抽象层各核心功能在RISC-V 64架构下的已实现机制以及面向LoongArch 64架构的后续移植接口对应关系。基于这一分层设计，后续迁移至新指令集平台时只需替换体系结构目录与板级外设驱动，无需重写上层内核核心逻辑。
+
+\begin{table}[H]
+  \centering
+  \small
+  \linespread{1.18}\selectfont
+  \renewcommand{\arraystretch}{1.20}
+  \begin{tabular}{|>{\centering\arraybackslash}p{2.6cm}|>{\raggedright\arraybackslash}p{5.6cm}|>{\raggedright\arraybackslash}p{5.7cm}|}
+    \hline
+    \textbf{抽象功能项} & \multicolumn{1}{c|}{\textbf{RISC-V 64（当前已实现）}} & \multicolumn{1}{c|}{\textbf{LoongArch 64（后续移植规划）}} \\
+    \hline
+    引导与主核选举 & U-Boot \code{booti}镜像头与OpenSBI交接，原子交换指令选举主启动核 & 引导固件交接，解析物理内存分布与设备树或ACPI硬件描述 \\
+    \hline
+    页表与地址映射 & Sv39三级页表、2 MB恒等大页、\code{satp}切换与ASID定向快表刷新 & 64位多级页表、直接映射配置窗口（DMW）、\code{pgdl/pgdh}与\code{invtlb} \\
+    \hline
+    异常与特权切换 & \code{trap.S}现场保存、\code{stvec/sepc/scause}分发与\code{SUM}受控用户访存 & \code{eentry/era/estat}例外入口、内核与用户栈切换及特权级保护 \\
+    \hline
+    本核中断临界区 & 保存与恢复\code{sstatus.SIE}中断位，配合双向编译器内存屏障 & 读写\code{CRMD.IE}全局中断使能位，保持相同的嵌套临界区语义 \\
+    \hline
+    硬件时钟与抢占 & 读取硬件计时器并经SBI定时接口设定下次抢占时刻 & 恒定频率计数器读取与控制寄存器定时中断配置 \\
+    \hline
+    控制台与块存储 & 通用\code{Uart16550}串口驱动、\code{VirtIOBlock}与\code{DwMshc} SD驱动 & 复用串口驱动与通用块缓存，补充对应板级存储控制器驱动 \\
+    \hline
+    可执行文件与调用 & \code{EM\_RISCV}机器码，\code{a7}调用号、\code{a0--a5}传参、\code{ecall}指令陷入 & \code{EM\_LOONGARCH}机器码，\code{a7}调用号、\code{a0--a5}传参、\code{syscall}指令陷入 \\
+    \hline
+  \end{tabular}
+  \caption{RISC-V 64已实现机制与LoongArch 64移植接口对应关系}
+  \label{tab:arch-mapping}
+\end{table}
+
+\subsection{统一硬件抽象接口实现}
+
+硬件抽象层作为公共内核访问底层处理器原语的唯一入口，采用编译期静态重导出代替运行期虚函数动态分派，消除抽象层的调用开销；同时在宿主机单元测试构建模式下自动切换为无特权指令的轻量桩实现，使文件系统、块缓存、调度队列与分区解析模块均可在开发机上直接执行快速单元测试：
+
+\begin{minted}{rust}
+#[cfg(target_arch = "riscv64")]
+pub use crate::arch::{
+    activate_satp, device_io_barrier, device_read_barrier, flush_tlb, flush_tlb_addr,
+    local_irqs_enabled, read_time, sync_instruction_cache, with_local_irqs_disabled,
+};
+
+#[cfg(not(target_arch = "riscv64"))]
+pub(crate) fn with_local_irqs_disabled<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
+\end{minted}
+
+在本核关中断临界区保护（\code{with\_local\_irqs\_disabled}）的实现中，若仅执行关中断与开中断汇编指令而不施加编译器屏障，编译优化器可能将临界区内部的共享内存读写重排至中断关闭之前或中断恢复之后。为此，内核在清除与恢复中断使能位（\code{sstatus.SIE}）前后均显式插入顺序一致编译器屏障，并通过保存进入前的中断状态支持多层临界区安全嵌套：
+
+\begin{minted}{rust}
+#[inline]
+pub fn with_local_irqs_disabled<R>(f: impl FnOnce() -> R) -> R {
+    let saved = unsafe { disable_local_irqs() };
+    compiler_fence(Ordering::SeqCst);
+    let result = f();
+    compiler_fence(Ordering::SeqCst);
+    unsafe { restore_local_irqs(saved) };
+    result
+}
+\end{minted}
+
+此外，硬件抽象层统一管理早期固件控制台与内核串口驱动的切换：在板级串口驱动完成初始化接管之前，内核启动日志通过SBI固件接口输出；接管完成后自动切换至内核自有\code{Uart16550}驱动，并区分内核日志输出（自动补齐回车换行符）与终端行规程原始字节输出（原样输出控制序列，保证Vim全屏光标定位准确），同时维护关中断串口接收软缓冲以配合上层终端交互。

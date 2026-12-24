@@ -1,0 +1,446 @@
+\section{文件系统与块缓存}
+
+文件系统与块缓存子系统承担着持久化数据组织、统一命名空间管理以及磁盘I/O性能优化的核心职责。在FocOS中，虚拟文件系统、具体文件系统与通用块缓存均采用平台无关的安全Rust代码构建，统一面向抽象块设备接口编程，使同一套存储子系统既能运行于QEMU虚拟块设备之上，也能直接运行于VisionFive2开发板的SD卡控制器驱动之上。本章依次介绍虚拟文件系统架构、核心数据结构与挂载管理、磁盘与内存文件系统实现，以及面向大规模磁盘索引查询的块缓存问题分析、改进设计与实验评估。
+
+\subsection{虚拟文件系统设计}
+
+FocOS的虚拟文件系统（VFS）将底层共享的文件系统实例状态与进程可见的目录挂载视图分离管理，向上为系统调用层提供统一的文件读写、目录遍历、符号链接解析、权限校验与文件锁接口，向下通过统一的文件系统抽象接口接入磁盘文件系统、内存临时文件系统、各类伪文件系统与回环块设备。存储子系统的整体分层结构与数据通路如图\ref{fig:vfs-storage}所示。
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.95\textwidth]{figures/vfs-storage-flow.pdf}
+  \caption{存储子系统分层结构与数据通路}
+  \label{fig:vfs-storage}
+\end{figure}
+
+虚拟文件系统层重点解决三类核心问题：第一，支持多任务挂载命名空间隔离，确保子空间内的挂载与卸载操作不会破坏父空间或其他进程正在访问的目录视图；第二，支持同一文件系统实例通过绑定挂载同时出现在多个路径下，统一跟踪跨路径的打开文件引用与可写句柄计数；第三，保证底层块设备的I/O错误、空间耗尽与只读写保护状态能够准确向上传递至用户态调用者，不在中间缓存或抽象层丢失错误语义。
+
+\subsection{核心数据结构与挂载管理}
+
+\subsubsection{统一文件系统接口}
+
+所有具体文件系统后端均实现统一的\code{Filesystem}特征接口。除常规的目录项查找、节点属性读取与文件按偏移读写外，该接口还统一约定了底层块设备提取、回环设备控制、终端字符轮询、读写扇区统计以及属主、权限模式与时间戳更新行为：
+
+\begin{minted}{rust}
+pub trait Filesystem: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn is_read_only(&self) -> bool { false }
+    fn io_sectors(&self) -> (u64, u64) { (0, 0) }
+    fn stats(&self) -> Result<FsStats, FsError> { Err(FsError::Unsupported) }
+    fn set_times(&self, _ino: u64, _times: [FileTime; 2]) -> Result<(), FsError> {
+        Err(if self.is_read_only() { FsError::ReadOnly } else { FsError::Unsupported })
+    }
+    fn set_mode(&self, _ino: u64, _mode: u16) -> Result<(), FsError> {
+        Err(if self.is_read_only() { FsError::ReadOnly } else { FsError::Unsupported })
+    }
+    fn set_owner_as(
+        &self, _ino: u64, _uid: Option<u32>, _gid: Option<u32>, _creds: &FsCreds,
+    ) -> Result<(), FsError> {
+        Err(if self.is_read_only() { FsError::ReadOnly } else { FsError::Unsupported })
+    }
+}
+\end{minted}
+
+对于不支持修改属主或权限位的文件系统后端，默认实现会依据挂载只读属性明确返回只读错误或不支持错误，避免误返回成功，从而保证元数据相关系统调用的语义准确性。
+
+\subsubsection{挂载树与挂载命名空间隔离}
+
+若将挂载覆盖关系直接嵌入单一全局目录树中，不同进程便无法拥有独立的挂载视图。FocOS通过虚拟文件系统全局共享核心与进程级挂载命名空间两级结构实现目录视图隔离：全局共享核心统一维护底层文件系统活跃挂载计数、打开索引节点状态表与文件事件通知中心，并遵循“先释放挂载表锁、再调用具体文件系统后端”的锁序约定以避免卸载死锁；每个挂载命名空间则维护各自的挂载节点列表，记录挂载点路径、只读与禁用特权位标志以及当前挂载点的可写打开文件数。
+
+当进程创建新的挂载命名空间时，内核深拷贝当前挂载表生成独立目录视图；当进程持有其他挂载空间的目录文件描述符进行相对路径解析时，虚拟文件系统直接以该描述符绑定的挂载节点作为起始锚点，避免相对路径跨空间回退至错误的根目录，同时支持目录级与单文件级的绑定挂载。
+
+\subsubsection{打开文件表、文件锁与访问权限控制}
+
+在进程文件描述符表下方，内核通过系统打开文件表项维护挂载节点引用、目标索引节点号、打开标志与当前读写偏移量。由文件描述符复制或进程派生共享的描述符指向同一系统打开文件表项，从而同步更新文件读写偏移量。
+
+在并发文件同步与权限安全方面，虚拟文件系统提供三项统一机制：
+\begin{enumerate}
+  \item \textbf{跨进程文件锁}：以“文件系统实例标识 + 索引节点号”作为全局唯一键，支持POSIX字节范围记录锁与BSD整个文件锁。遇到阻塞型加锁冲突时，任务转入文件锁等待队列，支持死锁检测、信号中断唤醒以及文件关闭或进程退出时的自动解锁。
+  \item \textbf{自主访问控制}：统一校验访问者的有效用户标识、有效组标识、附属组列表及路径上的目录搜索执行权限。对于只读挂载点，严格拦截常规文件写入、创建删除与元数据修改并返回只读文件系统错误，同时依标准UNIX语义允许对\code{/dev/null}、\code{/dev/console}等字符设备节点执行读写。
+  \item \textbf{粘滞目录安全保护}：在\code{/tmp}等带粘滞位的公共可写目录中，除仅允许文件所有者或目录所有者删除条目外，还禁止通过创建标志打开他人已有的常规文件，防止临时文件替换攻击。
+\end{enumerate}
+
+\subsection{磁盘文件系统实现}
+
+\subsubsection{FAT32文件系统}
+
+为支撑物理SD卡持久化存储以及可控的块缓存性能实验，FocOS从零实现了独立的FAT32文件系统模块。挂载阶段，文件系统严格校验引导扇区参数块（BPB）中的扇区字节数、总簇数下限及备份引导扇区合法性，拒绝将FAT16等非FAT32分区误挂载。运行期完整支持8.3短文件名与UTF-16长文件名解析、跨簇读写、空闲簇分配与链条回收、打开状态下删除文件的延迟空间释放以及同步刷盘，并对损坏镜像中的循环簇链或越界簇号及时返回错误并终止遍历。
+
+\begin{minted}{rust}
+pub struct Fat32Fs<D: BlockDevice> {
+    device: D,                           // 底层抽象块设备（可对接通用块缓存）
+    clock: FsClock,                      // 文件时间戳时钟源
+    read_only: bool,                     // 只读挂载标志
+    geo: FatGeometry,                    // 扇区与簇几何参数
+    free_clusters: u32,                  // 空闲簇统计
+    next_free_hint: u32,                 // 下次分配起始提示簇号
+    sectors_read: u64,                   // 累计读扇区计数
+    sectors_written: u64,                // 累计写扇区计数
+    nodes: BTreeMap<u64, FatNode>,       // 活跃索引节点表
+}
+\end{minted}
+
+在基础配置下，FAT32模块不在虚拟文件系统内部隐藏私有的簇链缓冲，所有文件分配表（FAT）扇区查询与数据簇读写均通过下层通用块设备接口按512字节扇区发起，便于定量拆解元数据访问与文件数据访问对块缓存的真实影响。
+
+\subsubsection{Ext4文件系统}
+
+大赛标准评测镜像与Alpine原生开发工具镜像均采用Ext4磁盘格式。FocOS基于\code{rsext4}磁盘结构解析库封装了统一的Ext4文件系统适配层，补齐了符合POSIX规范的属主与权限位变更逻辑（含特权执行位自动清除规则）、预分配与稀疏文件打洞、数据段与空洞定位、打开文件延迟删除回收以及底层I/O错误传播。
+
+为提升原生编译工具链在多级目录下高频查找头文件与动态库的性能，Ext4外层封装进一步维护了写入或重命名时自动失效的目录项缓存与索引节点元数据缓存，配备顺序文件读取预读窗口，并通过多扇区批量读写接口聚合连续磁盘请求。此外，针对VisionFive2等未配备电池供电硬件实时钟的开发板，系统在挂载Ext4根文件系统后会自动读取超级块与工作目录文件时间戳校准系统实时钟初始基准，保证GNU Make等构建工具在增量编译时能够准确比较文件修改先后顺序。
+
+\subsection{内存与伪文件系统}
+
+除磁盘文件系统外，虚拟文件系统通过相同接口统一接入五类内存与内核伪文件系统，各文件系统的挂载位置与功能如表\ref{tab:pseudo-fs}所示。
+
+\begin{table}[H]
+  \centering
+  \small
+  \begin{tabular}{|p{1.9cm}|p{2.7cm}|p{9.0cm}|}
+    \hline
+    \textbf{文件系统} & \textbf{标准挂载点} & \multicolumn{1}{c|}{\textbf{主要职责与实现机制}} \\
+    \hline
+    \code{TmpFs} & \code{/tmp}、\code{/dev/shm} & 基于物理页帧池存储临时文件与共享内存文件，支持按挂载参数动态调整容量配额。 \\
+    \hline
+    \code{ProcFs} & \code{/proc} & 动态导出进程状态、内存映射表、打开文件符号链接、命名空间句柄与内核参数节点。 \\
+    \hline
+    \code{DevFs} & \code{/dev} & 提供控制台、空设备、零设备、随机数设备、磁盘及分区设备节点与回环设备控制节点。 \\
+    \hline
+    \code{SysFs} & \code{/sys} & 导出块缓存命中统计、容量调整、替换策略切换与缓存冷重置控制接口。 \\
+    \hline
+    \code{CgroupFs} & \code{/sys/fs/cgroup} & 提供控制组层级目录与进程数、内存、处理器权重等资源控制文件。 \\
+    \hline
+  \end{tabular}
+  \caption{内存与伪文件系统汇总}
+  \label{tab:pseudo-fs}
+\end{table}
+
+在关键伪设备能力上，进程文件系统将\code{/proc/self}与\code{/proc/<pid>/fd/<n>}实现为内核级符号链接与目标节点直接跳转，复用跨进程访问权限检查；设备文件系统内置\code{/dev/loop0..7}回环块设备，支持将常规镜像文件关联为块设备挂载，并在启用自动清理标志时于最后一次卸载后安全释放底层文件引用；文件事件监控模块（\code{inotify}）在虚拟文件系统读写、创建、重命名、截断与删除路径上统一分发变更事件，无活跃监听实例时通过原子计数直接跳过，减少常规读写的额外开销。
+
+\subsection{块缓存设计与磁盘索引查询优化}
+
+\subsubsection{基础块缓存实验与性能问题观察}
+
+为统一加速不同底层存储介质并建立可精确核查的实验度量基准，FocOS在具体块设备驱动之上、所有磁盘文件系统之下构建了通用写穿块缓存，使QEMU虚拟磁盘与VisionFive2开发板物理SD卡共享同一套缓存管理与统计逻辑。通用块缓存采用写穿策略保证每次块写入同步落盘，在初始化时一次性预分配定长数据槽位、链式哈希索引与双向淘汰链表，默认采用经典的单队列最近最少使用（LRU）替换算法；读未命中时仅当底层读成功才插入缓存，写失败时立即使旧缓存块失效以保证错误一致性。
+
+为评估基础单队列LRU块缓存的实际表现，系统首先在VisionFive2开发板物理SD卡FAT32分区（关闭多块预读，采用纯CPU轮询单扇区传输，驱动层额外缓冲区为0字节）与QEMU模拟平台上执行了7轮正反交错对照实验与9点容量变化实验。测试对象为4 MB连续簇文件（共1,024个4 KiB数据簇，跨越9个FAT表扇区与8,192个数据扇区），每轮执行前通过只读重挂载与冷重置清空缓存，单线程发起1,024次4 KiB读取，涵盖热点随机读（\code{hot\_random}，90\%请求落入128 KiB热点窗口）、均匀随机读（\code{uniform\_random}）与顺序读取（\code{sequential}）三类常规负载。开发板与模拟平台的实测结果分别如表\ref{tab:vf2-ab}、表\ref{tab:vf2-curve}、表\ref{tab:qemu-ab}及图\ref{fig:vf2-cmp}至图\ref{fig:qemu-curve}所示。
+
+\begin{table}[H]
+  \centering
+  \small
+  \begin{tabular}{|l|c|r|r|r|r|}
+    \hline
+    \textbf{工作负载} & \textbf{配置} & \textbf{整轮耗时 ms} & \textbf{中位延迟 $\mu$s} & \textbf{物理读提交} & \textbf{命中率 / 加速} \\
+    \hline
+    \code{hot\_random} & 直通(0块) & 5251.69 & 5079.00 & 17,408 & 0.00\% / 1.00$\times$ \\
+    \hline
+    \code{hot\_random} & 缓存(512块) & 814.77 & 429.25 & 1,145 & 93.42\% / 11.83$\times$ \\
+    \hline
+    \code{uniform\_random} & 直通(0块) & 5479.67 & 5360.75 & 17,408 & 0.00\% / 1.00$\times$ \\
+    \hline
+    \code{uniform\_random} & 缓存(512块) & 2853.72 & 2933.25 & 7,713 & 55.69\% / 1.83$\times$ \\
+    \hline
+    \code{sequential} & 直通(0块) & 5480.38 & 5417.75 & 17,408 & 0.00\% / 1.00$\times$ \\
+    \hline
+    \code{sequential} & 缓存(512块) & 2891.34 & 2777.75 & 8,201 & 52.89\% / 1.95$\times$ \\
+    \hline
+  \end{tabular}
+  \caption{VisionFive2开发板SD卡直通与写穿缓存对照结果（7轮实验中位数）}
+  \label{tab:vf2-ab}
+\end{table}
+
+\begin{table}[H]
+  \centering
+  \small
+  \setlength{\tabcolsep}{5.5pt}
+  \begin{tabular}{|r|r|r|r|}
+    \hline
+    \textbf{缓存容量} & \textbf{热点随机读（耗时 / 命中率）} & \textbf{均匀随机读（耗时 / 命中率）} & \textbf{顺序读取（耗时 / 命中率）} \\
+    \hline
+    0块 & 5243.86 ms / 0.00\% & 5430.56 ms / 0.00\% & 5431.20 ms / 0.00\% \\
+    \hline
+    4块 & 5251.08 ms / 0.00\% & 5436.61 ms / 0.00\% & 5437.27 ms / 0.00\% \\
+    \hline
+    8块 & 5252.43 ms / 0.00\% & 5437.95 ms / 0.00\% & 5438.10 ms / 0.00\% \\
+    \hline
+    16块 & 5253.04 ms / 0.00\% & 5438.55 ms / 0.00\% & 5439.22 ms / 0.00\% \\
+    \hline
+    17块 & 2828.27 ms / 54.13\% & 2974.76 ms / 52.94\% & 2890.30 ms / 52.89\% \\
+    \hline
+    64块 & 2556.32 ms / 59.46\% & 2958.14 ms / 53.26\% & 2890.16 ms / 52.89\% \\
+    \hline
+    256块 & 1287.39 ms / 84.28\% & 2910.13 ms / 54.18\% & 2890.80 ms / 52.89\% \\
+    \hline
+    512块 & 811.74 ms / 93.42\% & 2828.65 ms / 55.69\% & 2890.56 ms / 52.89\% \\
+    \hline
+    1024块 & 807.04 ms / 93.51\% & 2650.25 ms / 59.05\% & 2891.49 ms / 52.89\% \\
+    \hline
+  \end{tabular}
+  \caption{VisionFive2开发板SD卡不同缓存容量下的整轮耗时与缓存命中率（7轮实验中位数）}
+  \label{tab:vf2-curve}
+\end{table}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.95\textwidth]{figures/fat32-cache-visionfive2-comparison.pdf}
+  \caption{VisionFive2开发板SD卡直通与写穿缓存性能对比}
+  \label{fig:vf2-cmp}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.95\textwidth]{figures/fat32-cache-visionfive2-capacity-curve.pdf}
+  \caption{VisionFive2开发板SD卡块缓存容量变化曲线}
+  \label{fig:vf2-curve}
+\end{figure}
+
+\begin{table}[H]
+  \centering
+  \small
+  \begin{tabular}{|l|c|r|r|r|r|}
+    \hline
+    \textbf{工作负载} & \textbf{配置} & \textbf{整轮耗时 ms} & \textbf{中位延迟 $\mu$s} & \textbf{底层读提交} & \textbf{命中率 / 加速} \\
+    \hline
+    \code{hot\_random} & 直通(0块) & 695.00 & 629.50 & 17,408 & 0.00\% / 1.00$\times$ \\
+    \hline
+    \code{hot\_random} & 缓存(512块) & 310.23 & 248.80 & 1,145 & 93.42\% / 2.53$\times$ \\
+    \hline
+    \code{uniform\_random} & 直通(0块) & 683.25 & 619.30 & 17,408 & 0.00\% / 1.00$\times$ \\
+    \hline
+    \code{uniform\_random} & 缓存(512块) & 454.05 & 393.80 & 7,713 & 55.69\% / 1.57$\times$ \\
+    \hline
+    \code{sequential} & 直通(0块) & 678.43 & 620.10 & 17,408 & 0.00\% / 1.00$\times$ \\
+    \hline
+    \code{sequential} & 缓存(512块) & 473.42 & 406.30 & 8,201 & 52.89\% / 1.53$\times$ \\
+    \hline
+  \end{tabular}
+  \caption{QEMU模拟平台直通与写穿缓存对照结果（7轮实验中位数）}
+  \label{tab:qemu-ab}
+\end{table}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.95\textwidth]{figures/fat32-cache-qemu-comparison.pdf}
+  \caption{QEMU模拟平台直通与写穿缓存性能对比}
+  \label{fig:qemu-cmp}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.95\textwidth]{figures/fat32-cache-qemu-capacity-curve.pdf}
+  \caption{QEMU模拟平台块缓存容量变化曲线}
+  \label{fig:qemu-curve}
+\end{figure}
+
+在此基础上，为进一步考察该块缓存在大规模磁盘向量索引查询场景下的表现，实验在同一4 MB文件上引入了按需从磁盘读取4 KiB图节点的近似最近邻搜索轨迹（\code{hnsw\_trace}，无跨查询用户态缓存，查询召回率\code{Recall@5 = 1.0000}），与上述三类常规负载进行对比（表\ref{tab:qemu-hnsw-ab}与图\ref{fig:qemu-hnsw-curve}）。
+
+\begin{table}[H]
+  \centering
+  \small
+  \begin{tabular}{|l|c|r|r|r|r|}
+    \hline
+    \textbf{工作负载} & \textbf{直通 / 512块} & \textbf{整轮耗时 ms} & \textbf{中位延迟 $\mu$s} & \textbf{底层读提交} & \textbf{命中率 / 读降幅} \\
+    \hline
+    \code{hot\_random} & 0块 / 512块 & 1006.07 / 395.50 & 819.60 / 266.10 & 17,408 / 1,145 & 93.42\% / -93.42\% \\
+    \hline
+    \code{hnsw\_trace} & 0块 / 512块 & 1009.31 / 671.69 & 820.40 / 540.20 & 17,408 / 8,137 & 53.26\% / -53.26\% \\
+    \hline
+    \code{uniform\_random} & 0块 / 512块 & 1040.62 / 665.54 & 842.20 / 519.80 & 17,408 / 7,713 & 55.69\% / -55.69\% \\
+    \hline
+    \code{sequential} & 0块 / 512块 & 1033.10 / 684.94 & 846.60 / 546.70 & 17,408 / 8,201 & 52.89\% / -52.89\% \\
+    \hline
+  \end{tabular}
+  \caption{单队列LRU缓存下磁盘索引查询轨迹与常规负载对照结果（7轮实验中位数）}
+  \label{tab:qemu-hnsw-ab}
+\end{table}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.95\textwidth]{figures/fat32-hnsw-trace-qemu-capacity-curve.pdf}
+  \caption{单队列LRU缓存下四类负载容量变化曲线}
+  \label{fig:qemu-hnsw-curve}
+\end{figure}
+
+尽管512块写穿缓存在开发板上使常规热点随机读整轮提速6.45倍（读提交减少93.42\%），上述两组实验同时反映出单队列LRU块缓存存在两项明显的性能问题：
+\begin{enumerate}
+  \item \textbf{缓存容量不超过16块时命中率始终为0\%}：如表\ref{tab:vf2-curve}与图\ref{fig:vf2-curve}(b)所示，当缓存容量设为4块、8块和16块时，三类负载的缓存命中率始终为0.00\%，底层读提交保持17,408次不变，整轮耗时与无缓存直通基本相同；当缓存容量增至\textbf{17块}时，三类负载的缓存命中率立即升至52.89\%以上，整轮耗时与底层读盘次数随之下降近一半。
+  \item \textbf{磁盘索引查询的缓存命中率低于均匀随机读}：在磁盘索引查询轨迹（\code{hnsw\_trace}）中，顶层入口节点在每次查询中都会被重复访问；但在表\ref{tab:qemu-hnsw-ab}与图\ref{fig:qemu-hnsw-curve}的64块、256块和512块容量下，\code{hnsw\_trace}的缓存命中率（512块下为53.26\%，底层读提交8,137次）始终低于无访问局部性的均匀随机读（命中率55.69\%，底层读提交7,713次），接近无数据复用的单遍顺序读取（命中率52.89\%，底层读提交8,201次）。
+\end{enumerate}
+
+\subsubsection{问题成因与HNSW图索引访存特征}
+
+为查明上述两项问题的原因，需要结合FAT32磁盘元数据组织方式以及分层可导航小世界图（Hierarchical Navigable Small World，HNSW）的检索结构进行定量分析。
+
+首先分析\textbf{小容量下命中率为0\%的原因与大文件FAT表开销}。在未缓存簇链映射的FAT32文件系统中，每次读取4 MB文件末尾附近的4 KiB数据簇，内核都必须从起始簇号出发顺着文件分配表逐项追踪簇链，依次读取\textbf{9个FAT表扇区}，随后再读取目标簇对应的\textbf{8个数据扇区}，单次请求共访问$9+8=17$个不同扇区。当单队列LRU容量不超过16块时，同一次读请求后半段读入的数据扇区会在请求结束前将前半段刚读入的FAT表扇区换出，导致下一次读取仍需从头重读全部9个FAT扇区，缓存命中率保持为0\%。如表\ref{tab:fat-scale-projection}所示，当磁盘索引文件规模扩大时，这一元数据占用比例显著增大：64 MB文件跨越129个FAT扇区（避免反复换出的最小缓存容量升至137块），256 MB文件跨越513个FAT扇区，直接超出512块缓存总容量。
+
+\begin{table}[H]
+  \centering
+  \small
+  \begin{tabular}{|c|r|r|r|r|}
+    \hline
+    \textbf{磁盘索引规模} & \textbf{4 KiB簇数量} & \textbf{跨越FAT表扇区数} & \textbf{占512块缓存比例} & \textbf{避免反复换出最小容量} \\
+    \hline
+    4 MB & 1,024 & 9 & 1.76\% & 17块（8.5 KiB） \\
+    \hline
+    64 MB & 16,384 & 129 & 25.20\% & 137块（68.5 KiB） \\
+    \hline
+    256 MB & 65,536 & 513 & 100.20\% & 521块（260.5 KiB） \\
+    \hline
+  \end{tabular}
+  \caption{不同索引文件规模下FAT32元数据扇区对块缓存的占用分析}
+  \label{tab:fat-scale-projection}
+\end{table}
+
+其次分析\textbf{索引查询命中率低于均匀随机读的原因}，这与HNSW算法的分层图检索结构直接相关。如图\ref{fig:hnsw-principle}所示（依据Malkov与Yashunin原始论文结构绘制），HNSW将向量节点组织为自顶向下密度逐层递增的多层邻近图：最高层仅包含极少数稀疏节点与长距边，用于跨数据空间快速定位区域；越往下层节点越稠密，最底层（第0层）包含全部向量节点以执行精细的局部近邻搜索。查询到达时，算法从顶层固定入口节点出发逐步跳向距离查询向量更近的邻居，到达当前层局部最优后进入下一层继续查找，最终在第0层维护候选队列完成多步近邻扩展。
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.95\textwidth]{figures/hnsw-principle.pdf}
+  \caption{HNSW分层邻近图检索原理与各层节点访问特征（依据文献[11]绘制）}
+  \label{fig:hnsw-principle}
+\end{figure}
+
+从块设备的访问记录来看，HNSW检索过程包含两类重访频率差异明显的数据块：一方面，第1层及以上的高层导航节点数量很少（仅占读取总量的24.51\%），但几乎每条查询都必须经过这些节点，跨查询重访频率很高；另一方面，第0层近邻扩展占读取总量的75.49\%，单条查询平均访问约115个不同节点簇（约924个数据扇区），且计算完向量距离后在后续查询中很少再次访问。由于单条查询在第0层读取的924个数据扇区远超512块缓存容量，单队列LRU将所有新读入块统一插入队首，导致每次查询后半段读入的大量第0层节点将前半段读入的高层导航节点全部挤出缓存，下一条查询开始时只能重新读盘。相比之下，均匀随机读不存在大批量连续冲刷，仍能保留少量随机重复命中。因此，在图\ref{fig:qemu-hnsw-curve}中，单队列LRU下索引查询在64～512块容量区间的命中率一直低于均匀随机读，直到缓存容量增至1024块（超过单次查询访问的933个扇区）后命中率才升至60.47\%并超过均匀随机读。
+
+\subsubsection{基于2Q与SLRU算法的抗扫描改进思路}
+
+针对大文件FAT表重复遍历与底层节点扫描冲刷高层热点两项问题，可以从文件系统与块缓存两个层面分别改进。
+
+针对FAT表重复遍历问题，磁盘索引文件在顺序写入创建时通常具有连续的物理簇分布。若在FAT32文件系统中按文件索引节点将连续簇链压缩记录为“起始簇号 + 连续长度”的区间映射表，随机读取任意节点偏移时便可在内存中直接算出目标物理扇区号，无需再反复通过块缓存遍历上百个FAT表扇区。
+
+针对底层大量单次读取冲刷缓存热点的问题，操作系统与数据库缓冲区管理领域主要有两类经典抗扫描替换算法可供借鉴，其核心结构对比如图\ref{fig:cache-2q-slru}所示（依据Johnson与Shasha的2Q论文及Karedla等的SLRU论文绘制）：
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.95\textwidth]{figures/cache-2q-slru-bg.pdf}
+  \caption{经典2Q算法与SLRU算法缓存结构对比（依据文献[13, 14]绘制）}
+  \label{fig:cache-2q-slru}
+\end{figure}
+
+\begin{itemize}
+  \item \textbf{双队列算法（2Q）的优点与局限}：2Q将首次读入的数据块先放入先进先出试用队列，若未获重访即被淘汰，则将其块号记入不保存数据的“淘汰历史队列”；只有当块号仍在淘汰历史中发生第二次访问时，才将其调入受保护的主缓存队列。其优点是\textbf{无需上层应用程序做任何修改即可识别跨查询重访热点}；局限在于淘汰历史队列本身需要占用一部分软件内存预算，且高层导航块在首轮查询被换出试用队列后，第二轮查询仍需重新从磁盘读取一次才能进入主缓存队列。
+  \item \textbf{分段最近最少使用算法（SLRU）的优点与局限}：SLRU将缓存槽位划分为试用段与保护段，首次读入块进入试用段队首，必须在驻留试用段期间再次命中才能升入保护段。其优点是\textbf{不需要额外内存保存淘汰历史，缓存槽位利用率最高}；局限在于当单次扫描规模远超试用段容量时，首次读入的导航块尚未等到下一条查询重访便已被同次查询随后的第0层叶子块挤出试用段，仅靠自身命中计数难以升入保护段。
+\end{itemize}
+
+对比两者可以看到，2Q的淘汰历史识别机制与SLRU的无额外内存双段隔离结构可以结合使用。在HNSW等分层索引文件中，高层导航区与第0层叶子区在文件偏移上分开存放，应用程序可通过标准POSIX系统调用\code{fadvise64(POSIX\_FADV\_NOREUSE)}向内核声明第0层叶子区间的“单次访问不复用”属性，内核将该提示传递至SLRU试用段，使带不复用提示的底层叶子块直接插入试用段淘汰端（队尾），读取后优先换出，而高层导航块正常进入试用段队首并在第二次查询命中时直接移入保护段。由此，本项目结合2Q与SLRU的优点，设计了基于统一试用段与保护段的双段块缓存方案：既能为未修改源码的通用程序提供2Q淘汰历史抗扫描保护，也能在配合标准文件访问提示时按SLRU策略免去历史队列内存占用与二次读盘开销。
+
+\subsubsection{连续簇区间映射与双段块缓存具体实现}
+
+按照上述设计思路，FocOS在文件系统层与通用块缓存层实现了如图\ref{fig:storage-codesign}所示的存储加速结构。
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.95\textwidth]{figures/storage-codesign.pdf}
+  \caption{连续簇区间映射与融合2Q及SLRU优势的双段块缓存结构}
+  \label{fig:storage-codesign}
+\end{figure}
+
+在文件系统层，\code{Fat32Fs}维护按索引节点号有序排列的紧凑区间表，将连续簇号游程编码为\code{(起始簇号, 连续簇数)}元组（例如连续分配的64 MB索引文件包含16,384个4 KiB簇，仅占用32字节堆内存，并全额计入软件内存总预算）。为严格保证文件系统读写一致性，当目标文件发生写入、扩容或缩容截断、重命名、删除、分区卸载或块缓存执行冷重置时，内核自动使对应的区间映射失效并回退内存记账，避免使用过期的簇映射。
+
+在通用块缓存层，内核复用24字节槽位元数据末尾原有的对齐填充字节新增段归属标志，在不增加单槽位内存占用的前提下将缓存槽位组织为\textbf{试用段}与\textbf{保护段（上限为总槽位数的3/4）}两条双向链表，并将系统调用\code{fadvise64}设置的读取提示经虚拟文件系统传递至块缓存（FAT表等元数据扇区固定按常规读取处理，避免被提前换出）。双段淘汰与分流插入的核心实现如下：
+
+\begin{minted}{rust}
+fn evict_one(&mut self) {
+    let victim = if self.lru_tail != NONE { self.lru_tail } else { self.prot_tail };
+    let evicted_block = self.storage.slots[victim as usize].block;
+    self.remove(victim);
+    if self.policy == CachePolicy::TwoQ {
+        self.record_ghost(evicted_block);
+    }
+    self.stats.evictions += 1;
+}
+
+fn insert_with_hint(&mut self, block: u64, buffer: &[u8], hint: ReadHint) {
+    if self.free_head == NONE {
+        self.evict_one();
+    }
+    let idx = self.alloc_slot(block, buffer);
+    let promote_ghost =
+        self.policy == CachePolicy::TwoQ && self.in_ghost(block) && self.protected_cap() > 0;
+    if self.policy == CachePolicy::Slru && hint == ReadHint::NoReuse {
+        self.link_tail(idx, false);
+    } else if promote_ghost {
+        self.link_head(idx, true);
+        self.demote_if_needed();
+    } else {
+        self.link_head(idx, false);
+    }
+    self.stats.resident_blocks += 1;
+}
+\end{minted}
+
+\subsubsection{开发板磁盘索引查询加速效果评估}
+
+为在真实物理存储介质上检验改进成效，本项目在VisionFive2开发板物理SD卡上构建了64 MB规模的磁盘HNSW向量图索引（16,384个4 KiB节点，64维浮点向量，跨越129个FAT表扇区，包含8个第2层入口节点、64个第1层主题枢纽节点与16,312个第0层叶子节点）。检索评测程序不设任何跨查询用户态缓存，每次访问节点均实时读取4 KiB磁盘簇并在用户态执行浮点欧氏距离计算，12条跨主题查询固定达成召回率\code{Recall@5 = 0.9667}。
+
+实验严格遵循\textbf{同内存预算公平对比准则}：以普通单队列LRU的512块配置（\code{b1\_lru}，总软件内存预算278,528字节）为上限，启用连续簇区间映射的LRU（\code{b2\_lru\_ext}）与结合访问提示的SLRU（\code{b4\_slru\_fadv\_ext}）主动扣减1个数据块至511块（总预算278,024字节，足额覆盖32字节区间表）；启用淘汰历史队列的2Q（\code{b3\_2q\_ext}）主动扣减17个数据块至495块（总预算277,640字节，足额覆盖8 KiB历史队列与区间表）。7轮正反交错消融结果与5点容量变化结果分别如表\ref{tab:vf2-hnsw-ablation}、表\ref{tab:vf2-hnsw-curve}及图\ref{fig:vf2-hnsw-ablation}、图\ref{fig:vf2-hnsw-curve}所示。
+
+\begin{table}[H]
+  \centering
+  \small
+  \linespread{1.20}\selectfont
+  \renewcommand{\arraystretch}{1.24}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{|l|r|r|r|r|r|r|}
+    \hline
+    \textbf{缓存配置方案} & \textbf{块数 / 总内存预算} & \textbf{缓存读请求} & \textbf{SD卡读提交（较基线）} & \textbf{单查询中位 ms} & \textbf{12查询总耗时 ms} & \textbf{延迟加速} \\
+    \hline
+    普通LRU基线 (\code{b1\_lru}) & 512 / 278,528 B & 112,888 & 6,721 (0.00\%) & 640.54 & 8,211.25 & 1.00$\times$ \\
+    \hline
+    LRU + 簇区间映射 (\code{b2\_lru\_ext}) & 511 / 278,024 B & 6,721 & 6,657 (-0.95\%) & 154.10 & 1,954.17 & \textbf{4.16$\times$} \\
+    \hline
+    2Q + 簇区间映射 (\code{b3\_2q\_ext}) & 495 / 277,640 B & 6,721 & 5,825 (-13.33\%) & 136.85 & 1,728.34 & \textbf{4.68$\times$} \\
+    \hline
+    SLRU提示协同 (\code{b4\_slru\_fadv\_ext}) & 511 / 278,024 B & 6,721 & \textbf{5,441 (-19.04\%)} & \textbf{121.54} & \textbf{1,619.73} & \textbf{5.27$\times$} \\
+    \hline
+  \end{tabular}%
+  }
+  \caption{VisionFive2开发板SD卡64 MB磁盘索引四组同内存预算对照结果（7轮实验中位数）}
+  \label{tab:vf2-hnsw-ablation}
+\end{table}
+
+\begin{table}[H]
+  \centering
+  \small
+  \linespread{1.20}\selectfont
+  \renewcommand{\arraystretch}{1.24}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{|r|r|r|r|r|}
+    \hline
+    \textbf{基准容量（总预算）} & \textbf{\code{b1\_lru} 读提交 / 总ms} & \textbf{\code{b2\_lru\_ext} 读提交 / 总ms} & \textbf{\code{b3\_2q\_ext} 读提交 / 总ms} & \textbf{\code{b4\_slru\_fadv\_ext} 读提交 / 总ms} \\
+    \hline
+    64块（34.8 KiB） & 112,888 / 36,270.74 & \textbf{6,721 / 1,968.92} & 6,721 / 1,971.52 & 6,721 / 1,969.34 \\
+    \hline
+    128块（69.6 KiB） & 112,888 / 36,289.34 & 6,721 / 1,969.04 & \textbf{6,081 / 1,799.17} & 6,721 / 1,968.63 \\
+    \hline
+    137块（75.5 KiB） & 6,721 / 8,217.09 & 6,721 / 1,969.30 & 6,081 / 1,799.97 & \textbf{6,017 / 1,779.53} \\
+    \hline
+    256块（139.3 KiB） & 6,721 / 8,207.54 & 6,721 / 1,970.85 & 6,081 / 1,800.36 & \textbf{6,017 / 1,780.44} \\
+    \hline
+    512块（278.5 KiB） & 6,721 / 8,210.56 & 6,657 / 1,953.79 & 5,825 / 1,727.30 & \textbf{5,441 / 1,619.08} \\
+    \hline
+  \end{tabular}%
+  }
+  \caption{VisionFive2开发板SD卡64 MB磁盘索引不同容量下的读提交与总耗时（7轮实验中位数）}
+  \label{tab:vf2-hnsw-curve}
+\end{table}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.96\textwidth]{figures/hnsw-storage-visionfive2-ablation.pdf}
+  \caption{VisionFive2开发板64 MB磁盘索引同内存预算性能对比}
+  \label{fig:vf2-hnsw-ablation}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.96\textwidth]{figures/hnsw-storage-visionfive2-capacity-curve.pdf}
+  \caption{VisionFive2开发板64 MB磁盘索引不同缓存容量变化曲线}
+  \label{fig:vf2-hnsw-curve}
+\end{figure}
+
+实验结果验证了上述两项改进措施的实际效果：
+\begin{itemize}
+  \item \textbf{消除大文件元数据反复换出与簇链查找开销}：在64块与128块容量下（低于137块临界值），由于缓存无法同时容纳单次读取涉及的129个FAT表扇区与8个数据扇区，普通LRU发生FAT表扇区反复换出，产生112,888次物理SD卡读取，总耗时达36.27秒；引入32字节连续簇区间映射后，物理读减少94.05\%至6,721次，总耗时降至1.97秒（\textbf{整轮提速18.42倍}）。同时在512块容量下，省去十余万次缓存哈希查找减少了6.26秒内核处理器开销，使单查询中位延迟从640.54 ms降至154.10 ms（\textbf{提速4.16倍}）。
+  \item \textbf{2Q自动识别跨查询重访热点}：在512块预算下，\code{b3\_2q\_ext}在不修改任何用户态读取代码、且主动让出17个数据块抵消历史队列内存的条件下，有效过滤第0层单次读取并保护高层导航块，将物理SD卡读取由6,657次进一步降至5,825次，单查询中位延迟降至136.85 ms（\textbf{提速4.68倍}）。
+  \item \textbf{SLRU结合访问提示进一步减少读盘与查询耗时}：通过\code{fadvise64}标记第0层叶子区间的不复用属性，\code{b4\_slru\_fadv\_ext}既无需扣减缓存槽位保存淘汰历史，也省去了热点块首次被换出后的二次读盘开销，使高层导航与枢纽扇区常驻保护段，物理SD卡读取进一步降至\textbf{5,441次（较基线减少19.04\%）}，单次查询中位延迟降至\textbf{121.54 ms（总提速5.27倍）}。
+\end{itemize}

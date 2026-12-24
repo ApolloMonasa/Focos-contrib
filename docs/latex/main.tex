@@ -1,0 +1,257 @@
+\documentclass[UTF8, a4paper, zihao=5, fontset=none]{ctexart}
+
+% 页面几何（严格统一竖版 A4，绝不使用 landscape/pdflscape）
+\usepackage[
+  top=2.54cm,
+  bottom=2.54cm,
+  left=2.8cm,
+  right=2.8cm,
+  headheight=16pt,
+  headsep=12pt,
+  footskip=1.2cm
+]{geometry}
+
+% 字体配置（模仿 Kairix：衬线西文 + 宋体正文，无衬线黑体标题，JetBrainsMono 等宽代码）
+\usepackage{fontspec}
+\setmainfont{Liberation Serif}
+\setsansfont{Liberation Sans}
+\setmonofont{JetBrainsMono NFM}
+\setCJKmainfont[
+  BoldFont = FandolSong-Bold.otf,
+  AutoFakeSlant = 0.18
+]{FandolSong-Regular.otf}
+\setCJKsansfont[
+  BoldFont = FandolHei-Bold.otf,
+  AutoFakeSlant = 0.18
+]{FandolHei-Regular.otf}
+\setCJKmonofont[
+  BoldFont = FandolHei-Bold.otf,
+  AutoFakeSlant = 0.18
+]{FandolHei-Regular.otf}
+\setCJKfamilyfont{zhhei}[
+  BoldFont = FandolHei-Bold.otf,
+  AutoFakeSlant = 0.18
+]{FandolHei-Regular.otf}
+\newcommand{\heiti}{\CJKfamily{zhhei}}
+
+% 常用宏包
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{array}
+\usepackage{longtable}
+\usepackage{tabularx}
+\usepackage{multirow}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage[table]{xcolor}
+\usepackage{fancyhdr}
+\usepackage{caption}
+\usepackage{chngcntr}
+\usepackage{titletoc}
+\usepackage{enumitem}
+\usepackage{minted}
+\usepackage{xurl}
+\usepackage[
+  colorlinks=true,
+  linkcolor=black,
+  urlcolor=black,
+  citecolor=black,
+  pdfborder={0 0 0},
+  pdftitle={FocOS 设计文档},
+  pdfauthor={FocusOnFocos}
+]{hyperref}
+
+% 全局纯黑正文与行距、首行缩进 2 字符
+\linespread{1.38}
+\setlength{\parindent}{2em}
+\setlength{\parskip}{0pt}
+\color{black}
+\renewcommand{\arraystretch}{1.34}
+
+% 代码块样式：浅灰背景、无边框、无蓝条、无标题栏、左侧灰行号、可自然跨页
+\definecolor{codebg}{HTML}{F5F5F5}
+\definecolor{lineno}{HTML}{888888}
+\renewcommand{\theFancyVerbLine}{\textcolor{lineno}{\scriptsize\arabic{FancyVerbLine}}}
+\setminted{
+  bgcolor=codebg,
+  linenos=true,
+  fontsize=\footnotesize,
+  breaklines=true,
+  breakanywhere=false,
+  autogobble=false,
+  numbersep=8pt,
+  xleftmargin=1.8em,
+  framesep=4pt,
+  baselinestretch=1.18,
+  tabsize=4
+}
+
+% 图表编号按章重置（摘要处 section=0，输出 图 0-1 / 表 0-1；第 1 章输出 图 1-1 / 表 1-1）
+\counterwithin{figure}{section}
+\counterwithin{table}{section}
+\renewcommand{\thefigure}{\arabic{section}-\arabic{figure}}
+\renewcommand{\thetable}{\arabic{section}-\arabic{table}}
+\captionsetup{
+  labelsep=colon,
+  font={small, sf},
+  labelfont={bf},
+  justification=centering,
+  singlelinecheck=true,
+  skip=6pt
+}
+\captionsetup[figure]{name={图}}
+\captionsetup[table]{name={表}}
+
+% 标题层级：纯黑加粗黑体，居中章标题，无“第 X 章”，无蓝字，无标题下横线
+\setcounter{secnumdepth}{4}
+\setcounter{tocdepth}{3}
+\ctexset{
+  section = {
+    break = \clearpage,
+    format = \centering\heiti\bfseries\zihao{3},
+    name = {},
+    number = \arabic{section},
+    aftername = \hspace{0.55em},
+    beforeskip = 6pt,
+    afterskip = 14pt
+  },
+  subsection = {
+    format = \raggedright\heiti\bfseries\zihao{-4},
+    aftername = \hspace{0.45em},
+    beforeskip = 14pt,
+    afterskip = 8pt
+  },
+  subsubsection = {
+    format = \raggedright\heiti\bfseries\zihao{5},
+    aftername = \hspace{0.4em},
+    beforeskip = 11pt,
+    afterskip = 5pt
+  },
+  paragraph = {
+    runin = false,
+    format = \raggedright\heiti\bfseries\zihao{-5},
+    aftername = \hspace{0.35em},
+    beforeskip = 8pt,
+    afterskip = 3pt
+  }
+}
+
+% 目录格式：居中黑体标题，三级点线引导右对齐页码
+\renewcommand{\contentsname}{目录}
+\titlecontents{section}[0em]
+  {\addvspace{1.6pt}\sffamily\bfseries\zihao{5}}
+  {\contentslabel{1.4em}}
+  {\hspace*{0em}}
+  {\titlerule*[0.45pc]{.}\contentspage}
+\titlecontents{subsection}[2.0em]
+  {\addvspace{0pt}\sffamily\zihao{-5}}
+  {\contentslabel{2.2em}}
+  {\hspace*{0em}}
+  {\titlerule*[0.45pc]{.}\contentspage}
+\titlecontents{subsubsection}[4.2em]
+  {\addvspace{0pt}\sffamily\zihao{-5}}
+  {\contentslabel{3.0em}}
+  {\hspace*{0em}}
+  {\titlerule*[0.45pc]{.}\contentspage}
+
+% 列表紧凑对齐
+\setlist[enumerate]{topsep=4pt, itemsep=2pt, parsep=0pt, leftmargin=2.4em}
+\setlist[itemize]{topsep=4pt, itemsep=2pt, parsep=0pt, leftmargin=2.2em}
+
+% 页眉页脚：封面无页眉与页脚横线；第 2 页起居中页眉+通栏黑线，对称黑线夹居中页码
+\fancypagestyle{coverpage}{
+  \fancyhf{}
+  \renewcommand{\headrulewidth}{0pt}
+  \renewcommand{\footrulewidth}{0pt}
+  \fancyfoot[C]{{\sffamily\zihao{-5}\thepage}}
+}
+\fancypagestyle{kairixstyle}{
+  \fancyhf{}
+  \renewcommand{\headrulewidth}{0.6pt}
+  \renewcommand{\footrulewidth}{0pt}
+  \fancyhead[C]{{\sffamily\zihao{5} FocOS\hspace{0.35em}设计文档}}
+  \fancyfoot[C]{%
+    \makebox[\textwidth]{%
+      \rule[0.55ex]{0.44\textwidth}{0.6pt}%
+      \hfill{\sffamily\zihao{-5}\thepage}\hfill%
+      \rule[0.55ex]{0.44\textwidth}{0.6pt}%
+    }%
+  }
+}
+\fancypagestyle{plain}{
+  \fancyhf{}
+  \renewcommand{\headrulewidth}{0.6pt}
+  \renewcommand{\footrulewidth}{0pt}
+  \fancyhead[C]{{\sffamily\zihao{5} FocOS\hspace{0.35em}设计文档}}
+  \fancyfoot[C]{%
+    \makebox[\textwidth]{%
+      \rule[0.55ex]{0.44\textwidth}{0.6pt}%
+      \hfill{\sffamily\zihao{-5}\thepage}\hfill%
+      \rule[0.55ex]{0.44\textwidth}{0.6pt}%
+    }%
+  }
+}
+
+% 行内代码与中文标点断行优化（彻底消除行末代码撑出右页边距）
+\xeCJKsetup{PunctStyle=kaiming}
+\emergencystretch=3em
+\DeclareRobustCommand{\code}[1]{{\let\focosoldus\_\def\_{\focosoldus\allowbreak}\texttt{\small #1}}}
+
+\begin{document}
+
+% ===================== 封面（第 1 页） =====================
+\thispagestyle{coverpage}
+\begin{center}
+  \vspace*{1.4cm}
+  % hdu.png 已包含完整校徽、书法校名与英文校名，此处不再重复排校名文字
+  \includegraphics[width=0.76\textwidth]{../static/hdu.png}
+
+  \vspace{3.0cm}
+  {\bfseries\fontsize{34pt}{40pt}\selectfont FocOS\par}
+
+  \vspace{1.2cm}
+  {\heiti\zihao{-2} 设计文档\par}
+
+  \vspace{3.4cm}
+  \begin{tabular}{r@{\hspace{0.7em}}c}
+    {\zihao{4} 参赛队名} & \underline{\makebox[6.2cm][c]{\zihao{-4} FocusOnFocos}} \\[1.1cm]
+    {\zihao{4} 队伍成员} & \underline{\makebox[6.2cm][c]{\zihao{-4} 肖玉梁、陈晨杰、王子谦}} \\[1.1cm]
+    {\zihao{4} 指导老师} & \underline{\makebox[6.2cm][c]{\zihao{-4} 周旭、刘真}} \\
+  \end{tabular}
+
+  \vfill
+  {\zihao{-4} 2026 年 12 月 24 日\par}
+  \vspace*{1.6cm}
+\end{center}
+
+% ===================== 正文样式（第 2 页起） =====================
+\clearpage
+\pagestyle{kairixstyle}
+
+% 摘要
+\input{chapters/ch00_abstract}
+
+% 目录
+\clearpage
+\begin{center}
+  {\heiti\bfseries\zihao{3} 目录\par}
+\end{center}
+\vspace{0.4em}
+{\linespread{1.10}\selectfont\makeatletter\@starttoc{toc}\makeatother\par}
+
+% ===================== 13 章正文 =====================
+\input{chapters/ch01_overview}
+\input{chapters/ch02_process}
+\input{chapters/ch03_memory}
+\input{chapters/ch04_fs_cache}
+\input{chapters/ch05_ipc}
+\input{chapters/ch06_syscall}
+\input{chapters/ch07_net}
+\input{chapters/ch08_drivers}
+\input{chapters/ch09_hal}
+\input{chapters/ch10_platform_verify}
+\input{chapters/ch11_ai}
+\input{chapters/ch12_summary}
+\input{chapters/ch13_refs}
+
+\end{document}

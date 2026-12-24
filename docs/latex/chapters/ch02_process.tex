@@ -1,0 +1,194 @@
+\section{进程与线程管理}
+
+进程与线程管理子系统负责组织多任务并发执行、分配处理器时间并隔离不同运行环境。FocOS在支持交互式命令行、多线程动态链接程序与开发工具链的同时，还需运行高并发进程创建与实时调度测试程序。本章从内核执行流模型、任务控制块设计、多级优先级调度、阻塞唤醒与同步机制，以及命名空间隔离与控制组资源限制五个方面介绍系统设计。
+
+\subsection{内核执行流模型}
+
+\subsubsection{有栈同步执行模型与协程方案对比}
+
+操作系统内核常见的并发执行流实现分为无栈异步协程模型与有栈同步执行模型两类。无栈协程模型将每次系统调用或阻塞等待编译为状态机，能够减少挂起任务的内核栈占用，但在路径解析、文件系统读写与块设备传输等深层调用链上会引入大量异步函数签名与生命周期约束，且异常现场难以通过常规调用栈直接回溯。
+
+FocOS采用结构清晰的内核有栈同步执行模型。任务陷入内核态后，直接沿常规函数调用栈执行系统调用逻辑；当遇到管道为空、等待子进程或互斥锁阻塞等条件时，内核向上层返回阻塞状态描述，由顶层调度循环保存任务状态并切换至下一就绪任务。该模型保持了同步调用链直观易读、便于定位问题的特点，同时避免了为大量休眠任务长期分配独立大型内核栈的内存开销。
+
+\subsubsection{陷入上下文切换与调度循环}
+
+在单核处理器环境下，任意时刻仅有一个用户任务在处理器上运行。当发生系统调用陷入、缺页异常或时钟中断时，汇编入口将当前任务的通用寄存器、浮点寄存器与异常程序计数器保存至任务的用户上下文结构中，随后切换至内核页表与公共内核栈并进入调度器主循环。系统调用执行完毕后，通过统一的返回动作指导调度器继续运行当前任务、主动让出处理器、转入阻塞队列、投递信号或进入退出回收流程。
+
+在单核关中断的陷入处理路径中，条件检查与加入阻塞等待队列之间不会插入其他执行流修改调度状态，从而避免了条件检查与睡眠切换之间的唤醒丢失问题。
+
+\subsection{进程控制块与资源共享}
+
+在进程与线程的数据结构组织上，传统做法常将进程控制块（PCB）与线程控制块（TCB）拆分为两层结构，但在支持Linux灵活的\code{clone}资源共享标志（如共享地址空间、共享文件描述符表、共享文件系统上下文或共享信号处理表）时容易产生跨层状态转发开销。FocOS借鉴Linux内核统一任务结构的设计思想，使用单一的任务控制块\code{Task}统一表示进程与线程，并通过按引用计数管理的资源句柄表达不同粒度的数据共享。核心字段定义节选如下：
+
+\begin{minted}{rust}
+struct Task {
+    pid: usize,                                  // 全局唯一任务标识（线程 ID）
+    tgid: usize,                                 // 线程组标识（用户态进程 ID）
+    parent: usize,                               // 父进程标识
+    group: usize,                                // 进程组标识
+    session: usize,                              // 会话标识
+    creds: Creds,                                // 用户/组身份凭据与权限能力位
+    context: UserContext,                        // 用户态寄存器与浮点现场
+    memory: Rc<RefCell<Memory>>,                 // 虚拟地址空间句柄
+    fds: Fds,                                    // 打开文件描述符表
+    fs_context: Rc<RefCell<FsContext>>,          // 当前工作目录与根目录上下文
+    mount_ns: Arc<MountNamespace>,               // 挂载命名空间
+    pid_ns: Rc<PidNamespace>,                    // 进程号命名空间
+    user_ns: Rc<UserNamespace>,                  // 用户命名空间
+    uts_ns: Rc<RefCell<UtsNamespace>>,           // 主机名命名空间
+    ipc_ns: Rc<RefCell<IpcNamespace>>,           // 进程间通信命名空间
+    net_ns: Rc<NetNamespace>,                    // 网络命名空间
+    rlimits: Rc<RefCell<[[usize; 2]; 16]>>,      // 进程资源限额表
+    signal_mask: u64,                            // 线程级信号屏蔽字
+    pending: signal::Signals,                    // 线程级待决信号队列
+    signal_actions: Rc<RefCell<BTreeMap<usize, UserSignalAction>>>,
+    group_signals: Rc<RefCell<signal::GroupSignals>>,
+    sched_policy: i32,                           // 调度策略
+    sched_priority: i32,                         // 实时调度优先级
+    nice: i8,                                    // 普通任务权重等级
+    rr_ticks: i64,                               // 轮转调度剩余时间片
+    clear_tid: usize,                            // 线程退出清零唤醒地址
+}
+\end{minted}
+
+任务控制块中的字段按职责可分为身份关系属性、可共享系统资源句柄以及调度与信号状态三类，主要字段说明如表\ref{tab:task-fields}所示。当不同线程组通过共享虚拟内存标志共用同一地址空间时，内核在进入栈扩展或内存映射限额检查前会自动同步当前执行任务的资源限制参数，确保配额判定始终与当前任务一致。
+
+\begin{table}[H]
+  \centering
+  \small
+  \begin{tabular}{|p{4.0cm}|p{10.4cm}|}
+    \hline
+    \textbf{字段名称} & \multicolumn{1}{c|}{\textbf{功能说明}} \\
+    \hline
+    \code{pid / tgid} & 内核全局线程号与线程组号；向用户态返回或导出\code{/proc}视图时按所属进程号命名空间转换为局部编号。 \\
+    \hline
+    \code{parent / group / session} & 父进程号、进程组号与会话号，支撑子进程等待回收、终端作业控制与前台进程组信号分发。 \\
+    \hline
+    \code{creds} & 保存真实、有效与保存的用户及组标识、附属组列表与特权能力集，支持可执行文件特权位身份切换。 \\
+    \hline
+    \code{memory} & 进程虚拟地址空间对象；同一进程的多个线程共享同一页表与虚拟内存区域集合。 \\
+    \hline
+    \code{fds / fs\_context} & 打开文件描述符表以及当前工作目录、根目录边界信息，创建子任务时可按标志独立复制或共享。 \\
+    \hline
+    \code{mount\_ns / pid\_ns}等 & 挂载、进程号、用户、主机名、进程间通信与网络六类命名空间引用，隔离任务可见的系统视图。 \\
+    \hline
+    \code{rlimits} & 维护进程资源软硬上限（含虚拟内存总量、打开文件数、用户栈大小、处理器时间等）。 \\
+    \hline
+    \code{signal\_*} & 分别管理线程私有屏蔽字、线程私有待决信号以及线程组共享的信号处理函数表与组级待决信号。 \\
+    \hline
+    \code{sched\_* / nice / rr\_ticks} & 记录任务所属调度类别、实时优先级（1～99）、普通任务谦让值（-20～19）与剩余时间片计数。 \\
+    \hline
+    \code{clear\_tid} & 配合C标准库线程退出流程，在线程终止时清零指定用户态地址并唤醒等待该线程结束的同步队列。 \\
+    \hline
+  \end{tabular}
+  \caption{任务控制块核心字段说明}
+  \label{tab:task-fields}
+\end{table}
+
+\subsection{多级优先级调度}
+
+为了兼顾实时任务的低延迟抢占响应与普通分时任务的公平执行，内核将就绪队列管理独立封装于\code{kernel/src/sched.rs}中。若将全部就绪任务混置于单一队列，高并发场景下每次选择最高优先级任务都会产生线性扫描开销。为此，FocOS设计了按调度等级分层、按实时优先级分桶并配合位图检索的多级就绪队列：
+
+\begin{minted}{rust}
+pub enum SchedRank {
+    Idle,
+    Normal,
+    Realtime(u8),
+    Deadline,
+}
+
+pub struct RunQueue<T> {
+    deadline: VecDeque<T>,
+    rt: [VecDeque<T>; 100],
+    rt_bitmap: u128,
+    normal: VecDeque<T>,
+    idle: VecDeque<T>,
+    len: usize,
+}
+
+impl<T> RunQueue<T> {
+    pub fn highest_rank(&self) -> Option<SchedRank> {
+        if !self.deadline.is_empty() {
+            Some(SchedRank::Deadline)
+        } else if self.rt_bitmap != 0 {
+            Some(SchedRank::Realtime((127 - self.rt_bitmap.leading_zeros()) as u8))
+        } else if !self.normal.is_empty() {
+            Some(SchedRank::Normal)
+        } else if !self.idle.is_empty() {
+            Some(SchedRank::Idle)
+        } else {
+            None
+        }
+    }
+}
+\end{minted}
+
+就绪队列使用100个双端队列分别存放优先级为1至99的实时任务，并利用128位位图记录非空优先级队列。任务入队或出队时仅需更新对应比特位，调度选核时通过前导零计数指令即可在常数时间内定位当前最高优先级的实时队列。同时，就绪队列支持入队前预先检查并保留堆内存容量，保证内存不足时仍能向用户态正常返回错误码，避免在调度过程中发生内核崩溃。
+
+内核具体支持的调度策略规则遵循POSIX标准与Linux行为规范：
+\begin{enumerate}
+  \item \textbf{实时抢占调度}：先进先出（\code{SCHED\_FIFO}）与时间片轮转（\code{SCHED\_RR}）任务共享1～99级实时队列，优先级高于所有普通任务。同级先进先出任务持续运行直至主动让出、阻塞或退出；同级轮转任务按固定时间片轮流执行，耗尽时间片后移至同级队尾。非特权进程申请提升实时优先级时受实时优先级资源限额约束。
+  \item \textbf{主动降级入队规则}：处于运行态的实时任务主动调低自身优先级或切换回普通调度策略时，按照POSIX规范插入目标同级队列的队首，保持执行连续性。
+  \item \textbf{普通任务加权轮转}：普通分时任务（\code{SCHED\_NORMAL}）与批处理任务按40级\code{nice}权重分配执行时间额度，在优先响应交互与编译任务的同时避免低权重任务饥饿。
+  \item \textbf{子进程策略自动复位}：设置派生复位标志的任务在创建子进程时，子进程自动回落为默认普通调度策略，防止实时权限向后台子进程无限制扩散。
+\end{enumerate}
+
+多级就绪队列结构与任务运行状态转换关系如图\ref{fig:sched-overview}所示。
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.96\textwidth]{figures/sched-overview.pdf}
+  \caption{多级就绪队列与任务状态流转}
+  \label{fig:sched-overview}
+\end{figure}
+
+\subsection{阻塞唤醒与用户态同步}
+
+调度器使用就绪队列（\code{ready}）、阻塞等待表（\code{blocked}）与僵尸回收表（\code{zombies}）三个容器直接划分任务的生命周期状态。任务在运行期主要经历五类状态转换：就绪态与运行态随时间片到点或抢占相互切换；运行态任务发起未就绪I/O或同步等待时转入阻塞态，待事件到达、定时器超时或收到非屏蔽信号后重新回到就绪态；收到作业暂停信号时进入停止态，待继续信号恢复运行；调用退出系统调用或收到致命信号后释放用户地址空间与打开文件，转入僵尸态等待父进程回收；多线程组退出或进程号命名空间首进程终止时，同组或子空间内的关联任务将被统一清理。
+
+阻塞等待表为每个挂起任务绑定结构化的等待原因描述，主要阻塞类别及唤醒条件汇总如表\ref{tab:wait-variants}所示。
+
+\begin{table}[H]
+  \centering
+  \small
+  \begin{tabular}{|p{3.6cm}|p{10.8cm}|}
+    \hline
+    \textbf{等待类别} & \multicolumn{1}{c|}{\textbf{对应场景与唤醒条件}} \\
+    \hline
+    用户态互斥等待 & 等待用户态快速互斥锁（Futex）目标地址被唤醒且匹配位掩码，或到达超时时间。 \\
+    \hline
+    子进程状态等待 & 父进程调用\code{wait4}/\code{waitid}等待指定进程或进程组退出、暂停或继续运行。 \\
+    \hline
+    地址空间移交等待 & 父进程通过\code{vfork}创建子进程后挂起，直至子进程装载新程序或退出。 \\
+    \hline
+    定时睡眠等待 & 调用高精度睡眠接口挂起，系统单调时钟到达目标时刻后自动唤醒。 \\
+    \hline
+    文件与终端读等待 & 管道、套接字或串口终端无可读数据时挂起，支持终端原始模式字节间超时控制。 \\
+    \hline
+    写缓冲与连接等待 & 管道或本地套接字发送缓冲区写满、或TCP连接握手进行中时的阻塞等待。 \\
+    \hline
+    多路复用等待 & 统一管理\code{select}、\code{poll}与\code{epoll}对多个文件描述符读写就绪事件的监听。 \\
+    \hline
+    文件锁与进程通信等待 & 等待字节范围文件锁释放，或等待消息队列收发、信号量操作条件满足。 \\
+    \hline
+  \end{tabular}
+  \caption{进程阻塞等待类别}
+  \label{tab:wait-variants}
+\end{table}
+
+针对C标准运行库多线程同步高度依赖的用户态快速互斥锁（Futex），内核根据内存映射属性将其等待键划分为进程内私有键、共享文件页键与共享匿名物理页键三类。对于进程私有互斥锁，内核直接以“地址空间标识 + 虚拟地址”匹配等待队列，免除页表查询开销；对于跨进程通过共享内存映射访问的互斥锁，内核按底层共享文件页或物理页帧引用加页内偏移进行匹配，使映射到不同虚拟地址的多个进程仍能准确唤醒同一把同步锁。
+
+\subsection{命名空间隔离与控制组资源限制}
+
+为支持容器化隔离环境以及多组评测程序连续执行时的环境清理，FocOS实现了挂载（\code{mnt}）、主机名（\code{uts}）、进程间通信（\code{ipc}）、网络（\code{net}）、进程号（\code{pid}）与用户（\code{user}）六类命名空间隔离机制，支持在创建进程或运行期解绑切换独立命名空间，整体层次结构如图\ref{fig:isolation-tree}所示。
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.96\textwidth]{figures/isolation-tree.pdf}
+  \caption{命名空间隔离与控制组层次结构}
+  \label{fig:isolation-tree}
+\end{figure}
+
+其中，用户命名空间与进程号命名空间支持树状多级嵌套。子用户命名空间维护内外用户与组标识的区间映射及附属组修改限制，确保容器内的特权能力严格受限于其所属子树；进程号命名空间维护全局任务号与空间内局部进程号的双向映射，当该空间内的1号首进程退出时，内核自动终止并回收该空间下的全部剩余子进程。与此同时，内核在路径解析层严格检查\code{chroot}根目录边界，截断向上的父目录越界访问并阻止受限根目录内的进程通过新建命名空间越出指定根目录。
+
+在资源配额管理方面，内核实现了控制组（cgroup v2）层级文件系统，支持最大进程数（\code{pids}）、内存容量（\code{memory}）、处理器权重（\code{cpu}）与处理器核绑定（\code{cpuset}）四类资源控制器以及整组进程批量终止功能。控制组文件系统通过抽象回调接口与进程管理模块分离，在跨组迁移进程时按树状公共祖先规则校验操作者权限，并在任务退出与地址空间释放时自动归还已占用的资源配额。
