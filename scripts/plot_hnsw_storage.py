@@ -206,7 +206,7 @@ def render_curve_svg(data: dict[str, object], out_path: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--results", type=Path, required=True)
-    parser.add_argument("--out-dir", type=Path, default=Path("docs/figures"))
+    parser.add_argument("--out-dir", type=Path, default=Path("docs/static"))
     parser.add_argument("--prefix", default="hnsw-storage-qemu")
     args = parser.parse_args()
 

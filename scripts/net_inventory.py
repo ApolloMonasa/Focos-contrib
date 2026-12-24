@@ -1,12 +1,11 @@
-"""只读清点比赛镜像里的 iperf / netperf 组：脚本哈希与二进制身份。
+"""只读清点评测镜像里的 iperf / netperf 组：脚本哈希与二进制身份。
 
 依赖 `ext4` 包（本次验证 ext4 1.4.1、Python 3.13.14）：`python -m pip install ext4==1.4.1`。
-版本与用途登记在 `docs/references.md`。
 
 用法（仓库根目录）：
     python scripts/net_inventory.py --image ../inputs/sdcard-rv.img [--json out.json]
 
-不挂载、不写盘。镜像需是裸 ext4（无分区表），与官方 pre-2025 发布物一致。
+不挂载、不写盘。镜像需是裸 ext4（无分区表）。
 """
 import argparse
 import hashlib

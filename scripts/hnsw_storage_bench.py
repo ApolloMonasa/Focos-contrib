@@ -370,7 +370,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--qemu", default="qemu-system-riscv64")
     parser.add_argument("--hnsw-idx", type=Path, default=ROOT / "target/vf2/hnsw.idx")
-    parser.add_argument("--out-dir", type=Path, default=ROOT / "docs/data/hnsw-storage-qemu")
+    parser.add_argument("--out-dir", type=Path, default=ROOT / "target/evidence/hnsw-storage-qemu")
     parser.add_argument("--suite", choices=("ablation", "curve", "all"), default="all")
     parser.add_argument("--rounds", type=int, default=7)
     parser.add_argument("--b1", type=int, default=512)

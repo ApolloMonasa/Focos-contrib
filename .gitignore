@@ -4,6 +4,22 @@
 *.img.xz
 *.log
 .env
+# LaTeX 编译中间产物
+docs/latex/*.aux
+docs/latex/chapters/*.aux
+docs/latex/*.toc
+docs/latex/*.out
+docs/latex/*.lof
+docs/latex/*.lot
+docs/latex/*.bbl
+docs/latex/*.blg
+docs/latex/*.fls
+docs/latex/*.fdb_latexmk
+docs/latex/*.synctex.gz
+docs/latex/*.xdv
+docs/latex/main.pdf
+docs/latex/_minted*/
+docs/latex/build/
 # 省略IDE配置
 .idea
 __pycache__/
