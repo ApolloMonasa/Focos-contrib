@@ -366,7 +366,7 @@ impl Scheduler {
                     .map_err(FsError::to_errno)
                 })?;
                 if c == 0 {
-                    let _ = task.files.mappings.reap();
+                    let _ = task.files.mappings.reap_unlinked();
                 }
                 0
             }
@@ -407,6 +407,9 @@ impl Scheduler {
                         .map_err(FsError::to_errno)
                     }
                 })?;
+                if number != nr::LINKAT {
+                    let _ = task.files.mappings.reap_unlinked();
+                }
                 0
             }
             nr::SYMLINKAT => {
@@ -564,6 +567,7 @@ impl Scheduler {
                     return Err(EPERM);
                 }
                 let target = task.path(-100isize as usize, &target)?;
+                let _ = task.files.mappings.reap_all();
                 self.with_proc_view(task, || {
                     task.vfs()
                         .umount_existing_as(
@@ -3310,6 +3314,11 @@ impl Scheduler {
                     return Err(EINVAL);
                 }
                 node.set_fadvise(b as u64, c as u64, d);
+                if d == 4 {
+                    task.files
+                        .mappings
+                        .drop_clean_range(node, b as u64, c as u64);
+                }
                 0
             }
             nr::MEMFD_CREATE => {

@@ -929,3 +929,50 @@ fn root_slice_protects_parent_and_only_overlapping_children() {
         }
     }
 }
+
+#[test]
+fn block_cache_read_blocks_coalesces_contiguous_misses_and_serves_hits() {
+    let mut raw = [0u8; 8 * BLOCK_SIZE];
+    for (i, chunk) in raw.as_chunks_mut::<BLOCK_SIZE>().0.iter_mut().enumerate() {
+        chunk.fill((i as u8) + 0x10);
+    }
+    let disk = CountingBlockDevice::new(MemoryDisk::new(&mut raw).unwrap());
+    let mut cache = BlockCache::new(disk, 8).unwrap();
+
+    // Preload block 3 into cache, then request blocks 1..5 (4 blocks):
+    // misses [1,2] coalesce into 1 multi-block submission, block 3 hits cache, miss [4] is 1 submission.
+    let mut one = [0u8; BLOCK_SIZE];
+    cache.read_block(3, &mut one).unwrap();
+    assert_eq!(one[0], 0x13);
+    assert_eq!(cache.controller_stats().unwrap().read_submissions, 1);
+
+    let mut four = [0u8; 4 * BLOCK_SIZE];
+    cache.read_blocks(1, &mut four).unwrap();
+    for i in 0..4 {
+        assert!(
+            four[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE]
+                .iter()
+                .all(|&b| b == (i as u8) + 0x11)
+        );
+    }
+    let tel = cache.telemetry();
+    assert_eq!(tel.cache.read_requests, 5);
+    assert_eq!(tel.cache.read_hits, 1);
+    assert_eq!(tel.cache.read_misses, 4);
+    assert_eq!(tel.controller.unwrap().read_submissions, 3);
+    assert_eq!(tel.controller.unwrap().read_bytes, 4 * BLOCK_SIZE as u64);
+
+    // Multi-block write_blocks updates cache & coalesces into 1 controller write submission,
+    // and read_blocks_hinted(NoReuse) serves cached blocks coherently without evicting hot blocks.
+    let write_batch = [0x5au8; 2 * BLOCK_SIZE];
+    cache.write_blocks(2, &write_batch).unwrap();
+    assert_eq!(cache.controller_stats().unwrap().write_submissions, 1);
+    let mut check_four = [0u8; 4 * BLOCK_SIZE];
+    cache
+        .read_blocks_hinted(1, &mut check_four, ReadHint::NoReuse)
+        .unwrap();
+    assert_eq!(check_four[0], 0x11);
+    assert_eq!(check_four[BLOCK_SIZE], 0x5a);
+    assert_eq!(check_four[2 * BLOCK_SIZE], 0x5a);
+    assert_eq!(check_four[3 * BLOCK_SIZE], 0x14);
+}

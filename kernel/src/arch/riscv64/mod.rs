@@ -116,6 +116,7 @@ pub fn shutdown(failed: bool) -> ! {
 }
 
 /// 串行化控制器寄存器和 FIFO 访问。
+#[inline]
 pub fn device_io_barrier() {
     unsafe { asm!("fence iorw, iorw", options(nostack)) };
 }

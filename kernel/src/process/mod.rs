@@ -3126,15 +3126,15 @@ impl Scheduler {
                 if let Some(mask) = task.restore_mask.take() {
                     task.signal_mask = mask;
                 }
-                let token = {
+                let (token, tlb_dirty) = {
                     let mut m = task.memory.borrow_mut();
                     m.refresh_files(task.files.mappings.revision());
                     task.usage.peak_kib = task.usage.peak_kib.max(m.resident_kib());
-                    m.token()
+                    m.prepare_enter_user()
                 };
                 let start = hal::read_time();
                 // SAFETY: task 持有根表、用户数据页和共享内核槽位，返回时已恢复内核页表。
-                let event = unsafe { hal::enter_user(&mut task.context, token) };
+                let event = unsafe { hal::enter_user(&mut task.context, token, tlb_dirty) };
                 let trap_time = hal::read_time();
                 let elapsed = trap_time.wrapping_sub(start);
                 task.usage.user = task.usage.user.saturating_add(elapsed);
@@ -3189,12 +3189,17 @@ impl Scheduler {
                             continue;
                         }
                         if (instruction_page_fault || load_page_fault || store_page_fault)
-                            && task.memory.borrow().anon_fault(
+                            && (task.memory.borrow().file_fault(
                                 address,
                                 instruction_page_fault,
                                 load_page_fault,
                                 store_page_fault,
-                            )
+                            ) || task.memory.borrow().anon_fault(
+                                address,
+                                instruction_page_fault,
+                                load_page_fault,
+                                store_page_fault,
+                            ))
                         {
                             task.usage.minor_faults += 1;
                             continue;
@@ -3428,15 +3433,20 @@ pub unsafe fn run(
     program: &str,
     argv: Vec<String>,
     cwd: &str,
+    term: &str,
     frequency: u64,
     trace: bool,
 ) -> Result<i32> {
     let before = mm::available_frames() + mm::tmpfs_allocated_frames();
-    let env = vec![
+    let mut env = vec![
         format!("PATH={cwd}:/bin:/usr/bin").into_bytes(),
         format!("PWD={cwd}").into_bytes(),
         b"HOME=/".to_vec(),
+        b"TMPDIR=/tmp".to_vec(),
     ];
+    if !term.is_empty() {
+        env.push(format!("TERM={term}").into_bytes());
+    }
     let volume = BootVolume::new(vfs);
     let mount_ns = volume.vfs.namespace().clone();
     let root_user_ns = UserNamespace::root();
@@ -3569,7 +3579,7 @@ pub unsafe fn run(
     drop(sched);
     runtime::clear_tgids();
     runtime::cgroup_hierarchy().reset();
-    let reap_result = files.mappings.reap();
+    let reap_result = files.mappings.reap_all();
     files.locks.clear_all();
     files.flocks.clear_all();
     if let Err(errno) = reap_result {

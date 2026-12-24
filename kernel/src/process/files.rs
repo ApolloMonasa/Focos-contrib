@@ -309,6 +309,11 @@ impl Executable {
         self.node.is_nosuid()
     }
 
+    pub fn acquire_lazy_page(&self, offset: u64) -> Result<super::filemap::FilePageRef> {
+        self.mappings
+            .acquire_lazy(&self.node, offset, self.info.size, false)
+    }
+
     pub fn check_range(&self, offset: u64, size: usize) -> Result<()> {
         offset
             .checked_add(size as u64)

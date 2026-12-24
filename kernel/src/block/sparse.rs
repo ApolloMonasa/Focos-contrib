@@ -28,7 +28,44 @@ pub trait SharedBlockDevice: Send + Sync {
     fn read_only(&self) -> bool;
     fn block_count(&self) -> u64;
     fn read_block(&self, block: u64, buffer: &mut [u8]) -> Result<(), BlockError>;
+    fn read_blocks(&self, start_block: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
+        if buffer.is_empty() || !buffer.len().is_multiple_of(BLOCK_SIZE) {
+            return Err(BlockError::InvalidBufferLength);
+        }
+        let count = (buffer.len() / BLOCK_SIZE) as u64;
+        let end = start_block
+            .checked_add(count)
+            .ok_or(BlockError::OutOfBounds)?;
+        if end > self.block_count() {
+            return Err(BlockError::OutOfBounds);
+        }
+        for (i, chunk) in buffer
+            .as_chunks_mut::<BLOCK_SIZE>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            self.read_block(start_block + i as u64, chunk)?;
+        }
+        Ok(())
+    }
     fn write_block(&self, block: u64, buffer: &[u8]) -> Result<(), BlockError>;
+    fn write_blocks(&self, start_block: u64, buffer: &[u8]) -> Result<(), BlockError> {
+        if buffer.is_empty() || !buffer.len().is_multiple_of(BLOCK_SIZE) {
+            return Err(BlockError::InvalidBufferLength);
+        }
+        let count = (buffer.len() / BLOCK_SIZE) as u64;
+        let end = start_block
+            .checked_add(count)
+            .ok_or(BlockError::OutOfBounds)?;
+        if end > self.block_count() {
+            return Err(BlockError::OutOfBounds);
+        }
+        for (i, chunk) in buffer.as_chunks::<BLOCK_SIZE>().0.iter().enumerate() {
+            self.write_block(start_block + i as u64, chunk)?;
+        }
+        Ok(())
+    }
     fn flush(&self) -> Result<(), BlockError>;
 
     fn telemetry(&self) -> Option<BlockDeviceTelemetry> {
@@ -52,6 +89,15 @@ pub trait SharedBlockDevice: Send + Sync {
         _hint: ReadHint,
     ) -> Result<(), BlockError> {
         self.read_block(block, buffer)
+    }
+
+    fn read_blocks_hinted(
+        &self,
+        start_block: u64,
+        buffer: &mut [u8],
+        _hint: ReadHint,
+    ) -> Result<(), BlockError> {
+        self.read_blocks(start_block, buffer)
     }
 
     fn configure_cache_policy(&self, _policy: CachePolicy) -> Result<(), CacheConfigError> {
@@ -101,11 +147,22 @@ impl<D: BlockDevice + Send> SharedBlockDevice for MutexBlockDevice<D> {
         self.inner.lock().read_block(block, buffer)
     }
 
+    fn read_blocks(&self, start_block: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
+        self.inner.lock().read_blocks(start_block, buffer)
+    }
+
     fn write_block(&self, block: u64, buffer: &[u8]) -> Result<(), BlockError> {
         if self.read_only {
             return Err(BlockError::Io);
         }
         self.inner.lock().write_block(block, buffer)
+    }
+
+    fn write_blocks(&self, start_block: u64, buffer: &[u8]) -> Result<(), BlockError> {
+        if self.read_only {
+            return Err(BlockError::Io);
+        }
+        self.inner.lock().write_blocks(start_block, buffer)
     }
 
     fn flush(&self) -> Result<(), BlockError> {
@@ -144,11 +201,22 @@ impl<D: BlockDevice + Send> SharedBlockDevice for CachedBlockDevice<D> {
         self.inner.lock().read_block(block, buffer)
     }
 
+    fn read_blocks(&self, start_block: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
+        self.inner.lock().read_blocks(start_block, buffer)
+    }
+
     fn write_block(&self, block: u64, buffer: &[u8]) -> Result<(), BlockError> {
         if self.read_only {
             return Err(BlockError::Io);
         }
         self.inner.lock().write_block(block, buffer)
+    }
+
+    fn write_blocks(&self, start_block: u64, buffer: &[u8]) -> Result<(), BlockError> {
+        if self.read_only {
+            return Err(BlockError::Io);
+        }
+        self.inner.lock().write_blocks(start_block, buffer)
     }
 
     fn flush(&self) -> Result<(), BlockError> {
@@ -179,6 +247,17 @@ impl<D: BlockDevice + Send> SharedBlockDevice for CachedBlockDevice<D> {
         hint: ReadHint,
     ) -> Result<(), BlockError> {
         self.inner.lock().read_block_hinted(block, buffer, hint)
+    }
+
+    fn read_blocks_hinted(
+        &self,
+        start_block: u64,
+        buffer: &mut [u8],
+        hint: ReadHint,
+    ) -> Result<(), BlockError> {
+        self.inner
+            .lock()
+            .read_blocks_hinted(start_block, buffer, hint)
     }
 
     fn configure_cache_policy(&self, policy: CachePolicy) -> Result<(), CacheConfigError> {
@@ -218,8 +297,16 @@ impl BlockDevice for ArcBlockDevice {
         self.0.read_block(block, buffer)
     }
 
+    fn read_blocks(&mut self, start_block: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
+        self.0.read_blocks(start_block, buffer)
+    }
+
     fn write_block(&mut self, block: u64, buffer: &[u8]) -> Result<(), BlockError> {
         self.0.write_block(block, buffer)
+    }
+
+    fn write_blocks(&mut self, start_block: u64, buffer: &[u8]) -> Result<(), BlockError> {
+        self.0.write_blocks(start_block, buffer)
     }
 
     fn flush(&mut self) -> Result<(), BlockError> {
@@ -241,6 +328,15 @@ impl BlockDevice for ArcBlockDevice {
         hint: ReadHint,
     ) -> Result<(), BlockError> {
         self.0.read_block_hinted(block, buffer, hint)
+    }
+
+    fn read_blocks_hinted(
+        &mut self,
+        start_block: u64,
+        buffer: &mut [u8],
+        hint: ReadHint,
+    ) -> Result<(), BlockError> {
+        self.0.read_blocks_hinted(start_block, buffer, hint)
     }
 
     fn fat_extents_enabled(&self) -> bool {
@@ -276,7 +372,15 @@ impl SharedBlockDevice for ReadOnlySharedBlockDevice {
         self.0.read_block(block, buffer)
     }
 
+    fn read_blocks(&self, start_block: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
+        self.0.read_blocks(start_block, buffer)
+    }
+
     fn write_block(&self, _block: u64, _buffer: &[u8]) -> Result<(), BlockError> {
+        Err(BlockError::Io)
+    }
+
+    fn write_blocks(&self, _start_block: u64, _buffer: &[u8]) -> Result<(), BlockError> {
         Err(BlockError::Io)
     }
 
@@ -307,6 +411,15 @@ impl SharedBlockDevice for ReadOnlySharedBlockDevice {
         hint: ReadHint,
     ) -> Result<(), BlockError> {
         self.0.read_block_hinted(block, buffer, hint)
+    }
+
+    fn read_blocks_hinted(
+        &self,
+        start_block: u64,
+        buffer: &mut [u8],
+        hint: ReadHint,
+    ) -> Result<(), BlockError> {
+        self.0.read_blocks_hinted(start_block, buffer, hint)
     }
 
     fn configure_cache_policy(&self, policy: CachePolicy) -> Result<(), CacheConfigError> {
@@ -381,6 +494,21 @@ impl SharedBlockDevice for PartitionBlockDevice {
         self.inner.read_block(self.start_block + block, buffer)
     }
 
+    fn read_blocks(&self, start_block: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
+        if buffer.is_empty() || !buffer.len().is_multiple_of(BLOCK_SIZE) {
+            return Err(BlockError::InvalidBufferLength);
+        }
+        let count = (buffer.len() / BLOCK_SIZE) as u64;
+        let end = start_block
+            .checked_add(count)
+            .ok_or(BlockError::OutOfBounds)?;
+        if end > self.block_count {
+            return Err(BlockError::OutOfBounds);
+        }
+        self.inner
+            .read_blocks(self.start_block + start_block, buffer)
+    }
+
     fn write_block(&self, block: u64, buffer: &[u8]) -> Result<(), BlockError> {
         if buffer.len() != BLOCK_SIZE {
             return Err(BlockError::InvalidBufferLength);
@@ -389,6 +517,21 @@ impl SharedBlockDevice for PartitionBlockDevice {
             return Err(BlockError::OutOfBounds);
         }
         self.inner.write_block(self.start_block + block, buffer)
+    }
+
+    fn write_blocks(&self, start_block: u64, buffer: &[u8]) -> Result<(), BlockError> {
+        if buffer.is_empty() || !buffer.len().is_multiple_of(BLOCK_SIZE) {
+            return Err(BlockError::InvalidBufferLength);
+        }
+        let count = (buffer.len() / BLOCK_SIZE) as u64;
+        let end = start_block
+            .checked_add(count)
+            .ok_or(BlockError::OutOfBounds)?;
+        if end > self.block_count {
+            return Err(BlockError::OutOfBounds);
+        }
+        self.inner
+            .write_blocks(self.start_block + start_block, buffer)
     }
 
     fn flush(&self) -> Result<(), BlockError> {
@@ -425,6 +568,26 @@ impl SharedBlockDevice for PartitionBlockDevice {
         }
         self.inner
             .read_block_hinted(self.start_block + block, buffer, hint)
+    }
+
+    fn read_blocks_hinted(
+        &self,
+        start_block: u64,
+        buffer: &mut [u8],
+        hint: ReadHint,
+    ) -> Result<(), BlockError> {
+        if buffer.is_empty() || !buffer.len().is_multiple_of(BLOCK_SIZE) {
+            return Err(BlockError::InvalidBufferLength);
+        }
+        let count = (buffer.len() / BLOCK_SIZE) as u64;
+        let end = start_block
+            .checked_add(count)
+            .ok_or(BlockError::OutOfBounds)?;
+        if end > self.block_count {
+            return Err(BlockError::OutOfBounds);
+        }
+        self.inner
+            .read_blocks_hinted(self.start_block + start_block, buffer, hint)
     }
 
     fn configure_cache_policy(&self, policy: CachePolicy) -> Result<(), CacheConfigError> {

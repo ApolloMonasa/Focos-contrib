@@ -12,6 +12,9 @@ pub(crate) fn with_local_irqs_disabled<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+#[cfg(not(target_arch = "riscv64"))]
+pub fn console_poll_rx() {}
+
 #[cfg(target_arch = "riscv64")]
 pub use crate::arch::riscv64::{ELF_MACHINE, MACHINE_NAME, USER_HWCAP};
 
@@ -36,6 +39,50 @@ mod uart_console {
     static UART: Mutex<Option<Uart16550>> = Mutex::new(None);
     static OWN_UART_ACTIVE: AtomicBool = AtomicBool::new(false);
     static UART_TX_TIMEOUTS: AtomicUsize = AtomicUsize::new(0);
+
+    const RX_RING_CAP: usize = 4096;
+
+    struct RxRing {
+        buf: [u8; RX_RING_CAP],
+        head: usize,
+        len: usize,
+    }
+
+    impl RxRing {
+        const fn new() -> Self {
+            Self {
+                buf: [0; RX_RING_CAP],
+                head: 0,
+                len: 0,
+            }
+        }
+
+        fn is_full(&self) -> bool {
+            self.len >= RX_RING_CAP
+        }
+
+        fn push(&mut self, byte: u8) -> bool {
+            if self.len >= RX_RING_CAP {
+                return false;
+            }
+            let tail = (self.head + self.len) & (RX_RING_CAP - 1);
+            self.buf[tail] = byte;
+            self.len += 1;
+            true
+        }
+
+        fn pop(&mut self) -> Option<u8> {
+            if self.len == 0 {
+                return None;
+            }
+            let byte = self.buf[self.head];
+            self.head = (self.head + 1) & (RX_RING_CAP - 1);
+            self.len -= 1;
+            Some(byte)
+        }
+    }
+
+    static RX_RING: Mutex<RxRing> = Mutex::new(RxRing::new());
 
     /// # Safety
     /// Call once during boot, after paging maps the verified board UART.
@@ -96,13 +143,51 @@ mod uart_console {
         })
     }
 
+    /// 非阻塞排空硬件 16 B UART FIFO 到 4 KiB 软环形缓冲，锁争用或重入时安全跳过。
+    pub fn console_poll_rx() {
+        with_local_irqs_disabled(|| {
+            if !OWN_UART_ACTIVE.load(Ordering::Acquire) {
+                return;
+            }
+            let Some(mut ring) = RX_RING.try_lock() else {
+                return;
+            };
+            let Some(mut guard) = UART.try_lock() else {
+                return;
+            };
+            let Some(uart) = guard.as_mut() else {
+                return;
+            };
+            for _ in 0..64 {
+                if ring.is_full() {
+                    break;
+                }
+                let Some(byte) = uart.try_read_byte() else {
+                    break;
+                };
+                ring.push(byte);
+            }
+        });
+    }
+
     pub fn console_try_read() -> Option<u8> {
         with_local_irqs_disabled(|| {
             if OWN_UART_ACTIVE.load(Ordering::Acquire) {
-                UART.lock()
-                    .as_mut()
-                    .expect("active UART is installed")
-                    .try_read_byte()
+                let mut ring = RX_RING.lock();
+                if let Some(mut guard) = UART.try_lock()
+                    && let Some(uart) = guard.as_mut()
+                {
+                    for _ in 0..64 {
+                        if ring.is_full() {
+                            break;
+                        }
+                        let Some(byte) = uart.try_read_byte() else {
+                            break;
+                        };
+                        ring.push(byte);
+                    }
+                }
+                ring.pop()
             } else {
                 sbi_console_try_read()
             }
@@ -126,7 +211,7 @@ mod uart_console {
 
 #[cfg(target_arch = "riscv64")]
 pub use uart_console::{
-    console_flush, console_try_read, console_write_bytes, console_write_raw_bytes,
+    console_flush, console_poll_rx, console_try_read, console_write_bytes, console_write_raw_bytes,
     init_console_uart,
 };
 

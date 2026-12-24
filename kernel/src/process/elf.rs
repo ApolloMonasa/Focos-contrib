@@ -81,10 +81,26 @@ impl Headers {
         let Some(segment) = self.segments().iter().find(|s| s.p_type == abi::PT_DYNAMIC) else {
             return Ok(false);
         };
-        file.check_range(
-            segment.p_offset,
-            usize::try_from(segment.p_filesz).map_err(|_| ENOEXEC)?,
-        )?;
+        let dyn_len = usize::try_from(segment.p_filesz).map_err(|_| ENOEXEC)?;
+        file.check_range(segment.p_offset, dyn_len)?;
+        let entries_len = (dyn_len / 16) * 16;
+        if entries_len <= 65_536
+            && let Ok(buf) = file.read_bytes(segment.p_offset, entries_len)
+        {
+            for entry in buf.as_chunks::<16>().0 {
+                let tag = i64::from_le_bytes(entry[..8].try_into().unwrap());
+                let value = u64::from_le_bytes(entry[8..].try_into().unwrap());
+                if tag == abi::DT_NULL {
+                    break;
+                }
+                if tag == abi::DT_TEXTREL
+                    || tag == abi::DT_FLAGS && value & abi::DF_TEXTREL as u64 != 0
+                {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
         for pos in (0..segment.p_filesz / 16).map(|i| segment.p_offset + i * 16) {
             let mut entry = [0; 16];
             file.read_exact_at(pos, &mut entry)?;

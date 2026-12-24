@@ -34,6 +34,7 @@ const UPDATE: u32 = 1 << 21;
 const INIT: u32 = 1 << 15;
 const STOP: u32 = 1 << 14;
 const WAIT: u32 = 1 << 13;
+const SEND_AUTO_STOP: u32 = 1 << 12;
 const WRITE: u32 = 1 << 10;
 const DATA: u32 = 1 << 9;
 const CRC: u32 = 1 << 8;
@@ -41,7 +42,9 @@ const LONG: u32 = 1 << 7;
 const RESPONSE: u32 = 1 << 6;
 const DONE: u32 = 1 << 2;
 const OVER: u32 = 1 << 3;
+const ACD: u32 = 1 << 14;
 const RTO: u32 = 1 << 8;
+const MAX_MULTI_BLOCKS: usize = 128;
 const CMD_ERRORS: u32 = (1 << 1) | (1 << 6) | (1 << 12);
 const DATA_ERRORS: u32 = (1 << 7) | (7 << 9) | (1 << 13) | (1 << 15);
 const BUSY: u32 = 1 << 9;
@@ -97,10 +100,16 @@ fn divider(r: SdioResource, identify: bool) -> u32 {
     let target = if identify {
         400_000
     } else {
-        r.max_bus_hz.unwrap_or(12_500_000).min(12_500_000)
+        r.max_bus_hz.unwrap_or(25_000_000).min(25_000_000)
     };
     r.ciu_clock_hz
-        .map(|v| v.div_ceil(target).div_ceil(2).min(255))
+        .map(|v| {
+            if v <= target {
+                0
+            } else {
+                v.div_ceil(target).div_ceil(2).min(255)
+            }
+        })
         .unwrap_or(if identify { 250 } else { 4 })
 }
 // RESP0 是 CSD[31:0]，RESP3 是 CSD[127:96]，不再移除 CRC 字节。
@@ -126,7 +135,12 @@ impl<I: MshcIo> DwMshc<I> {
     }
     fn clear_wait(&mut self, reg: usize, mask: u32, ms: u64) -> Result<()> {
         let start = (self.now)();
+        let mut spins = 0usize;
         while self.io.read(reg) & mask != 0 {
+            spins = spins.wrapping_add(1);
+            if spins & 63 == 0 {
+                crate::hal::console_poll_rx();
+            }
             if self.expired(start, ms) {
                 return Err(Error::Timeout);
             }
@@ -135,7 +149,12 @@ impl<I: MshcIo> DwMshc<I> {
     }
     fn delay(&self, ms: u64) {
         let start = (self.now)();
+        let mut spins = 0usize;
         while !self.expired(start, ms) {
+            spins = spins.wrapping_add(1);
+            if spins & 255 == 0 {
+                crate::hal::console_poll_rx();
+            }
             core::hint::spin_loop()
         }
     }
@@ -163,6 +182,7 @@ impl<I: MshcIo> DwMshc<I> {
             41 => RESPONSE | WAIT,
             12 => RESPONSE | CRC | STOP,
             17 => RESPONSE | CRC | WAIT | DATA,
+            18 => RESPONSE | CRC | WAIT | DATA | SEND_AUTO_STOP,
             24 => RESPONSE | CRC | WAIT | DATA | WRITE,
             _ => RESPONSE | CRC | WAIT,
         };
@@ -196,7 +216,7 @@ impl<I: MshcIo> DwMshc<I> {
             }
         }
         let resp = self.io.read(RESP);
-        if matches!(index, 6 | 7 | 12 | 13 | 16 | 17 | 24 | 55) && resp & CARD_ERRORS != 0 {
+        if matches!(index, 6 | 7 | 12 | 13 | 16 | 17 | 18 | 24 | 55) && resp & CARD_ERRORS != 0 {
             return Err(Error::Protocol);
         }
         Ok(resp)
@@ -321,11 +341,12 @@ impl<I: MshcIo> DwMshc<I> {
         }
         self.io.write(IRQ, !0);
     }
-    fn address(&self, b: u64, n: usize) -> core::result::Result<u32, BlockError> {
-        if n != BLOCK_SIZE {
+    fn address_range(&self, b: u64, blocks: u64) -> core::result::Result<u32, BlockError> {
+        if blocks == 0 {
             return Err(BlockError::InvalidBufferLength);
         }
-        if b >= self.blocks {
+        let end = b.checked_add(blocks).ok_or(BlockError::OutOfBounds)?;
+        if end > self.blocks {
             return Err(BlockError::OutOfBounds);
         }
         let addr = if self.high_capacity {
@@ -335,15 +356,38 @@ impl<I: MshcIo> DwMshc<I> {
         };
         addr.try_into().map_err(|_| BlockError::OutOfBounds)
     }
+    fn address(&self, b: u64, n: usize) -> core::result::Result<u32, BlockError> {
+        if n != BLOCK_SIZE {
+            return Err(BlockError::InvalidBufferLength);
+        }
+        self.address_range(b, 1)
+    }
     fn transfer(&mut self, arg: u32, mut data: Transfer<'_>) -> Result<()> {
+        crate::hal::console_poll_rx();
         self.clear_wait(STATUS, BUSY, 1000)?;
-        let write = matches!(data, Transfer::Write(_));
+        let (total_bytes, write) = match &data {
+            Transfer::Read(buf) => (buf.len(), false),
+            Transfer::Write(buf) => (buf.len(), true),
+        };
+        let multi_read = !write && total_bytes > BLOCK_SIZE;
         self.io.write(BLKSIZ, 512);
-        self.io.write(BYTCNT, 512);
-        self.command(if write { 24 } else { 17 }, arg)?;
+        self.io.write(BYTCNT, total_bytes as u32);
+        let cmd_idx = if write {
+            24
+        } else if multi_read {
+            18
+        } else {
+            17
+        };
+        self.command(cmd_idx, arg)?;
         let start = (self.now)();
         let mut offset = 0;
+        let mut spins = 0usize;
         loop {
+            spins = spins.wrapping_add(1);
+            if !write && spins & 63 == 0 {
+                crate::hal::console_poll_rx();
+            }
             let irq = self.io.read(IRQ);
             if irq & (DATA_ERRORS | CMD_ERRORS | RTO) != 0 {
                 return Err(Error::Protocol);
@@ -361,7 +405,7 @@ impl<I: MshcIo> DwMshc<I> {
             } else {
                 count
             };
-            for _ in 0..words.min((512 - offset) / self.width) {
+            for _ in 0..words.min((total_bytes - offset) / self.width) {
                 let end = offset + self.width;
                 match &mut data {
                     Transfer::Read(buf) => buf[offset..end].copy_from_slice(
@@ -375,18 +419,69 @@ impl<I: MshcIo> DwMshc<I> {
                     }
                 }
                 offset = end;
+                if !write && offset & 4095 == 0 {
+                    crate::hal::console_poll_rx();
+                }
             }
             if irq & OVER != 0 {
-                if offset != 512 || self.io.read(IRQ) & DATA_ERRORS != 0 {
+                if offset != total_bytes || self.io.read(IRQ) & DATA_ERRORS != 0 {
                     return Err(Error::Protocol);
                 }
+                if multi_read {
+                    let acd_start = (self.now)();
+                    loop {
+                        let st_irq = self.io.read(IRQ);
+                        if st_irq & (DATA_ERRORS | CMD_ERRORS | RTO) != 0 {
+                            return Err(Error::Protocol);
+                        }
+                        if st_irq & ACD != 0 {
+                            break;
+                        }
+                        if self.expired(acd_start, 200) {
+                            return Err(Error::Timeout);
+                        }
+                    }
+                }
                 self.io.write(IRQ, !0);
-                return self.clear_wait(STATUS, BUSY, 1000);
+                let res = self.clear_wait(STATUS, BUSY, 1000);
+                crate::hal::console_poll_rx();
+                return res;
             }
-            if self.expired(start, 1000) {
+            if self.expired(start, 2000) {
                 return Err(Error::Timeout);
             }
         }
+    }
+    fn submit_multi_read(
+        &mut self,
+        start_block: u64,
+        buf: &mut [u8],
+    ) -> core::result::Result<(), BlockError> {
+        if buf.is_empty() || !buf.len().is_multiple_of(BLOCK_SIZE) {
+            return Err(BlockError::InvalidBufferLength);
+        }
+        let total_blocks = (buf.len() / BLOCK_SIZE) as u64;
+        if total_blocks == 1 {
+            return self.submit(start_block, Transfer::Read(buf));
+        }
+        let _ = self.address_range(start_block, total_blocks)?;
+        if self.rca == 0 {
+            return Err(BlockError::Io);
+        }
+        let mut cur_block = start_block;
+        for chunk in buf.chunks_mut(MAX_MULTI_BLOCKS * BLOCK_SIZE) {
+            let blocks = (chunk.len() / BLOCK_SIZE) as u64;
+            let arg = self.address_range(cur_block, blocks)?;
+            self.stats.read_submissions += 1;
+            if self.transfer(arg, Transfer::Read(chunk)).is_err() {
+                self.stats.failures += 1;
+                self.abort_and_reset_fifo();
+                return Err(BlockError::Io);
+            }
+            self.stats.read_bytes += chunk.len() as u64;
+            cur_block += blocks;
+        }
+        Ok(())
     }
     fn submit(&mut self, b: u64, data: Transfer<'_>) -> core::result::Result<(), BlockError> {
         let (len, write) = match &data {
@@ -426,6 +521,9 @@ impl<I: MshcIo> BlockDevice for DwMshc<I> {
     }
     fn read_block(&mut self, b: u64, v: &mut [u8]) -> core::result::Result<(), BlockError> {
         self.submit(b, Transfer::Read(v))
+    }
+    fn read_blocks(&mut self, b: u64, v: &mut [u8]) -> core::result::Result<(), BlockError> {
+        self.submit_multi_read(b, v)
     }
     fn write_block(&mut self, b: u64, v: &[u8]) -> core::result::Result<(), BlockError> {
         self.submit(b, Transfer::Write(v))
@@ -546,7 +644,21 @@ mod tests {
             ciu_clock_hz: Some(100_000_000),
             ..SLOT
         };
-        assert_eq!((divider(r, true), divider(r, false)), (125, 4));
+        assert_eq!((divider(r, true), divider(r, false)), (125, 2));
+        let r_capped = SdioResource {
+            ciu_clock_hz: Some(100_000_000),
+            max_bus_hz: Some(12_500_000),
+            ..SLOT
+        };
+        assert_eq!(
+            (divider(r_capped, true), divider(r_capped, false)),
+            (125, 4)
+        );
+        let r_50m = SdioResource {
+            ciu_clock_hz: Some(50_000_000),
+            ..SLOT
+        };
+        assert_eq!((divider(r_50m, true), divider(r_50m, false)), (63, 1));
     }
     #[derive(Default)]
     struct Fake {
@@ -562,6 +674,7 @@ mod tests {
         busy: bool,
         empty: bool,
         cmd: u32,
+        bytcnt: usize,
         offset: usize,
         fail: u32,
         resets: usize,
@@ -593,7 +706,9 @@ mod tests {
                 },
                 0x3c => 1 << 30,
                 STATUS if self.busy => BUSY,
-                STATUS if self.cmd == 17 => (((512 - self.offset) / self.width) as u32) << 17,
+                STATUS if matches!(self.cmd, 17 | 18) => {
+                    ((((self.bytcnt - self.offset) / self.width).min(256)) as u32) << 17
+                }
                 _ => 0,
             }
         }
@@ -613,6 +728,7 @@ mod tests {
                     assert_eq!(v, !0);
                     self.dma_cleared = true;
                 }
+                BYTCNT => self.bytcnt = v as usize,
                 FIFOTH => assert_eq!(v, (2 << 28) | (127 << 16) | 128),
                 INTMASK => {
                     assert_eq!(v, 0);
@@ -638,12 +754,17 @@ mod tests {
                             DONE | (1 << 6) // R3 无 CRC
                         }
                         13 => DONE | self.fail,
-                        17 | 24 => {
+                        17 | 18 | 24 => {
+                            if self.cmd == 18 {
+                                assert_ne!(v & SEND_AUTO_STOP, 0);
+                            }
                             self.offset = 0;
                             DONE | if self.fail != 0 {
                                 self.fail
                             } else if self.cmd == 17 {
                                 OVER
+                            } else if self.cmd == 18 && self.bytcnt <= 256 * self.width {
+                                OVER | ACD
                             } else {
                                 0
                             }
@@ -659,6 +780,12 @@ mod tests {
             assert_eq!(w, self.width);
             let value = u64::from_le_bytes(core::array::from_fn(|i| (self.offset + i) as u8));
             self.offset += w;
+            if self.cmd == 18
+                && self.fail == 0
+                && self.bytcnt.saturating_sub(self.offset) <= 256 * self.width
+            {
+                self.irq |= OVER | ACD;
+            }
             value
         }
         fn push(&mut self, r: usize, w: usize, v: u64) {
@@ -743,11 +870,17 @@ mod tests {
             assert_eq!(buf, core::array::from_fn(|i| i as u8));
             sd.write_block(4, &buf).unwrap();
             sd.flush().unwrap();
+            let mut multi = [0u8; 2048];
+            sd.read_blocks(10, &mut multi).unwrap();
+            assert_eq!(multi, core::array::from_fn(|i| i as u8));
+            sd.write_blocks(10, &multi).unwrap();
             sd.io.fail = 1 << 7;
             assert_eq!(sd.read_block(0, &mut buf), Err(BlockError::Io));
+            assert_eq!(sd.read_blocks(10, &mut multi), Err(BlockError::Io));
             sd.io.fail = 1 << 4;
             assert_eq!(sd.write_block(0, &buf), Err(BlockError::Io));
-            assert_eq!(sd.io.resets, 3);
+            assert_eq!(sd.write_blocks(10, &multi), Err(BlockError::Io));
+            assert_eq!(sd.io.resets, 5);
             assert_eq!(sd.io.cmd, 12);
             sd.io.fail = 0;
             sd.io.busy = true;
@@ -758,12 +891,12 @@ mod tests {
             assert_eq!(
                 sd.controller_stats(),
                 Some(ControllerStats {
-                    read_submissions: 2,
-                    write_submissions: 2,
+                    read_submissions: 4,
+                    write_submissions: 7,
                     flush_submissions: 3,
-                    read_bytes: 512,
-                    write_bytes: 512,
-                    failures: 4,
+                    read_bytes: 2560,
+                    write_bytes: 2560,
+                    failures: 6,
                     ..ControllerStats::default()
                 })
             );

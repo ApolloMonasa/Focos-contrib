@@ -4,7 +4,7 @@ use crate::fs::{
     CgroupHierarchy, CgroupTaskBridge, FsError, MountNamespace, ProcTaskStatus, TtyConsole,
 };
 use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use rand_chacha::{
     ChaCha20Rng,
     rand_core::{RngCore, SeedableRng},
@@ -14,6 +14,7 @@ use spin::Mutex;
 static ENTROPY: Mutex<Option<ChaCha20Rng>> = Mutex::new(None);
 static WALL_CLOCK: Mutex<Option<(u64, u64, u64)>> = Mutex::new(None);
 static WALL_CLOCK_GEN: AtomicU64 = AtomicU64::new(0);
+static HAS_HARDWARE_RTC: AtomicBool = AtomicBool::new(false);
 static ACTIVE_TTY: Mutex<Option<Arc<TtyConsole>>> = Mutex::new(None);
 pub(super) const RUNNING: &str = "R (running)";
 pub(super) const SLEEPING: &str = "S (sleeping)";
@@ -637,13 +638,33 @@ pub fn tgid_exists(tgid: usize) -> bool {
 }
 
 pub fn init(seed: Option<[u8; 32]>, realtime: Option<(u64, u64)>, frequency: u64) {
-    CLOCK_FREQ.store(frequency.max(1), Ordering::Relaxed);
+    let freq = frequency.max(1);
+    CLOCK_FREQ.store(freq, Ordering::Relaxed);
     *ENTROPY.lock() = seed.map(ChaCha20Rng::from_seed);
+    HAS_HARDWARE_RTC.store(realtime.is_some(), Ordering::Relaxed);
+    let mut guard = WALL_CLOCK.lock();
     if let Some((epoch, ticks)) = realtime {
-        let mut guard = WALL_CLOCK.lock();
         if guard.is_none() {
-            *guard = Some((epoch, ticks, frequency));
+            *guard = Some((epoch, ticks, freq));
         }
+    } else if guard.is_none() {
+        // 无硬件 RTC 时按 POSIX 提供与 FsClock 同源的 CLOCK_REALTIME（初值 >= 1s）。
+        *guard = Some((1_000_000_000, crate::hal::read_time(), freq));
+    }
+}
+
+pub fn has_hardware_rtc() -> bool {
+    HAS_HARDWARE_RTC.load(Ordering::Relaxed)
+}
+
+/// 无硬件 RTC 时以挂载文件系统的已知最新时间戳推进墙钟下界，避免冷重启后 mtime 倒挂。
+pub fn advance_fallback_realtime_sec(min_sec: u64) {
+    if has_hardware_rtc() {
+        return;
+    }
+    let target_ns = min_sec.max(1).saturating_mul(1_000_000_000);
+    if realtime_ns().is_none_or(|cur| cur < target_ns) {
+        set_realtime_ns(target_ns);
     }
 }
 

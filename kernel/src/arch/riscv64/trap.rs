@@ -151,13 +151,19 @@ impl UserSignalAction {
 
 unsafe extern "C" {
     fn focos_trap_entry();
-    fn focos_enter_user(ctx: *mut UserContext, satp: usize) -> RawTrap;
+    fn focos_enter_user(ctx: *mut UserContext, satp: usize, flush_mode: usize) -> RawTrap;
 }
 
 const INTERRUPT: usize = 1 << (usize::BITS - 1);
 const TIMER_IRQ: usize = INTERRUPT | 5;
 const STIE: usize = 1 << 5;
 static SUPERVISOR_TICKS: AtomicUsize = AtomicUsize::new(0);
+static LAST_USER_SATP: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+pub fn invalidate_cached_user_satp() {
+    LAST_USER_SATP.store(0, Ordering::Relaxed);
+}
 
 pub enum UserEvent {
     Syscall {
@@ -189,9 +195,19 @@ pub unsafe fn install_traps() {
 ///
 /// # Safety
 /// satp 必须是存活的用户页表，内核槽位须保持有效，调用时 SIE 关闭。
-pub unsafe fn enter_user(ctx: &mut UserContext, satp: usize) -> UserEvent {
+pub unsafe fn enter_user(ctx: &mut UserContext, satp: usize, tlb_dirty: bool) -> UserEvent {
+    let asid = (satp >> 44) & 0xffff;
+    let mut flush_mode = if asid == 0 {
+        2
+    } else if tlb_dirty || LAST_USER_SATP.swap(satp, Ordering::Relaxed) != satp {
+        1
+    } else {
+        0
+    };
     let event = loop {
-        let event = unsafe { focos_enter_user(ctx, satp) };
+        let event = unsafe { focos_enter_user(ctx, satp, flush_mode) };
+        flush_mode = if asid == 0 { 2 } else { 0 };
+        crate::hal::console_poll_rx();
         if event.cause & INTERRUPT == 0 {
             break event;
         }
@@ -310,6 +326,7 @@ extern "C" fn focos_kernel_trap(cause: usize, address: usize, pc: usize) {
     }
     set_deadline(u64::MAX);
     SUPERVISOR_TICKS.fetch_add(1, Ordering::Relaxed);
+    crate::hal::console_poll_rx();
 }
 
 fn timer_pending() -> bool {

@@ -34,14 +34,14 @@ QEMU `virt` 由固件交接内核。VisionFive2 的 U-Boot `booti` 读取 64 字
 固件可能通过多种方式描述同一片保留内存。板级层先对就地 DTB、`memreserve` 和 `/reserved-memory` 所占区间取并集，再从 RAM 中扣除，避免将固件仍在使用的页交给分配器。为适配 32 位设备寻址，VisionFive2 用 `DMA32_RAM_LIMIT = 0x1_0000_0000` 裁剪可分配帧，取最大空闲段。Sv39 仍恒等映射 DTB 声明的全部 RAM。8 GiB 板的这份固件只描述了 4 GiB，分配器还需扣掉低端已占用空间和保留区。
 
 - [Uart16550](../kernel/src/drivers/uart16550.rs) 接管 `snps,dw-apb-uart@0x1000_0000`，按 `reg-shift=2`、`reg-io-width=4` 访问。屏蔽设备中断，轮询收发。`console_write_raw_bytes` 透传字节，关机等待发送器空闲位 `TEMT`，避免截断末行。
-- [DwMshc](../kernel/src/drivers/dw_mshc.rs) 驱动 `snps,dw-mshc@0x1602_0000`，用 CPU 轮询搬运 SDHC 数据（PIO）。关闭直接内存访问（DMA），`INTMASK=0`，`driver_buffer_bytes=0`。单块写 `CMD24` 后等 `DAT0` 释放。`flush` 检查 `DATA_BUSY` 和 `CMD13` 卡状态，向上返回失败。
+- [DwMshc](../kernel/src/drivers/dw_mshc.rs) 驱动 `snps,dw-mshc@0x1602_0000`，用 CPU 轮询搬运 SDHC 数据（PIO）。关闭直接内存访问（DMA），`INTMASK=0`，`driver_buffer_bytes=0`。支持 `CMD18`（`SEND_AUTO_STOP`，最多 128 扇区）连续多块读；单块写 `CMD24` 后等 `DAT0` 释放。`flush` 检查 `DATA_BUSY` 和 `CMD13` 卡状态，向上返回失败。
 - [分区探测](../kernel/src/block/sparse.rs) 用安全 Rust 解析 GPT/MBR。解析 GPT 时先校验主头和主表的 CRC32，并为备份表和备份头留出空间。若发现备份头签名，还会校验其 CRC32 与表项布局。随后对整表分区成对检查，出现越界或重叠就禁止写入。整盘和 `p1..p4` 永只读。只有显式指定 `focos.sd-rw-part=N` 且 `N >= 5` 才能放行专用分区。`protect_root_device` 保护 `root=/dev/*` 对应的裸设备、同区间别名和父子切片，防止绕过根文件系统直接写盘。
 
 ### 2.2 内存管理与物理页帧后端 TmpFs
 
-[32 MiB 静态堆](../kernel/src/mm/heap.rs)由 `buddy_system_allocator` 管理。物理页帧分配为 O(1)，RAM 用 Sv39 2 MiB 大页恒等映射。检查用户地址与权限后，受控拷贝路径用 `sstatus.SUM` 控制内核对用户页的访问。
+[32 MiB 静态堆](../kernel/src/mm/heap.rs)由 `buddy_system_allocator` 管理。物理页帧分配为 O(1)，内核 Sv39 映射置 `PTEFlags::G` 并用 2 MiB 大页恒等映射 RAM，用户地址空间启用硬件 `ASID` 与单页定向 TLB 刷新，页表维护 O(1) 常驻用户叶项计数。
 
-装载器按段流式读取 ELF 可执行文件。遇到 `DT_TEXTREL` 时，装载器在重定位阶段切换写和执行权限，保证页面不会同时可写可执行（W^X）。
+装载器按段解析 ELF 可执行文件：对齐整页按需登记到 `FileMappings` 并在命中干净文件页缓存时直接建立只读/CoW 页表项，首次缺页按 `64 KiB`（16 页）窗口簇预读并批量预填相邻 PTE；遇到 `DT_TEXTREL` 时在重定位阶段切换写和执行权限，保证页面不会同时可写可执行（W^X）。
 
 地址空间同时支持共享和私有文件映射。为降低创建子进程时的复制开销，`fork` 让父子进程先共享私有页，直到一方写入时才复制（CoW）。私有匿名 `mmap` 用 `BTreeMap<VirtPageNum, Page>` 稀疏索引已分配页，访问尚未驻留的地址时才通过缺页路径分配物理帧。用户栈按需扩展，私有匿名 `MAP_GROWSDOWN` 遵守 256 页 `stack_guard_gap` 保护间隔。
 
@@ -61,7 +61,7 @@ QEMU `virt` 由固件交接内核。VisionFive2 的 U-Boot `booti` 读取 64 字
 
 **通信与终端**　线程通过线程局部存储和 `futex` 同步，信号可按线程投递。System V IPC 提供消息、信号量与共享内存，POSIX `mqueue` 提供优先级消息。管道支持 `pipe2(O_DIRECT)` 包模式、`O_ASYNC` 通知和 `splice/tee/vmsplice`。`eventfd2`、`timerfd_*`、`signalfd4` 将事件、定时器、信号接入文件描述符，`epoll_*` 等待就绪，`InotifyHub` 分发文件变化。
 
-串口输入可能在用户程序计算期间连续到达。架构无关的 `TtyConsole` 用 4 KiB 缓冲处理串口行输入。调度器每轮排空 UART 硬件队列，`ioctl` 控制 `termios`、窗口尺寸 `winsize` 与前台进程组 `pgrp`。
+串口输入可能在用户程序计算或同步磁盘传输期间连续到达。`hal` 提供 4 KiB 关中断串口接收软缓冲，在每次陷入与 `DwMshc` 轮询等待中排空 UART 16 B 硬件队列；架构无关的 `TtyConsole` 处理行规程，PID 1 默认注入 `TERM=vt100`，无硬件 RTC 平台在挂载 Ext4 根卷后基于超级块与工作目录文件时间戳自动校准 `CLOCK_REALTIME` 回退纪元，消除 `make` 时间超前告警。`ioctl` 控制 `termios`、窗口尺寸 `winsize` 与前台进程组 `pgrp`。
 
 网络通信的隔离单位是网络命名空间。`smoltcp 0.14.0` 在各网络空间提供 IPv4/IPv6 TCP/UDP 回环。同端口 UDP 按源、目的地址与端口四元组匹配，`SO_REUSEPORT` 以流哈希分流。
 
@@ -69,7 +69,7 @@ QEMU `virt` 由固件交接内核。VisionFive2 的 U-Boot `booti` 读取 64 字
 
 同一份磁盘数据可以出现在不同任务的目录树中。为了让挂载与卸载只改变相应的视图，`SharedVfsCore` 持有共享后端，`MountNamespace` 保存每个挂载视图。原生 `ProcFs`、`SysFs`、`DevFs` 分别暴露进程、块统计和设备。`/dev/loop0..7` 用文件模拟块设备，`LO_FLAGS_AUTOCLEAR` 先标记待解绑，再随引用释放完成解绑。
 
-`rsext4` 提供可读写 Ext4，承载原版比赛和 Alpine 工具镜像。自研 [Fat32Fs](../kernel/src/fs/fat32.rs) 严格检查引导扇区参数块（BPB），支持长短文件名、跨簇读写、簇链分配回收与同步落盘；并可按需开启按 inode 游程编码的连续簇区间缓存（Extent Cache，修改/截断/删除/卸载及冷重置时自动失效），消除大文件的重复 FAT 链遍历。
+`rsext4` 提供可读写 Ext4，承载原版比赛和 Alpine 工具镜像，外层 `Ext4Fs` 维护写时自动失效的目录项缓存（`dcache`）、Inode 元数据缓存（`icache`）与 8 路 `32 KiB` 顺序预读窗口，并通过 `read_blocks`/`write_blocks` 聚合多扇区 I/O。自研 [Fat32Fs](../kernel/src/fs/fat32.rs) 严格检查引导扇区参数块（BPB），支持长短文件名、跨簇读写、簇链分配回收与同步落盘；并可按需开启按 inode 游程编码的连续簇区间缓存（Extent Cache，修改/截断/删除/卸载及冷重置时自动失效），消除大文件的重复 FAT 链遍历。
 
 [BlockCache](../kernel/src/block/cache.rs) 在驱动上方按 512 B 扇区工作。缓存初始化时预分配槽位（`SlotMeta` 固定 24 B），通过链式哈希查找扇区，并用侵入式双向索引维护试用段（Probation）与保护段（Protected，上限 `3/4`），支持默认 `lru`、带 1,024 项幽灵环的 `2q` 及配合 `fadvise64(POSIX_FADV_NOREUSE)` 只读提示的 `slru` 三种策略。容量为零走 B0 直通，固定容量走写穿缓存。读成功才替换淘汰槽，写穿先提交下层，失败则失效旧槽并传播错误。`focos.bcache=<N>` 指定初值。`/sys/block/<dev>/{stats,cache_blocks,reset,cache_policy,fat_extents}` 提供控制器统计、在线调容、冷重置、替换策略切换与 FAT32 Extent 开关，并将幽灵环和 Extent 字节一并计入 `total_software_budget_bytes`。
 
@@ -77,7 +77,7 @@ QEMU `virt` 由固件交接内核。VisionFive2 的 U-Boot `booti` 读取 64 字
 
 ### 3.1 自动化回归与参考 Linux 差分
 
-[Makefile](../Makefile) 的 `make check` 运行 rustfmt、Clippy（`-D warnings`）、135 项宿主 Rust 单测和 103 项 Python 单测。QEMU 验证 128M/1G 启动、VirtIO 落盘，`process_smoke.py` 在 Ext4 卸载后调用 `e2fsck -fn` 和 `debugfs`。另跑 `make vf2-smoke`，用双核 QEMU 检查 VisionFive2 构建的启动仲裁、抢占、串口和临时 FAT32 盘跨实例读回。两条命令均通过。
+[Makefile](../Makefile) 的 `make check` 运行 rustfmt、Clippy（`-D warnings`）、137 项宿主 Rust 单测和 103 项 Python 单测。QEMU 验证 128M/1G 启动、VirtIO 落盘，`process_smoke.py` 在 Ext4 卸载后调用 `e2fsck -fn` 和 `debugfs`。另跑 `make vf2-smoke`，用双核 QEMU 检查 VisionFive2 构建的启动仲裁、抢占、串口和临时 FAT32 盘跨实例读回。两条命令均通过。
 
 默认回归只在 FocOS 上执行契约程序。为核对相同输入在参考系统中的行为，历史差分运行时另给各脚本传入 `--linux-kernel`，每组将同一个静态 ELF 分别交给 FocOS 和 RISC-V Linux `6.18.63-0-lts`。参考 Image SHA-256 为 `7745b858c72bbd6e1b368e6057f5ec166319da6319ccf2cd0f40e8b609b6e638`。对两端输出逐项比较后，五组 **251/251，零差异**。本次文档整理未重跑参考 Linux。
 
