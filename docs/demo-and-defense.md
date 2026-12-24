@@ -27,7 +27,7 @@
 
 按[真板指南](visionfive2.md)准备已备份的专用卡。确认 U-Boot 的 `mmc 1:3` 有 `focos-vf2.bin`，p5 为包含根目录至少 4 MiB `/corpus.bin` 的实验 FAT32 卷（`visionfive2.md` 中的 256 MiB 空白 FAT32 卷仅供 `sdcheck` 验证；C 段 `fatbench` 默认只读打开 `/corpus.bin` 并校验长度不少于 4,194,304 B，若要复现归档成绩与 `16 → 17` 块阈值应按[缓存实验复现步骤](benchmarks.md#复现实测与导入)刷入同一份 264 MiB 基准镜像 `0af0f2a6...`），p6 为 Alpine Ext4 工具卷。如果实际分区或测试文件与记录不符，停止写入并切换到 QEMU 应急流程。
 
-按[工具记录](evidence/TOOLS-001-20261220.txt)预置 `/root/good` 和 `/root/proj` 的两份 C 源码与 `Makefile`。由于无 RTC 初值的真板使用硬件单调计时器作为文件时间，彻底断电重上电后计时从零重算，预置源码若保留上次运行较晚的 `mtime` 会导致新编出的 `a.o` 时间戳早于 `a.c`，进而使第二次 `make` 误重编 `a.c`。因此必须在**本次启动后的 shell 中**先重置 `b.c` 内容并用 `touch Makefile a.c b.c` 加上 `sleep 2` 将输入文件时间戳归一化到当前启动时基，再开始首轮全量构建。
+按[工具记录](evidence/TOOLS-001-20261220.txt)预置 `/root/good` 和 `/root/proj` 的两份 C 源码与 `Makefile`。无硬件 RTC 的真板在挂载 Ext4 根卷后会自动读取超级块与 `/`/`/root` 近期文件 `mtime` 校准回退墙钟纪元，消除 `make` 时间戳超前告警；为保证现场演示与历史归档步骤完全一致，仍可在启动后的 shell 中重置 `b.c` 内容并用 `touch Makefile a.c b.c` 加上 `sleep 2` 明确起始状态后再开始首轮构建。
 
 断电或插拔卡时同时断开 Type-C 和 USB-TTL，放电 3–5 秒，防止串口反灌。UART0 接 GND 到脚 6、RXD 到脚 8、TXD 到脚 10，VCC 不接。终端设 115200 8N1，逐行输入，等提示符再发下一行。每次上电打断 U-Boot 自动启动，确认 `fatload` 成功后再执行 `booti`。
 
@@ -53,7 +53,7 @@ setenv bootargs "focos.sd-rw-part=6 root=/dev/mmcblk0p6 init=/bin/sh cwd=/root"
 booti 0x60000000 - ${fdtcontroladdr}
 ```
 
-在 shell 执行下列命令，先清理旧产物并将 `Makefile`、`a.c`、`b.c` 的修改时间统一刷新到本次冷启动的单调时基，`sleep 2` 跨过 Ext4 整秒粒度后再开始首轮构建。全量构建约 80 秒，等待时展示 GCC 语法错误反例和工具盘哈希。
+在 shell 执行下列命令，先清理旧产物并将 `Makefile`、`a.c`、`b.c` 的修改时间统一刷新到当前时基，`sleep 2` 跨过 Ext4 整秒粒度后再开始首轮构建（内核已默认注入 `TERM=vt100`，并启用 ELF 按需缺页、`64 KiB` 簇预读、跨进程干净文件页缓存与 `CMD18` 多块读加速）。
 
 ```sh
 export TERM=vt100

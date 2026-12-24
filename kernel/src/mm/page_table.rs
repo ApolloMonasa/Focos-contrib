@@ -70,6 +70,17 @@ pub struct PageTable {
     root_ppn: PhysPageNum,
     #[allow(dead_code)]
     frames: Vec<FrameTracker>,
+    #[allow(dead_code)]
+    user_leaves: usize,
+    #[allow(dead_code)]
+    tlb_dirty: bool,
+}
+
+#[cfg(target_arch = "riscv64")]
+impl Drop for PageTable {
+    fn drop(&mut self) {
+        crate::arch::riscv64::trap::invalidate_cached_user_satp();
+    }
 }
 
 impl PageTable {
@@ -80,7 +91,25 @@ impl PageTable {
         Some(Self {
             root_ppn,
             frames: vec![root],
+            user_leaves: 0,
+            tlb_dirty: true,
         })
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub const fn user_leaf_count(&self) -> usize {
+        self.user_leaves
+    }
+
+    /// 返回用户态 `satp`（若硬件支持 ASID 则置 `ASID = 1`）并消费本页表自上次刷新以来的 TLB 脏标记。
+    #[cfg(target_arch = "riscv64")]
+    #[inline]
+    pub fn prepare_user_satp(&mut self) -> (usize, bool) {
+        let asid = usize::from(super::has_user_asid());
+        let satp = (8usize << 60) | (asid << 44) | self.root_ppn.0;
+        let dirty = core::mem::replace(&mut self.tlb_dirty, false);
+        (satp, dirty)
     }
 
     /// 创建用户页表：共享内核根页表中 `[2..512)` 槽位（DRAM 恒等区与高地址 MMIO），
@@ -186,6 +215,7 @@ impl PageTable {
                 .position(|f| f.ppn == child)
                 .expect("owned user page table");
             self.frames.swap_remove(pos);
+            self.tlb_dirty = true;
         }
     }
 
@@ -195,7 +225,13 @@ impl PageTable {
         let Some(pte) = self.find_pte_create(vpn, 0) else {
             return false;
         };
+        let was_leaf = pte.is_leaf();
         *pte = PageTableEntry::new(ppn, flags | PTEFlags::V | PTEFlags::A | PTEFlags::D);
+        if was_leaf {
+            crate::hal::flush_tlb_addr(vpn.start_addr().0);
+        } else if vpn.start_addr().0 < super::address::USER_END {
+            self.user_leaves += 1;
+        }
         true
     }
 
@@ -232,7 +268,14 @@ impl PageTable {
                 return false;
             }
             if depth == 2 {
+                let was_leaf = pte.is_leaf();
                 *pte = PageTableEntry::empty();
+                if was_leaf {
+                    crate::hal::flush_tlb_addr(vpn.start_addr().0);
+                    if vpn.start_addr().0 < super::address::USER_END {
+                        self.user_leaves = self.user_leaves.saturating_sub(1);
+                    }
+                }
                 return true;
             }
             if pte.is_leaf() {

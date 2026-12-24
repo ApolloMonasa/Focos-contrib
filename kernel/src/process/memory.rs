@@ -6,7 +6,7 @@ use super::abi::{
 use super::{
     elf::Headers,
     error::*,
-    filemap::{FileMappings, FilePage},
+    filemap::{FileMappings, FilePageRef},
     files::Executable,
 };
 use crate::fs::{FsError, NodeKind, OpenFileDescription, OpenFlags};
@@ -87,11 +87,11 @@ enum PageFrame {
     Private(RefCell<Rc<FrameTracker>>),
     SharedAnon(Rc<FrameTracker>, u64),
     Shared {
-        page: Rc<FilePage>,
+        page: FilePageRef,
         may_write: bool,
     },
     FilePrivate {
-        page: Rc<FilePage>,
+        page: FilePageRef,
         copy: RefCell<Option<Rc<FrameTracker>>>,
     },
 }
@@ -101,15 +101,36 @@ impl PageFrame {
             mm::alloc_frame().ok_or(ENOMEM)?,
         ))))
     }
-    fn ppn(&self) -> PhysPageNum {
+    fn loaded_ppn(&self) -> Option<PhysPageNum> {
         match self {
-            Self::Private(f) => f.borrow().ppn,
-            Self::SharedAnon(f, _) => f.ppn,
-            Self::Shared { page, .. } => page.frame.ppn,
+            Self::Private(f) => Some(f.borrow().ppn),
+            Self::SharedAnon(f, _) => Some(f.ppn),
+            Self::Shared { page, .. } => page.loaded_ppn(),
+            Self::FilePrivate { page, copy } => copy
+                .borrow()
+                .as_ref()
+                .map_or_else(|| page.loaded_ppn(), |f| Some(f.ppn)),
+        }
+    }
+    fn is_loaded(&self) -> bool {
+        self.loaded_ppn().is_some()
+    }
+    fn ensure_loaded(&self) -> Result<PhysPageNum> {
+        match self {
+            Self::Private(f) => Ok(f.borrow().ppn),
+            Self::SharedAnon(f, _) => Ok(f.ppn),
+            Self::Shared { page, .. } => page.ensure_loaded(),
             Self::FilePrivate { page, copy } => {
-                copy.borrow().as_ref().map_or(page.frame.ppn, |f| f.ppn)
+                if let Some(f) = copy.borrow().as_ref() {
+                    Ok(f.ppn)
+                } else {
+                    page.ensure_loaded()
+                }
             }
         }
+    }
+    fn ppn(&self) -> PhysPageNum {
+        self.loaded_ppn().expect("page frame must be loaded")
     }
     fn present(&self) -> bool {
         match self {
@@ -138,11 +159,12 @@ impl PageFrame {
         if !self.needs_copy() {
             return Ok(());
         }
+        let src_ppn = self.ensure_loaded()?;
         let dst = Rc::new(mm::alloc_frame().ok_or(ENOMEM)?);
         // SAFETY: 单 hart 已退出用户态。新帧尚未发布，与源帧互不重叠。
         unsafe {
             core::ptr::copy_nonoverlapping(
-                self.ppn().start_addr().0 as *const u8,
+                src_ppn.start_addr().0 as *const u8,
                 dst.ppn.start_addr().0 as *mut u8,
                 PAGE_SIZE,
             );
@@ -513,6 +535,7 @@ impl Memory {
             let entry = if let Ok(vpn_usize) = usize::try_from(vpn)
                 && let Some(p) = pages.get(&VirtPageNum(vpn_usize))
                 && p.frame.present()
+                && let Some(ppn) = p.frame.loaded_ppn()
             {
                 let mut val = PM_PRESENT;
                 let is_file = match &p.frame {
@@ -524,7 +547,7 @@ impl Memory {
                     val |= PM_FILE;
                 }
                 if show_pfn {
-                    val |= (p.frame.ppn().0 as u64) & PM_PFN_MASK;
+                    val |= (ppn.0 as u64) & PM_PFN_MASK;
                 }
                 val
             } else {
@@ -619,12 +642,12 @@ impl Memory {
         self.range_accounting(range).2
     }
 
-    pub fn token(&self) -> usize {
-        self.table.borrow().token()
+    pub fn prepare_enter_user(&mut self) -> (usize, bool) {
+        self.table.get_mut().prepare_user_satp()
     }
 
     pub fn resident_kib(&self) -> u64 {
-        (self.pages.borrow().len() * (PAGE_SIZE / 1024)) as u64
+        (self.table.borrow().user_leaf_count() * (PAGE_SIZE / 1024)) as u64
     }
 
     fn has_page(&self, vpn: VirtPageNum) -> bool {
@@ -912,16 +935,18 @@ impl Memory {
             return Err(EINVAL);
         }
         ensure_heap_budget(1)?;
-        let pte_flags = if flags.is_empty() { Flags::R } else { flags };
-        if !self
-            .table
-            .get_mut()
-            .map(vpn, frame.ppn(), frame.pte_flags(pte_flags) | Flags::U)
-        {
-            return Err(ENOMEM);
-        }
-        if flags.is_empty() || !frame.present() {
-            assert!(self.table.get_mut().unmap(vpn));
+        if let Some(ppn) = frame.loaded_ppn() {
+            let pte_flags = if flags.is_empty() { Flags::R } else { flags };
+            if !self
+                .table
+                .get_mut()
+                .map(vpn, ppn, frame.pte_flags(pte_flags) | Flags::U)
+            {
+                return Err(ENOMEM);
+            }
+            if flags.is_empty() || !frame.present() {
+                assert!(self.table.get_mut().unmap(vpn));
+            }
         }
         self.pages.get_mut().insert(
             vpn,
@@ -981,10 +1006,15 @@ impl Memory {
             child_page.text_reloc = p.text_reloc;
             child_page.relocation_pending = p.relocation_pending;
             child_page.is_stack = p.is_stack;
-            if p.flags.contains(Flags::W) && p.frame.present() && p.frame.needs_copy() {
+            if p.flags.contains(Flags::W)
+                && p.frame.present()
+                && let Some(ppn) = p.frame.loaded_ppn()
+                && p.frame.needs_copy()
+                && self.table.borrow().translate_va(vpn.start_addr()).is_some()
+            {
                 assert!(self.table.borrow_mut().map(
                     vpn,
-                    p.frame.ppn(),
+                    ppn,
                     p.frame.pte_flags(p.flags) | Flags::U
                 ));
             }
@@ -1026,13 +1056,29 @@ impl Memory {
                 .ok_or(ENOEXEC)
         };
         let mut base = bias(MMAP_END)?;
-        for (&vpn, _) in self.pages.borrow().iter().rev() {
-            let at = vpn.start_addr().0;
-            if at + PAGE_SIZE <= base + low {
-                break;
+        loop {
+            let mut moved = false;
+            for (&vpn, _) in self.pages.borrow().iter().rev() {
+                let at = vpn.start_addr().0;
+                if at + PAGE_SIZE <= base + low {
+                    break;
+                }
+                if at < base + high {
+                    base = bias(at)?;
+                    moved = true;
+                }
             }
-            if at < base + high {
-                base = bias(at)?;
+            for area in self.lazy_anon.borrow().iter().rev() {
+                if area.range.end <= base + low {
+                    break;
+                }
+                if area.range.start < base + high {
+                    base = bias(area.range.start)?;
+                    moved = true;
+                }
+            }
+            if !moved {
+                break;
             }
         }
         if base + low < USER_MIN {
@@ -1055,8 +1101,14 @@ impl Memory {
         let space = self;
         let mut image_end = 0;
         let mut interpreter = None;
-        // 同一 ELF 的段可以共享一页，解释器不能覆盖主程序已发布的页。
+        // 同一 ELF 的段可以共享一页，解释器不能覆盖主程序已发布的页或懒匿名 BSS。
         let occupied: Vec<_> = space.pages.borrow().keys().copied().collect();
+        let occupied_anon: Vec<_> = space
+            .lazy_anon
+            .borrow()
+            .iter()
+            .map(|a| a.range.clone())
+            .collect();
         let mut phdr = 0;
         let mut has_entry = false;
         for segment in headers.iter() {
@@ -1121,9 +1173,18 @@ impl Memory {
             if elf.ehdr.e_phoff >= segment.p_offset && ph_end <= file_end {
                 phdr = begin + (elf.ehdr.e_phoff - segment.p_offset) as usize;
             }
+            let file_pages = (begin + file_size)
+                .div_ceil(PAGE_SIZE)
+                .saturating_sub(begin / PAGE_SIZE);
+            ensure_heap_budget(file_pages)?;
             for n in begin / PAGE_SIZE..end.div_ceil(PAGE_SIZE) {
                 let vpn = VirtPageNum(n);
-                if occupied.binary_search(&vpn).is_ok() {
+                let addr = n * PAGE_SIZE;
+                if occupied.binary_search(&vpn).is_ok()
+                    || occupied_anon
+                        .iter()
+                        .any(|r| r.start <= addr && addr < r.end)
+                {
                     return Err(ENOEXEC);
                 }
                 let mut flags = elf_page_flags(&elf, (n * PAGE_SIZE - base) as u64, flags)?;
@@ -1139,7 +1200,71 @@ impl Memory {
                 if staged {
                     flags = Flags::R | Flags::W;
                 }
+                let lo = begin.max(addr);
+                let hi = end.min(addr + PAGE_SIZE);
+                let data_end = (begin + file_size).clamp(lo, hi);
+                let exclusive_slot =
+                    !space.pages.get_mut().contains_key(&vpn) && space.anon_flags(vpn).is_none();
+                if !staged && !text_relocations && exclusive_slot && lo == addr {
+                    if data_end == addr && hi == addr + PAGE_SIZE {
+                        space
+                            .lazy_anon
+                            .get_mut()
+                            .try_reserve(1)
+                            .map_err(|_| ENOMEM)?;
+                        space.insert_anon_area_reserved(AnonArea {
+                            range: addr..addr + PAGE_SIZE,
+                            flags,
+                            locked: false,
+                            is_stack: false,
+                        });
+                        continue;
+                    }
+                    if data_end == addr + PAGE_SIZE {
+                        let file_off = segment.p_offset + (addr - begin) as u64;
+                        debug_assert!(file_off.is_multiple_of(PAGE_SIZE as u64));
+                        let fp = file.acquire_lazy_page(file_off)?;
+                        let frame = PageFrame::FilePrivate {
+                            page: fp,
+                            copy: RefCell::default(),
+                        };
+                        if !flags.is_empty()
+                            && frame.present()
+                            && let Some(ppn) = frame.loaded_ppn()
+                            && !space.table.get_mut().map(
+                                vpn,
+                                ppn,
+                                frame.pte_flags(flags) | Flags::U,
+                            )
+                        {
+                            space.table.get_mut().prune_user_path(vpn);
+                            return Err(ENOMEM);
+                        }
+                        space.pages.get_mut().insert(
+                            vpn,
+                            Page {
+                                frame,
+                                flags,
+                                text_reloc: false,
+                                relocation_pending: false,
+                                locked: false,
+                                is_stack: false,
+                            },
+                        );
+                        continue;
+                    }
+                }
+                if space.anon_flags(vpn).is_some() {
+                    space
+                        .lazy_anon
+                        .get_mut()
+                        .try_reserve(1)
+                        .map_err(|_| ENOMEM)?;
+                    space.remove_anon_range_reserved(addr..addr + PAGE_SIZE);
+                }
                 if let Some(p) = space.pages.get_mut().get_mut(&vpn) {
+                    let _ = p.frame.ensure_loaded()?;
+                    p.frame.make_private()?;
                     p.flags = flags;
                     if !space
                         .table
@@ -1154,10 +1279,6 @@ impl Memory {
                 let page = space.pages.get_mut().get_mut(&vpn).ok_or(ENOEXEC)?;
                 page.relocation_pending = staged;
                 page.text_reloc |= text_relocations && segment.p_flags & abi::PF_X != 0;
-                let addr = n * PAGE_SIZE;
-                let lo = begin.max(addr);
-                let hi = end.min(addr + PAGE_SIZE);
-                let data_end = (begin + file_size).clamp(lo, hi);
                 // SAFETY: 当前正在构造未发布的独占页，填充文件数据及段尾 BSS。
                 let dest = unsafe { page.frame.ppn().as_bytes_mut() };
                 if lo < data_end {
@@ -1647,6 +1768,71 @@ impl Memory {
         true
     }
 
+    fn materialize_file_page(
+        &self,
+        vpn: VirtPageNum,
+        required: Flags,
+        write_access: bool,
+    ) -> Result<bool> {
+        let pages = self.pages.borrow();
+        let Some(p) = pages.get(&vpn) else {
+            return Ok(false);
+        };
+        if p.flags.is_empty()
+            || (!required.is_empty() && !p.flags.contains(required))
+            || !p.frame.present()
+        {
+            return Ok(false);
+        }
+        if let Some((_, pte_flags)) = self.table.borrow().translate_va(vpn.start_addr())
+            && p.frame.is_loaded()
+            && (!write_access || pte_flags.contains(Flags::W))
+        {
+            return Ok(true);
+        }
+        let _ = p.frame.ensure_loaded()?;
+        if write_access && p.frame.needs_copy() {
+            p.frame.make_private()?;
+        }
+        let ppn = p.frame.ppn();
+        let map_flags = p.frame.pte_flags(p.flags) | Flags::U;
+        if !self.table.borrow_mut().map(vpn, ppn, map_flags) {
+            self.table.borrow_mut().prune_user_path(vpn);
+            return Err(ENOMEM);
+        }
+        let mut any_exec = p.flags.contains(Flags::X);
+        if matches!(
+            p.frame,
+            PageFrame::FilePrivate { .. } | PageFrame::Shared { .. }
+        ) {
+            let win_lo = VirtPageNum((vpn.0 & !15).max(USER_MIN / PAGE_SIZE));
+            let win_hi = VirtPageNum(((vpn.0 & !15) + 16).min(USER_END / PAGE_SIZE));
+            let mut table = self.table.borrow_mut();
+            for (&n_vpn, np) in pages.range(win_lo..win_hi) {
+                if n_vpn == vpn || np.flags.is_empty() || !np.frame.present() {
+                    continue;
+                }
+                let Some(n_ppn) = np.frame.loaded_ppn() else {
+                    continue;
+                };
+                if table.translate_va(n_vpn.start_addr()).is_some() {
+                    continue;
+                }
+                let n_flags = np.frame.pte_flags(np.flags) | Flags::U;
+                if !table.map(n_vpn, n_ppn, n_flags) {
+                    table.prune_user_path(n_vpn);
+                    break;
+                }
+                any_exec |= np.flags.contains(Flags::X);
+            }
+        }
+        drop(pages);
+        if any_exec {
+            crate::hal::sync_instruction_cache();
+        }
+        Ok(true)
+    }
+
     pub fn check(&self, addr: usize, len: usize, writable: bool) -> Result<()> {
         if len == 0 {
             return Ok(());
@@ -1658,19 +1844,28 @@ impl Memory {
         let flags = if writable { Flags::W } else { Flags::R };
         let limit = self.stack_limit.get()[0];
         let pages = addr / PAGE_SIZE..end.div_ceil(PAGE_SIZE);
-        // 第一阶段：只读预检整段区间，确认所有页均合法后才按需补懒匿名页/栈页，避免跨界非法区间产生副作用。
+        // 第一阶段：只读预检整段区间，确认所有页均合法后才按需补懒文件页/懒匿名页/栈页，避免跨界非法区间产生副作用。
+        let mut need_file = false;
         let mut need_anon = false;
         let mut need_stack_growth = false;
         for n in pages.clone() {
             let vpn = VirtPageNum(n);
             let hit = {
                 let map = self.pages.borrow();
-                map.get(&vpn)
-                    .map(|p| p.flags.contains(flags) && p.frame.present())
+                map.get(&vpn).map(|p| {
+                    let ok = p.flags.contains(flags) && p.frame.present();
+                    let unmapped = !p.frame.is_loaded()
+                        || self.table.borrow().translate_va(vpn.start_addr()).is_none();
+                    (ok, unmapped)
+                })
             };
             match hit {
-                Some(true) => {}
-                Some(false) => return Err(EFAULT),
+                Some((true, unmapped)) => {
+                    if unmapped {
+                        need_file = true;
+                    }
+                }
+                Some((false, _)) => return Err(EFAULT),
                 None if self.anon_flags(vpn).is_some() => {
                     let Some(af) = self.anon_flags(vpn) else {
                         return Err(EFAULT);
@@ -1687,6 +1882,14 @@ impl Memory {
                     need_stack_growth = true;
                 }
                 None => return Err(EFAULT),
+            }
+        }
+        if need_file {
+            for n in pages.clone() {
+                let vpn = VirtPageNum(n);
+                if self.has_page(vpn) && !self.materialize_file_page(vpn, flags, writable)? {
+                    return Err(EFAULT);
+                }
             }
         }
         if need_stack_growth {
@@ -1755,6 +1958,8 @@ impl Memory {
             let vpn = VirtPageNum(n);
             if self.anon_flags(vpn).is_some_and(|f| !f.is_empty()) {
                 let _ = self.materialize_anon_page(vpn, Flags::empty())?;
+            } else if self.has_page(vpn) {
+                let _ = self.materialize_file_page(vpn, Flags::empty(), false)?;
             }
         }
         Ok(())
@@ -1783,7 +1988,9 @@ impl Memory {
         let first = addr / PAGE_SIZE;
         for i in 0..count {
             let vpn = VirtPageNum(first + i);
-            let resident = pages.get(&vpn).is_some_and(|p| p.frame.present());
+            let resident = pages
+                .get(&vpn)
+                .is_some_and(|p| p.frame.present() && p.frame.is_loaded());
             out.push(u8::from(resident));
         }
         drop(pages);
@@ -1875,6 +2082,27 @@ impl Memory {
             && self
                 .resolve_write(VirtAddr(address).floor())
                 .unwrap_or(false)
+    }
+
+    pub fn file_fault(&self, address: usize, instruction: bool, load: bool, store: bool) -> bool {
+        if address >= USER_END {
+            return false;
+        }
+        let required = if instruction {
+            Flags::X
+        } else if store {
+            Flags::W
+        } else if load {
+            Flags::R
+        } else {
+            return false;
+        };
+        let vpn = VirtAddr(address).floor();
+        if self.table.borrow().translate_va(vpn.start_addr()).is_some() {
+            return false;
+        }
+        self.materialize_file_page(vpn, required, store)
+            .unwrap_or(false)
     }
 
     pub fn anon_fault(&self, address: usize, instruction: bool, load: bool, store: bool) -> bool {
@@ -1997,7 +2225,14 @@ impl Memory {
             return;
         }
         let _ = self.take_cgroup_charged_in(range.clone());
-        self.cgroup_charged.borrow_mut().push(range);
+        let mut charged = self.cgroup_charged.borrow_mut();
+        if let Some(last) = charged.last_mut()
+            && last.end == range.start
+        {
+            last.end = range.end;
+            return;
+        }
+        charged.push(range);
     }
 
     pub fn take_cgroup_charged_in(&self, range: Range<usize>) -> usize {
@@ -2006,23 +2241,30 @@ impl Memory {
             return 0;
         }
         let mut removed = 0usize;
-        let mut next = Vec::with_capacity(charged.len());
-        for r in charged.drain(..) {
+        let mut split_tails: Vec<Range<usize>> = Vec::new();
+        charged.retain_mut(|r| {
             let ov_start = r.start.max(range.start);
             let ov_end = r.end.min(range.end);
             if ov_start >= ov_end {
-                next.push(r);
-            } else {
-                removed = removed.saturating_add(ov_end - ov_start);
-                if r.start < ov_start {
-                    next.push(r.start..ov_start);
-                }
-                if ov_end < r.end {
-                    next.push(ov_end..r.end);
-                }
+                return true;
             }
-        }
-        *charged = next;
+            removed = removed.saturating_add(ov_end - ov_start);
+            if r.start < ov_start && ov_end < r.end {
+                let tail = ov_end..r.end;
+                r.end = ov_start;
+                split_tails.push(tail);
+                true
+            } else if r.start < ov_start {
+                r.end = ov_start;
+                true
+            } else if ov_end < r.end {
+                r.start = ov_end;
+                true
+            } else {
+                false
+            }
+        });
+        charged.extend(split_tails);
         removed
     }
 
@@ -2189,7 +2431,7 @@ impl Memory {
         }
     }
 
-    fn release(&mut self, range: Range<usize>) {
+    fn release(&mut self, range: Range<usize>) -> bool {
         self.trim_shm_attachments(range.clone());
         let aligned_start = range.start & !(PAGE_SIZE - 1);
         let aligned_end = range.end.next_multiple_of(PAGE_SIZE);
@@ -2199,7 +2441,9 @@ impl Memory {
         self.remove_growsdown_range_reserved(aligned_start..aligned_end);
         let lo = VirtPageNum(range.start / PAGE_SIZE);
         let hi = VirtPageNum(range.end.div_ceil(PAGE_SIZE));
+        let mut removed_any = false;
         while let Some(&vpn) = self.pages.get_mut().range(lo..hi).next().map(|(k, _)| k) {
+            removed_any = true;
             self.pages.get_mut().remove(&vpn);
             if self
                 .table
@@ -2210,6 +2454,7 @@ impl Memory {
                 assert!(self.table.get_mut().unmap(vpn));
             }
         }
+        removed_any
     }
 
     pub fn brk(&mut self, requested: usize, privileged: bool) -> usize {
@@ -2290,17 +2535,20 @@ impl Memory {
             hint
         } else {
             let pages = self.pages.borrow();
+            let mut page_iter = pages.range(..VirtPageNum(top / PAGE_SIZE)).rev().peekable();
             let areas = self.lazy_anon.borrow();
             let mut ai = areas.len();
             loop {
-                let next_page =
-                    pages
-                        .range(..VirtPageNum(top / PAGE_SIZE))
-                        .next_back()
-                        .map(|(&vpn, _)| {
-                            let lo = vpn.start_addr().0;
-                            (lo, lo + PAGE_SIZE)
-                        });
+                while page_iter
+                    .peek()
+                    .is_some_and(|&(&vpn, _)| vpn.start_addr().0 >= top)
+                {
+                    page_iter.next();
+                }
+                let next_page = page_iter.peek().map(|&(&vpn, _)| {
+                    let lo = vpn.start_addr().0;
+                    (lo, lo + PAGE_SIZE)
+                });
                 let next_area = loop {
                     if ai == 0 {
                         break None;
@@ -2315,13 +2563,17 @@ impl Memory {
                 let occ = match (next_page, next_area) {
                     (Some(p), Some(a)) => {
                         if p.1 >= a.1 {
+                            page_iter.next();
                             Some(p)
                         } else {
                             ai -= 1;
                             Some(a)
                         }
                     }
-                    (Some(p), None) => Some(p),
+                    (Some(p), None) => {
+                        page_iter.next();
+                        Some(p)
+                    }
                     (None, Some(a)) => {
                         ai -= 1;
                         Some(a)
@@ -2355,7 +2607,7 @@ impl Memory {
 
     pub fn mmap(
         &mut self,
-        maps: &FileMappings,
+        maps: &Rc<FileMappings>,
         file: Option<&Arc<OpenFileDescription>>,
         args: [usize; 6],
         privileged: bool,
@@ -2410,7 +2662,12 @@ impl Memory {
         } else {
             (0, false)
         };
-        let replaced = self.range_accounting(range.clone());
+        let fixed_replace = options & super::abi::MAP_FIXED != 0;
+        let replaced = if fixed_replace {
+            self.range_accounting(range.clone())
+        } else {
+            (0, 0, 0)
+        };
         let next_virtual = self.user_virtual_bytes() - replaced.0 + range.len();
         if next_virtual > self.rlimit_cur(RLIMIT_AS) {
             return Err(ENOMEM);
@@ -2434,7 +2691,11 @@ impl Memory {
             }
         }
         let start = range.start;
-        let replaced_cg = self.cgroup_charged_in(range.clone());
+        let replaced_cg = if fixed_replace {
+            self.cgroup_charged_in(range.clone())
+        } else {
+            0
+        };
         let add_cg = if file.is_none() { range.len() } else { 0 };
         let net_cg = (add_cg as i64).saturating_sub(replaced_cg as i64);
         let populate = options & MAP_POPULATE != 0 && options & MAP_NONBLOCK == 0;
@@ -2451,19 +2712,32 @@ impl Memory {
                 .get_mut()
                 .try_reserve(2)
                 .map_err(|_| ENOMEM)?;
-            self.sync_range(start, range.len(), true, false)?;
+            if fixed_replace {
+                self.sync_range(start, range.len(), true, false)?;
+            }
             if net_cg > 0 {
                 try_charge_cgroup(net_cg)?;
             }
-            self.release(range.clone());
-            self.prune_range(range.clone());
-            let _ = self.take_cgroup_charged_in(range.clone());
+            if fixed_replace {
+                if self.release(range.clone()) {
+                    self.prune_range(range.clone());
+                }
+                let _ = self.take_cgroup_charged_in(range.clone());
+            }
             if add_cg > 0 {
-                self.record_cgroup_charged(range.clone());
+                let mut charged = self.cgroup_charged.borrow_mut();
+                if let Some(last) = charged.last_mut()
+                    && last.end == range.start
+                {
+                    last.end = range.end;
+                } else {
+                    charged.push(range.clone());
+                }
             }
             if net_cg < 0 {
                 let _ = try_charge_cgroup(net_cg);
             }
+            let rlen = range.len();
             self.insert_anon_area_reserved(AnonArea {
                 range: range.clone(),
                 flags,
@@ -2472,12 +2746,19 @@ impl Memory {
             });
             if options & MAP_GROWSDOWN != 0 {
                 self.insert_growsdown_area_reserved(GrowsDownArea {
-                    range: range.clone(),
+                    range,
                     flags,
                     locked,
                 });
             }
-            self.apply_accounting_delta((0, 0, 0), self.range_accounting(range));
+            self.apply_accounting_delta(
+                (0, 0, 0),
+                (
+                    rlen,
+                    rlen * usize::from(Self::is_anon_data(flags)),
+                    rlen * usize::from(locked),
+                ),
+            );
             return Ok(start);
         }
         let count = range.len() / PAGE_SIZE;
@@ -2503,7 +2784,13 @@ impl Memory {
         for addr in range.clone().step_by(PAGE_SIZE) {
             let vpn = VirtAddr(addr).floor();
             let frame = if let Some(f) = file {
-                let page = maps.acquire(f, (offset + (addr - start)) as u64, size)?;
+                let file_off = (offset + (addr - start)) as u64;
+                let need_shadow = shared && may_write;
+                let page = if eager {
+                    maps.acquire(f, file_off, size, need_shadow)?
+                } else {
+                    maps.acquire_lazy(f, file_off, size, need_shadow)?
+                };
                 if shared {
                     PageFrame::Shared { page, may_write }
                 } else {
@@ -2531,8 +2818,12 @@ impl Memory {
         }
         // 页帧、Vec 容量和中间页表已经就绪。即使前面的分配或写回失败，旧映射仍在。
         self.sync_range(start, range.len(), true, false)?;
-        for &(vpn, _) in &staged {
-            if !self.table.get_mut().prepare_user_leaf(vpn) {
+        for &(vpn, ref p) in &staged {
+            if !flags.is_empty()
+                && p.frame.present()
+                && p.frame.is_loaded()
+                && !self.table.get_mut().prepare_user_leaf(vpn)
+            {
                 self.prune_range(start..vpn.start_addr().0 + PAGE_SIZE);
                 return Err(ENOMEM);
             }
@@ -2552,12 +2843,15 @@ impl Memory {
             let _ = try_charge_cgroup(net_cg);
         }
         for (vpn, p) in staged {
-            if !flags.is_empty() && p.frame.present() {
-                assert!(self.table.get_mut().map(
-                    vpn,
-                    p.frame.ppn(),
-                    p.frame.pte_flags(flags) | Flags::U
-                ));
+            if !flags.is_empty()
+                && p.frame.present()
+                && let Some(ppn) = p.frame.loaded_ppn()
+            {
+                assert!(
+                    self.table
+                        .get_mut()
+                        .map(vpn, ppn, p.frame.pte_flags(flags) | Flags::U)
+                );
             }
             self.pages.get_mut().insert(vpn, p);
         }
@@ -2582,7 +2876,7 @@ impl Memory {
         }
         for (&vpn, p) in self.pages.get_mut().iter() {
             if let PageFrame::Shared { page, .. } | PageFrame::FilePrivate { page, .. } = &p.frame {
-                let want = page.present() && !p.flags.is_empty();
+                let want = page.present() && !p.flags.is_empty() && p.frame.is_loaded();
                 let mapped = self
                     .table
                     .get_mut()
@@ -2691,6 +2985,18 @@ impl Memory {
                     self.materialize_anon_page(vpn, Flags::empty())?;
                 }
             } else {
+                let need_load = {
+                    let pages = self.pages.borrow();
+                    pages.get(&vpn).is_some_and(|page| {
+                        !page.flags.is_empty()
+                            && page.frame.present()
+                            && (!page.frame.is_loaded()
+                                || self.table.borrow().translate_va(vpn.start_addr()).is_none())
+                    })
+                };
+                if need_load {
+                    self.materialize_file_page(vpn, Flags::empty(), false)?;
+                }
                 let (present, copy) = {
                     let pages = self.pages.borrow();
                     pages.get(&vpn).map_or((false, false), |page| {
@@ -2883,8 +3189,9 @@ impl Memory {
             .map_err(|_| ENOMEM)?;
         // 对齐 Linux munmap(2)：先尽力写回脏页，即使底层遇到 ENOSPC/EIO 也必须释放 VMA 与页表。
         let _ = self.sync_range(addr, len, true, false);
-        self.release(addr..end);
-        self.prune_range(addr..end);
+        if self.release(addr..end) {
+            self.prune_range(addr..end);
+        }
         Ok(())
     }
 
@@ -2905,6 +3212,7 @@ impl Memory {
         }
         let mut to_reclaim = Vec::new();
         let mut to_zero_in_place = Vec::new();
+        let mut to_reset_file_cow = Vec::new();
         {
             let pages = self.pages.borrow();
             for (&vpn, p) in
@@ -2918,6 +3226,9 @@ impl Memory {
                         to_zero_in_place.try_reserve(1).map_err(|_| ENOMEM)?;
                         to_zero_in_place.push(vpn);
                     }
+                } else if matches!(p.frame, PageFrame::FilePrivate { .. }) {
+                    to_reset_file_cow.try_reserve(1).map_err(|_| ENOMEM)?;
+                    to_reset_file_cow.push(vpn);
                 }
             }
         }
@@ -2966,12 +3277,27 @@ impl Memory {
                 }
             }
         }
+        for vpn in to_reset_file_cow {
+            if let Some(p) = self.pages.get_mut().get_mut(&vpn)
+                && let PageFrame::FilePrivate { copy, .. } = &p.frame
+            {
+                *copy.borrow_mut() = None;
+                if self
+                    .table
+                    .get_mut()
+                    .translate_va(vpn.start_addr())
+                    .is_some()
+                {
+                    assert!(self.table.get_mut().unmap(vpn));
+                }
+            }
+        }
         self.prune_range(addr..end_aligned);
         Ok(())
     }
 
     fn prepare_remap_tail(
-        maps: &FileMappings,
+        maps: &Rc<FileMappings>,
         tail: &AnonArea,
         kind: TailKind,
     ) -> Result<Vec<(VirtPageNum, PageFrame)>> {
@@ -3031,6 +3357,7 @@ impl Memory {
                         file,
                         last_offset + ((idx + 1) * PAGE_SIZE) as u64,
                         file_size,
+                        *may_write,
                     )?,
                     may_write: *may_write,
                 },
@@ -3046,12 +3373,15 @@ impl Memory {
             return false;
         }
         for (vpn, frame) in frames {
-            if !tail.flags.is_empty() && frame.present() {
-                assert!(self.table.get_mut().map(
-                    vpn,
-                    frame.ppn(),
-                    frame.pte_flags(tail.flags) | Flags::U
-                ));
+            if !tail.flags.is_empty()
+                && frame.present()
+                && let Some(ppn) = frame.loaded_ppn()
+            {
+                assert!(
+                    self.table
+                        .get_mut()
+                        .map(vpn, ppn, frame.pte_flags(tail.flags) | Flags::U)
+                );
             }
             self.pages.get_mut().insert(
                 vpn,
@@ -3070,7 +3400,7 @@ impl Memory {
 
     pub fn mremap(
         &mut self,
-        maps: &FileMappings,
+        maps: &Rc<FileMappings>,
         [old_addr, old_size, new_size, flags, new_addr]: [usize; 5],
         privileged: bool,
         mut try_charge_cgroup: impl FnMut(i64) -> Result<()>,
@@ -3358,9 +3688,10 @@ impl Memory {
         }
         let mut old_vpns = Vec::new();
         let mut moved_vpns = Vec::new();
+        let mut moved_leaf_vpns = Vec::new();
         {
             let pages = self.pages.borrow();
-            for (&vpn, _) in pages.range(VirtPageNum(old_first)..VirtPageNum(old_last)) {
+            for (&vpn, p) in pages.range(VirtPageNum(old_first)..VirtPageNum(old_last)) {
                 if old_vpns.try_reserve(1).is_err() {
                     rollback_cgroup(&mut try_charge_cgroup);
                     return Err(ENOMEM);
@@ -3372,7 +3703,15 @@ impl Memory {
                         rollback_cgroup(&mut try_charge_cgroup);
                         return Err(ENOMEM);
                     }
-                    moved_vpns.push(VirtAddr(dst_start + (va - old_addr)).floor());
+                    let dst_vpn = VirtAddr(dst_start + (va - old_addr)).floor();
+                    moved_vpns.push(dst_vpn);
+                    if !p.flags.is_empty() && p.frame.present() && p.frame.is_loaded() {
+                        if moved_leaf_vpns.try_reserve(1).is_err() {
+                            rollback_cgroup(&mut try_charge_cgroup);
+                            return Err(ENOMEM);
+                        }
+                        moved_leaf_vpns.push(dst_vpn);
+                    }
                 }
             }
         }
@@ -3403,10 +3742,12 @@ impl Memory {
             rollback_cgroup(&mut try_charge_cgroup);
             return Err(e);
         }
-        let leaves = moved_vpns
-            .iter()
-            .copied()
-            .chain(extra_frames.iter().map(|(vpn, _)| *vpn));
+        let leaves = moved_leaf_vpns.iter().copied().chain(
+            extra_frames
+                .iter()
+                .filter(|(_, f)| f.is_loaded())
+                .map(|(vpn, _)| *vpn),
+        );
         for (idx, vpn) in leaves.clone().enumerate() {
             if !self.table.get_mut().prepare_user_leaf(vpn) {
                 for prev in leaves.take(idx + 1) {
@@ -3479,10 +3820,13 @@ impl Memory {
             }
         }
         for (new_vpn, p) in moved {
-            if !p.flags.is_empty() && p.frame.present() {
+            if !p.flags.is_empty()
+                && p.frame.present()
+                && let Some(ppn) = p.frame.loaded_ppn()
+            {
                 assert!(self.table.get_mut().map(
                     new_vpn,
-                    p.frame.ppn(),
+                    ppn,
                     p.frame.pte_flags(p.flags) | Flags::U
                 ));
             }
@@ -3595,7 +3939,7 @@ impl Memory {
             .range_mut(VirtPageNum(first)..VirtPageNum(last))
         {
             page.relocation_pending = text_reloc;
-            if flags.is_empty() || !page.frame.present() {
+            if flags.is_empty() || !page.frame.present() || !page.frame.is_loaded() {
                 if table.translate_va(vpn.start_addr()).is_some() {
                     assert!(table.unmap(vpn));
                 }
@@ -3685,7 +4029,7 @@ pub(super) fn check_user_memory() -> Result<()> {
             assert_eq!(cached, mem.range_accounting(0..SIGNAL_RETURN));
         };
         // 验证 128 MiB 私有匿名 mmap 按需缺页分配：登记零页帧、按需具象化、madvise 回收与完整归还。
-        let maps = FileMappings::default();
+        let maps = Rc::new(FileMappings::default());
         let big_len = 128 * 1024 * 1024;
         let big_base = parent.mmap(
             &maps,

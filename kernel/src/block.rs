@@ -59,6 +59,30 @@ pub trait BlockDevice {
     /// 硬件读取失败时，缓冲区可能已被部分修改。
     fn read_block(&mut self, block: u64, buffer: &mut [u8]) -> Result<(), BlockError>;
 
+    /// 从 `start_block` 起连续读取 `buffer.len() / BLOCK_SIZE` 个完整块。
+    /// 长度错误优先于越界错误；默认回退为逐块调用 [`Self::read_block`]。
+    fn read_blocks(&mut self, start_block: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
+        if buffer.is_empty() || !buffer.len().is_multiple_of(BLOCK_SIZE) {
+            return Err(BlockError::InvalidBufferLength);
+        }
+        let count = (buffer.len() / BLOCK_SIZE) as u64;
+        let end = start_block
+            .checked_add(count)
+            .ok_or(BlockError::OutOfBounds)?;
+        if end > self.block_count() {
+            return Err(BlockError::OutOfBounds);
+        }
+        for (i, chunk) in buffer
+            .as_chunks_mut::<BLOCK_SIZE>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            self.read_block(start_block + i as u64, chunk)?;
+        }
+        Ok(())
+    }
+
     /// 将调用者提供的数据写入指定块。
     ///
     /// # 参数
@@ -71,6 +95,25 @@ pub trait BlockDevice {
     /// [`BlockError::OutOfBounds`]，设备写入失败返回 [`BlockError::Io`]。
     /// 硬件写入失败时，目标块可能已被部分修改。
     fn write_block(&mut self, block: u64, buffer: &[u8]) -> Result<(), BlockError>;
+
+    /// 从 `start_block` 起连续写入 `buffer.len() / BLOCK_SIZE` 个完整块。
+    /// 长度错误优先于越界错误；默认回退为逐块调用 [`Self::write_block`]。
+    fn write_blocks(&mut self, start_block: u64, buffer: &[u8]) -> Result<(), BlockError> {
+        if buffer.is_empty() || !buffer.len().is_multiple_of(BLOCK_SIZE) {
+            return Err(BlockError::InvalidBufferLength);
+        }
+        let count = (buffer.len() / BLOCK_SIZE) as u64;
+        let end = start_block
+            .checked_add(count)
+            .ok_or(BlockError::OutOfBounds)?;
+        if end > self.block_count() {
+            return Err(BlockError::OutOfBounds);
+        }
+        for (i, chunk) in buffer.as_chunks::<BLOCK_SIZE>().0.iter().enumerate() {
+            self.write_block(start_block + i as u64, chunk)?;
+        }
+        Ok(())
+    }
 
     /// 请求同步当前设备此前的写入，无额外参数。
     ///
@@ -95,6 +138,15 @@ pub trait BlockDevice {
         self.read_block(block, buffer)
     }
 
+    fn read_blocks_hinted(
+        &mut self,
+        start_block: u64,
+        buffer: &mut [u8],
+        _hint: ReadHint,
+    ) -> Result<(), BlockError> {
+        self.read_blocks(start_block, buffer)
+    }
+
     fn fat_extents_enabled(&self) -> bool {
         false
     }
@@ -115,8 +167,16 @@ impl<D: BlockDevice + ?Sized> BlockDevice for &mut D {
         (**self).read_block(block, buffer)
     }
 
+    fn read_blocks(&mut self, start_block: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
+        (**self).read_blocks(start_block, buffer)
+    }
+
     fn write_block(&mut self, block: u64, buffer: &[u8]) -> Result<(), BlockError> {
         (**self).write_block(block, buffer)
+    }
+
+    fn write_blocks(&mut self, start_block: u64, buffer: &[u8]) -> Result<(), BlockError> {
+        (**self).write_blocks(start_block, buffer)
     }
 
     fn flush(&mut self) -> Result<(), BlockError> {
@@ -138,6 +198,15 @@ impl<D: BlockDevice + ?Sized> BlockDevice for &mut D {
         hint: ReadHint,
     ) -> Result<(), BlockError> {
         (**self).read_block_hinted(block, buffer, hint)
+    }
+
+    fn read_blocks_hinted(
+        &mut self,
+        start_block: u64,
+        buffer: &mut [u8],
+        hint: ReadHint,
+    ) -> Result<(), BlockError> {
+        (**self).read_blocks_hinted(start_block, buffer, hint)
     }
 
     fn fat_extents_enabled(&self) -> bool {

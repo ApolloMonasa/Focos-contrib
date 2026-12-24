@@ -1,5 +1,6 @@
 //! EXT4-001：基于统一 `BlockDevice` 与 `rsext4` 的可读写 Ext4 文件系统后端（架构无关）。
 
+use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec;
@@ -25,6 +26,19 @@ use crate::fs::{
 const MAX_SYMLINK_DEPTH: usize = 40;
 /// 单次 `read_directory` 批处理上限。
 const READDIR_BATCH: usize = 64;
+const MAX_DCACHE_ENTRIES: usize = 1024;
+const MAX_ICACHE_ENTRIES: usize = 512;
+const READ_WINDOWS: usize = 8;
+const READ_WINDOW_BYTES: usize = 32 * 1024;
+const READ_WINDOW_MAX_REQ: usize = 16 * 1024;
+
+struct ReadWindow {
+    ino: u32,
+    base: u64,
+    len: usize,
+    stamp: u64,
+    data: Vec<u8>,
+}
 
 /// Ext4 节点类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,19 +183,19 @@ impl<D: BlockDevice> BlockIo for BlockDeviceIo<D> {
         if buffer.len() != expected {
             return Err(Ext4Error::invalid_input());
         }
-        for i in 0..u64::from(count) {
-            let block = sector
-                .raw()
-                .checked_add(i)
-                .ok_or_else(Ext4Error::overflow)?;
-            let start = (i as usize) * BLOCK_SIZE;
-            self.device
-                .write_block(block, &buffer[start..start + BLOCK_SIZE])
-                .map_err(map_block_error)?;
-            self.counters
-                .sectors_written
-                .fetch_add(1, Ordering::Relaxed);
+        if count == 0 {
+            return Ok(());
         }
+        let _ = sector
+            .raw()
+            .checked_add(u64::from(count))
+            .ok_or_else(Ext4Error::overflow)?;
+        self.device
+            .write_blocks(sector.raw(), buffer)
+            .map_err(map_block_error)?;
+        self.counters
+            .sectors_written
+            .fetch_add(u64::from(count), Ordering::Relaxed);
         Ok(())
     }
 
@@ -192,17 +206,21 @@ impl<D: BlockDevice> BlockIo for BlockDeviceIo<D> {
         if buffer.len() != expected {
             return Err(Ext4Error::invalid_input());
         }
-        for i in 0..u64::from(count) {
-            let block = sector
-                .raw()
-                .checked_add(i)
-                .ok_or_else(Ext4Error::overflow)?;
-            let start = (i as usize) * BLOCK_SIZE;
-            self.device
-                .read_block(block, &mut buffer[start..start + BLOCK_SIZE])
-                .map_err(map_block_error)?;
-            self.counters.sectors_read.fetch_add(1, Ordering::Relaxed);
+        if count == 0 {
+            return Ok(());
         }
+        if count > 64 {
+            self.device
+                .read_blocks_hinted(sector.raw(), buffer, crate::block::ReadHint::NoReuse)
+                .map_err(map_block_error)?;
+        } else {
+            self.device
+                .read_blocks(sector.raw(), buffer)
+                .map_err(map_block_error)?;
+        }
+        self.counters
+            .sectors_read
+            .fetch_add(u64::from(count), Ordering::Relaxed);
         Ok(())
     }
 
@@ -263,8 +281,26 @@ pub struct Ext4Fs<D: BlockDevice> {
     inner: MountedExt4<D>,
     clock: FsClock,
     reserved_blocks: u64,
+    latest_sb_time_sec: u64,
     counters: Arc<IoCounters>,
     read_only: bool,
+    dcache: BTreeMap<(u32, String), Option<Ext4Stat>>,
+    icache: BTreeMap<u32, Ext4Stat>,
+    read_windows: Vec<ReadWindow>,
+    window_clock: u64,
+}
+
+fn superblock_latest_time_sec(sb: &[u8; 1024]) -> u64 {
+    let mtime = u64::from(u32::from_le_bytes(sb[44..48].try_into().unwrap()));
+    let wtime = u64::from(u32::from_le_bytes(sb[48..52].try_into().unwrap()));
+    let lastcheck = u64::from(u32::from_le_bytes(sb[64..68].try_into().unwrap()));
+    let rev = u32::from_le_bytes(sb[76..80].try_into().unwrap());
+    let mkfs_time = if rev >= 1 {
+        u64::from(u32::from_le_bytes(sb[264..268].try_into().unwrap()))
+    } else {
+        0
+    };
+    mtime.max(wtime).max(lastcheck).max(mkfs_time)
 }
 
 impl<D: BlockDevice> Ext4Fs<D> {
@@ -313,6 +349,7 @@ impl<D: BlockDevice> Ext4Fs<D> {
             device.read_block(2 + i as u64, sector)?;
         }
         let reserved_blocks = Ext4Superblock::from_disk_bytes(&superblock).reserved_blocks_count();
+        let latest_sb_time_sec = superblock_latest_time_sec(&superblock);
         let counters = Arc::new(IoCounters::default());
         let io = BlockDeviceIo::new(device, read_only, supports_flush, counters.clone());
         let services = MountServices::new(clock, (), NoopObserver);
@@ -326,9 +363,27 @@ impl<D: BlockDevice> Ext4Fs<D> {
             inner,
             clock,
             reserved_blocks,
+            latest_sb_time_sec,
             counters,
             read_only,
+            dcache: BTreeMap::new(),
+            icache: BTreeMap::new(),
+            read_windows: Vec::new(),
+            window_clock: 0,
         })
+    }
+
+    fn invalidate_caches(&mut self) {
+        self.dcache.clear();
+        self.icache.clear();
+        for w in &mut self.read_windows {
+            w.ino = 0;
+            w.len = 0;
+        }
+    }
+
+    pub fn latest_superblock_time_sec(&self) -> u64 {
+        self.latest_sb_time_sec
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -352,6 +407,7 @@ impl<D: BlockDevice> Ext4Fs<D> {
     }
 
     pub fn set_times(&mut self, ino: u32, times: [FileTime; 2]) -> Result<(), FsError> {
+        self.invalidate_caches();
         let now = if times.contains(&FileTime::Now) {
             Some(u32::try_from(self.clock.now()?.sec).map_err(|_| FsError::InvalidInput)?)
         } else {
@@ -385,6 +441,7 @@ impl<D: BlockDevice> Ext4Fs<D> {
     }
 
     pub fn set_mode(&mut self, ino: u32, mode: u16) -> Result<(), FsError> {
+        self.invalidate_caches();
         let perms = FilePermissions::new(mode & 0o7777)?;
         self.inner.update_inode_metadata(
             inode_num(ino)?,
@@ -415,6 +472,7 @@ impl<D: BlockDevice> Ext4Fs<D> {
         if self.read_only {
             return Err(FsError::ReadOnly);
         }
+        self.invalidate_caches();
         let num = inode_num(ino)?;
         let current = self.inner.inode(num)?;
         let orig_mode = current.mode & 0o7777;
@@ -449,6 +507,7 @@ impl<D: BlockDevice> Ext4Fs<D> {
         if self.read_only {
             return Err(FsError::ReadOnly);
         }
+        self.invalidate_caches();
         let num = inode_num(ino)?;
         let orig_mode = self.inner.inode(num)?.mode & 0o7777;
         let updated = self.inner.update_inode_metadata(
@@ -477,16 +536,38 @@ impl<D: BlockDevice> Ext4Fs<D> {
     }
 
     pub fn stat(&mut self, ino: u32) -> Result<Ext4Stat, FsError> {
-        let info = self.inner.inode(inode_num(ino)?)?;
-        Ok(info.into())
+        if let Some(&cached) = self.icache.get(&ino) {
+            return Ok(cached);
+        }
+        let st: Ext4Stat = self.inner.inode(inode_num(ino)?)?.into();
+        if self.icache.len() >= MAX_ICACHE_ENTRIES {
+            self.icache.clear();
+        }
+        self.icache.insert(ino, st);
+        Ok(st)
     }
 
     pub fn lookup(&mut self, parent: u32, name: &str) -> Result<Option<Ext4Stat>, FsError> {
+        let key = (parent, String::from(name));
+        if let Some(&cached) = self.dcache.get(&key) {
+            return Ok(cached);
+        }
         let fname = FileName::new(name.as_bytes())?;
-        Ok(self
+        let found: Option<Ext4Stat> = self
             .inner
             .lookup_child(inode_num(parent)?, fname)?
-            .map(Into::into))
+            .map(Into::into);
+        if let Some(st) = found {
+            if self.icache.len() >= MAX_ICACHE_ENTRIES {
+                self.icache.clear();
+            }
+            self.icache.insert(st.ino, st);
+        }
+        if self.dcache.len() >= MAX_DCACHE_ENTRIES {
+            self.dcache.clear();
+        }
+        self.dcache.insert(key, found);
+        Ok(found)
     }
 
     pub fn read_dir(&mut self, dir_ino: u32) -> Result<Vec<Ext4DirEntry>, FsError> {
@@ -518,10 +599,85 @@ impl<D: BlockDevice> Ext4Fs<D> {
     }
 
     pub fn read_at(&mut self, ino: u32, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
-        Ok(self.inner.read_inode(inode_num(ino)?, offset, buf)?)
+        let num = inode_num(ino)?;
+        if buf.is_empty() || buf.len() > READ_WINDOW_MAX_REQ {
+            return Ok(self.inner.read_inode(num, offset, buf)?);
+        }
+        let mask = !(READ_WINDOW_BYTES as u64 - 1);
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            let cur_off = match offset.checked_add(filled as u64) {
+                Some(v) => v,
+                None => break,
+            };
+            let win_base = cur_off & mask;
+            let rel = (cur_off - win_base) as usize;
+            self.window_clock = self.window_clock.wrapping_add(1);
+            let stamp = self.window_clock;
+            let slot_idx = if let Some(idx) = self
+                .read_windows
+                .iter()
+                .position(|w| w.ino == ino && w.base == win_base)
+            {
+                self.read_windows[idx].stamp = stamp;
+                idx
+            } else {
+                let idx = if let Some(empty_idx) = self.read_windows.iter().position(|w| w.ino == 0)
+                {
+                    empty_idx
+                } else if self.read_windows.len() < READ_WINDOWS {
+                    let mut data = Vec::new();
+                    if data.try_reserve_exact(READ_WINDOW_BYTES).is_err() {
+                        let n = self.inner.read_inode(num, cur_off, &mut buf[filled..])?;
+                        return Ok(filled + n);
+                    }
+                    data.resize(READ_WINDOW_BYTES, 0);
+                    self.read_windows.push(ReadWindow {
+                        ino: 0,
+                        base: 0,
+                        len: 0,
+                        stamp: 0,
+                        data,
+                    });
+                    self.read_windows.len() - 1
+                } else {
+                    self.read_windows
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, w)| w.stamp)
+                        .map_or(0, |(i, _)| i)
+                };
+                let n = match self
+                    .inner
+                    .read_inode(num, win_base, &mut self.read_windows[idx].data)
+                {
+                    Ok(n) => n,
+                    Err(e) if filled == 0 => return Err(e.into()),
+                    Err(_) => break,
+                };
+                let w = &mut self.read_windows[idx];
+                w.ino = ino;
+                w.base = win_base;
+                w.len = n;
+                w.stamp = stamp;
+                idx
+            };
+            let w = &self.read_windows[slot_idx];
+            if rel >= w.len {
+                break;
+            }
+            let take = (w.len - rel).min(buf.len() - filled);
+            buf[filled..filled + take].copy_from_slice(&w.data[rel..rel + take]);
+            filled += take;
+            if w.len < READ_WINDOW_BYTES {
+                break;
+            }
+        }
+        Ok(filled)
     }
 
     pub fn write_at(&mut self, ino: u32, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        self.invalidate_caches();
         let num = inode_num(ino)?;
         let mode = self.inner.inode(num)?.mode & 0o7777;
         self.inner.write_inode(num, offset, data)?;
@@ -530,6 +686,7 @@ impl<D: BlockDevice> Ext4Fs<D> {
     }
 
     pub fn truncate(&mut self, ino: u32, size: u64) -> Result<(), FsError> {
+        self.invalidate_caches();
         let num = inode_num(ino)?;
         let mode = self.inner.inode(num)?.mode & 0o7777;
         self.inner.truncate_inode(num, size)?;
@@ -537,6 +694,7 @@ impl<D: BlockDevice> Ext4Fs<D> {
     }
 
     pub fn fallocate(&mut self, ino: u32, mode: u32, offset: u64, len: u64) -> Result<(), FsError> {
+        self.invalidate_caches();
         const FALLOC_FL_KEEP_SIZE: u32 = 1;
         const FALLOC_FL_PUNCH_HOLE: u32 = 2;
         let num = inode_num(ino)?;
@@ -559,6 +717,7 @@ impl<D: BlockDevice> Ext4Fs<D> {
     }
 
     pub fn create_file(&mut self, parent: u32, name: &str, mode: u16) -> Result<Ext4Stat, FsError> {
+        self.invalidate_caches();
         let fname = FileName::new(name.as_bytes())?;
         let perms = FilePermissions::new(mode & 0o7777)?;
         let info = self.inner.create_regular_file(
@@ -577,6 +736,7 @@ impl<D: BlockDevice> Ext4Fs<D> {
         kind: Ext4NodeKind,
         mode: u16,
     ) -> Result<Ext4Stat, FsError> {
+        self.invalidate_caches();
         let fname = FileName::new(name.as_bytes())?;
         let perms = FilePermissions::new(mode & 0o7777)?;
         let special = match kind {
@@ -597,6 +757,7 @@ impl<D: BlockDevice> Ext4Fs<D> {
     }
 
     pub fn create_dir(&mut self, parent: u32, name: &str, mode: u16) -> Result<Ext4Stat, FsError> {
+        self.invalidate_caches();
         let fname = FileName::new(name.as_bytes())?;
         let perms = FilePermissions::new(mode & 0o7777)?;
         let info = self.inner.create_directory(
@@ -614,6 +775,7 @@ impl<D: BlockDevice> Ext4Fs<D> {
         name: &str,
         target: &str,
     ) -> Result<Ext4Stat, FsError> {
+        self.invalidate_caches();
         let fname = FileName::new(name.as_bytes())?;
         let info = self.inner.create_symlink(
             default_mutation_ctx(),
@@ -637,6 +799,7 @@ impl<D: BlockDevice> Ext4Fs<D> {
     }
 
     pub fn hard_link(&mut self, target: u32, parent: u32, name: &str) -> Result<Ext4Stat, FsError> {
+        self.invalidate_caches();
         let fname = FileName::new(name.as_bytes())?;
         let info = self
             .inner
@@ -646,12 +809,14 @@ impl<D: BlockDevice> Ext4Fs<D> {
 
     /// 解除目录项链接；当返回 `requires_reap() == true` 时，由调用方在所有打开引用关闭后调用 `reap_unlinked`。
     pub fn unlink(&mut self, parent: u32, name: &str) -> Result<Ext4UnlinkOutcome, FsError> {
+        self.invalidate_caches();
         let fname = FileName::new(name.as_bytes())?;
         let outcome = self.inner.unlink(inode_num(parent)?, fname)?;
         Ok(outcome.into())
     }
 
     pub fn rmdir(&mut self, parent: u32, name: &str) -> Result<Ext4UnlinkOutcome, FsError> {
+        self.invalidate_caches();
         let fname = FileName::new(name.as_bytes())?;
         let outcome = self
             .inner
@@ -660,6 +825,7 @@ impl<D: BlockDevice> Ext4Fs<D> {
     }
 
     pub fn reap_unlinked(&mut self, ino: u32) -> Result<(), FsError> {
+        self.invalidate_caches();
         self.inner.reap_unlinked_inode(inode_num(ino)?)?;
         Ok(())
     }
@@ -671,6 +837,7 @@ impl<D: BlockDevice> Ext4Fs<D> {
         new_parent: u32,
         new_name: &str,
     ) -> Result<Option<Ext4UnlinkOutcome>, FsError> {
+        self.invalidate_caches();
         let old_fn = FileName::new(old_name.as_bytes())?;
         let new_fn = FileName::new(new_name.as_bytes())?;
         let outcome = self.inner.rename(
@@ -689,6 +856,8 @@ impl<D: BlockDevice> Ext4Fs<D> {
     }
 
     pub fn unmount(&mut self) -> Result<(), FsError> {
+        self.invalidate_caches();
+        self.read_windows = Vec::new();
         self.inner.unmount()?;
         Ok(())
     }
@@ -1094,5 +1263,16 @@ mod tests {
             assert_eq!(fs.init_owner(ino, 0, 0), Err(FsError::ReadOnly));
             fs.unmount().unwrap();
         }
+    }
+
+    #[test]
+    fn superblock_latest_timestamp_extracts_max_of_ext4_epoch_fields() {
+        let mut sb = [0u8; 1024];
+        sb[44..48].copy_from_slice(&1_700_000_100u32.to_le_bytes());
+        sb[48..52].copy_from_slice(&1_755_532_184u32.to_le_bytes());
+        sb[64..68].copy_from_slice(&1_700_000_050u32.to_le_bytes());
+        sb[76..80].copy_from_slice(&1u32.to_le_bytes());
+        sb[264..268].copy_from_slice(&1_755_532_100u32.to_le_bytes());
+        assert_eq!(superblock_latest_time_sec(&sb), 1_755_532_184);
     }
 }

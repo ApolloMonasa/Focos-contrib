@@ -5,7 +5,7 @@ use alloc::{boxed::Box, vec::Vec};
 use super::{BLOCK_SIZE, BlockDevice, BlockError};
 
 pub const MAX_CACHE_BLOCKS: usize = 16_384;
-pub const DEFAULT_CACHE_BLOCKS: usize = 512;
+pub const DEFAULT_CACHE_BLOCKS: usize = 4096;
 pub const TWOQ_GHOST_ENTRIES: usize = 1024;
 const NONE: u32 = u32::MAX;
 
@@ -660,6 +660,64 @@ impl<D: BlockDevice> BlockDevice for BlockCache<D> {
         self.read_block_hinted(block, buffer, ReadHint::Normal)
     }
 
+    fn read_blocks(&mut self, start_block: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
+        self.read_blocks_hinted(start_block, buffer, ReadHint::Normal)
+    }
+
+    fn read_blocks_hinted(
+        &mut self,
+        start_block: u64,
+        buffer: &mut [u8],
+        hint: ReadHint,
+    ) -> Result<(), BlockError> {
+        if buffer.is_empty() || !buffer.len().is_multiple_of(BLOCK_SIZE) {
+            return Err(BlockError::InvalidBufferLength);
+        }
+        let count = buffer.len() / BLOCK_SIZE;
+        let end = start_block
+            .checked_add(count as u64)
+            .ok_or(BlockError::OutOfBounds)?;
+        if end > self.inner.block_count() {
+            return Err(BlockError::OutOfBounds);
+        }
+        if count == 1 {
+            return self.read_block_hinted(start_block, buffer, hint);
+        }
+        let mut i = 0usize;
+        while i < count {
+            let blk = start_block + i as u64;
+            if let Some(idx) = self.find_slot(blk) {
+                self.stats.read_requests += 1;
+                self.stats.read_hits += 1;
+                self.touch_with_hint(idx, hint);
+                buffer[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE]
+                    .copy_from_slice(&self.storage.data[idx as usize]);
+                i += 1;
+            } else {
+                let mut j = i + 1;
+                while j < count && self.find_slot(start_block + j as u64).is_none() {
+                    j += 1;
+                }
+                let miss_count = j - i;
+                self.stats.read_requests += miss_count as u64;
+                self.stats.read_misses += miss_count as u64;
+                let slice = &mut buffer[i * BLOCK_SIZE..j * BLOCK_SIZE];
+                if miss_count == 1 {
+                    self.inner.read_block(blk, slice)?;
+                } else {
+                    self.inner.read_blocks(blk, slice)?;
+                }
+                if !self.storage.data.is_empty() && hint != ReadHint::NoReuse {
+                    for (offset, chunk) in slice.as_chunks::<BLOCK_SIZE>().0.iter().enumerate() {
+                        self.insert_with_hint(blk + offset as u64, chunk, hint);
+                    }
+                }
+                i = j;
+            }
+        }
+        Ok(())
+    }
+
     fn read_block_hinted(
         &mut self,
         block: u64,
@@ -703,6 +761,49 @@ impl<D: BlockDevice> BlockDevice for BlockCache<D> {
             self.touch_with_hint(idx, ReadHint::Normal);
         } else if !self.storage.data.is_empty() {
             self.insert_with_hint(block, buffer, ReadHint::Normal);
+        }
+        Ok(())
+    }
+
+    fn write_blocks(&mut self, start_block: u64, buffer: &[u8]) -> Result<(), BlockError> {
+        if buffer.is_empty() || !buffer.len().is_multiple_of(BLOCK_SIZE) {
+            return Err(BlockError::InvalidBufferLength);
+        }
+        let count = buffer.len() / BLOCK_SIZE;
+        let end = start_block
+            .checked_add(count as u64)
+            .ok_or(BlockError::OutOfBounds)?;
+        if end > self.inner.block_count() {
+            return Err(BlockError::OutOfBounds);
+        }
+        if count == 1 {
+            return self.write_block(start_block, buffer);
+        }
+        self.stats.write_requests += count as u64;
+        for i in 0..count {
+            if self.find_slot(start_block + i as u64).is_some() {
+                self.stats.write_hits += 1;
+            } else {
+                self.stats.write_misses += 1;
+            }
+        }
+        if let Err(err) = self.inner.write_blocks(start_block, buffer) {
+            for i in 0..count {
+                if let Some(idx) = self.find_slot(start_block + i as u64) {
+                    self.remove(idx);
+                    self.stats.invalidations += 1;
+                }
+            }
+            return Err(err);
+        }
+        for (i, chunk) in buffer.as_chunks::<BLOCK_SIZE>().0.iter().enumerate() {
+            let blk = start_block + i as u64;
+            if let Some(idx) = self.find_slot(blk) {
+                self.storage.data[idx as usize].copy_from_slice(chunk);
+                self.touch_with_hint(idx, ReadHint::Normal);
+            } else if !self.storage.data.is_empty() {
+                self.insert_with_hint(blk, chunk, ReadHint::Normal);
+            }
         }
         Ok(())
     }
@@ -779,11 +880,53 @@ impl<D: BlockDevice> BlockDevice for CountingBlockDevice<D> {
         result
     }
 
+    fn read_blocks(&mut self, start_block: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
+        if buffer.is_empty() || !buffer.len().is_multiple_of(BLOCK_SIZE) {
+            return Err(BlockError::InvalidBufferLength);
+        }
+        let count = (buffer.len() / BLOCK_SIZE) as u64;
+        if count == 1 {
+            return self.read_block(start_block, buffer);
+        }
+        let end = start_block
+            .checked_add(count)
+            .ok_or(BlockError::OutOfBounds)?;
+        if end > self.inner.block_count() {
+            return Err(BlockError::OutOfBounds);
+        }
+        let result = self.inner.read_blocks(start_block, buffer);
+        self.stats.read_submissions += u64::from(submitted(result));
+        self.stats.read_bytes += u64::from(result.is_ok()) * (buffer.len() as u64);
+        self.stats.failures += u64::from(result == Err(BlockError::Io));
+        result
+    }
+
     fn write_block(&mut self, block: u64, buffer: &[u8]) -> Result<(), BlockError> {
         validate(&self.inner, block, buffer.len())?;
         let result = self.inner.write_block(block, buffer);
         self.stats.write_submissions += u64::from(submitted(result));
         self.stats.write_bytes += u64::from(result.is_ok()) * BLOCK_SIZE as u64;
+        self.stats.failures += u64::from(result == Err(BlockError::Io));
+        result
+    }
+
+    fn write_blocks(&mut self, start_block: u64, buffer: &[u8]) -> Result<(), BlockError> {
+        if buffer.is_empty() || !buffer.len().is_multiple_of(BLOCK_SIZE) {
+            return Err(BlockError::InvalidBufferLength);
+        }
+        let count = (buffer.len() / BLOCK_SIZE) as u64;
+        if count == 1 {
+            return self.write_block(start_block, buffer);
+        }
+        let end = start_block
+            .checked_add(count)
+            .ok_or(BlockError::OutOfBounds)?;
+        if end > self.inner.block_count() {
+            return Err(BlockError::OutOfBounds);
+        }
+        let result = self.inner.write_blocks(start_block, buffer);
+        self.stats.write_submissions += u64::from(submitted(result));
+        self.stats.write_bytes += u64::from(result.is_ok()) * (buffer.len() as u64);
         self.stats.failures += u64::from(result == Err(BlockError::Io));
         result
     }

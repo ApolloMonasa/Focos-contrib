@@ -150,6 +150,28 @@ impl OpenFileDescription {
         self.rebind_mount(self.mount.clone())
     }
 
+    /// 创建专供内核干净文件页缓存保留的静默只读句柄，使原用户 fd/映射关闭时正常按时发出 `IN_CLOSE_*`，
+    /// 而缓存淘汰时不重复触发未配对的关闭事件。
+    pub fn clone_cache_handle(&self) -> Arc<Self> {
+        self.core.acquire_open_inode(self.mount.fs_key, self.ino);
+        Arc::new(Self {
+            mount: self.mount.clone(),
+            ino: self.ino,
+            kind: self.kind,
+            flags: OpenFlags::RDONLY,
+            offset: Mutex::new(0),
+            noreuse_range: Mutex::new(None),
+            path_hint: self.path_hint.clone(),
+            parent_entry: None,
+            silent_inotify: true,
+            core: self.core.clone(),
+        })
+    }
+
+    pub fn is_silent_cache_handle(&self) -> bool {
+        self.silent_inotify && self.flags == OpenFlags::RDONLY
+    }
+
     pub(crate) fn rebind_mount(&self, new_mount: Arc<Mount>) -> Arc<Self> {
         debug_assert_eq!(self.kind, NodeKind::Directory);
         // self 保证原 inode 的打开引用在登记新句柄期间仍然存在。
@@ -438,6 +460,16 @@ impl OpenFileDescription {
         }
         let hint = self.hint_for_read(offset, buf.len());
         self.mount.fs.read_at_hinted(self.ino, offset, buf, hint)
+    }
+
+    /// 文件页缓存批量预读入口：数据已由上层物理页缓存承接，底层块缓存按 `NoReuse` 处理以避免冲刷文件系统元数据。
+    pub fn read_at_no_reuse(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        if !self.readable() {
+            return Err(FsError::BadFd);
+        }
+        self.mount
+            .fs
+            .read_at_hinted(self.ino, offset, buf, crate::block::ReadHint::NoReuse)
     }
 
     pub fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {

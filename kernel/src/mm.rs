@@ -19,10 +19,20 @@ pub use heap::{available_heap_bytes, init_heap};
 pub use page_table::{PTEFlags, PageTable, PageTableEntry, UserCopyError};
 
 #[cfg(target_arch = "riscv64")]
+use core::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_arch = "riscv64")]
 use spin::Mutex;
 
 #[cfg(target_arch = "riscv64")]
 static KERNEL_PAGE_TABLE: Mutex<Option<PageTable>> = Mutex::new(None);
+#[cfg(target_arch = "riscv64")]
+static HAS_USER_ASID: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_arch = "riscv64")]
+#[inline]
+pub fn has_user_asid() -> bool {
+    HAS_USER_ASID.load(Ordering::Relaxed)
+}
 
 /// 构建并激活内核 Sv39 页表：
 /// - 内核 `.text` / `.rodata` / `.data+.bss` 按 4 KiB 精细权限恒等映射；
@@ -40,26 +50,49 @@ pub unsafe fn init_kernel_paging(
 ) -> PhysPageNum {
     let mut pt = PageTable::new().expect("failed to allocate kernel root page table");
 
-    map_identity_4k(&mut pt, code.start, code.end, PTEFlags::R | PTEFlags::X);
-    map_identity_4k(&mut pt, rodata.start, rodata.end, PTEFlags::R);
+    map_identity_4k(
+        &mut pt,
+        code.start,
+        code.end,
+        PTEFlags::R | PTEFlags::X | PTEFlags::G,
+    );
+    map_identity_4k(&mut pt, rodata.start, rodata.end, PTEFlags::R | PTEFlags::G);
     map_identity_4k(
         &mut pt,
         writable.start,
         writable.end,
-        PTEFlags::R | PTEFlags::W,
+        PTEFlags::R | PTEFlags::W | PTEFlags::G,
     );
-    map_identity_fast(&mut pt, writable.end, ram_end, PTEFlags::R | PTEFlags::W);
+    map_identity_fast(
+        &mut pt,
+        writable.end,
+        ram_end,
+        PTEFlags::R | PTEFlags::W | PTEFlags::G,
+    );
 
     // 映射低 1 GiB MMIO（UART / PLIC / CLINT / VirtIO）到高地址，保留用户低地址空间干净。
     assert!(pt.map_huge_1g(
         VirtAddr(KERNEL_MMIO_OFFSET).floor(),
         PhysAddr(0).floor(),
-        PTEFlags::R | PTEFlags::W,
+        PTEFlags::R | PTEFlags::W | PTEFlags::G,
     ));
 
     let root_ppn = pt.root_ppn();
-    // SAFETY: 当前代码、栈与数据段均已恒等映射。
-    unsafe { pt.activate() };
+    // SAFETY: 当前代码、栈与数据段均已恒等映射；探测硬件是否实现至少 1 位 ASID 后切回 ASID=0 内核页表。
+    unsafe {
+        let probe_satp = (8usize << 60) | (1usize << 44) | root_ppn.0;
+        let readback: usize;
+        core::arch::asm!(
+            "csrw satp, {probe}",
+            "sfence.vma",
+            "csrr {out}, satp",
+            probe = in(reg) probe_satp,
+            out = out(reg) readback,
+            options(nostack),
+        );
+        HAS_USER_ASID.store(((readback >> 44) & 0xffff) == 1, Ordering::Relaxed);
+        pt.activate();
+    }
     *KERNEL_PAGE_TABLE.lock() = Some(pt);
     root_ppn
 }

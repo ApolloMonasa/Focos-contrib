@@ -1,12 +1,12 @@
 //! 单 hart 上，比较用户字与加入等待队列之间不会运行另一个用户线程。
-use super::{Action, Scheduler, Task, Wait, error::*, filemap::FilePage, runtime, signal};
+use super::{Action, Scheduler, Task, Wait, error::*, filemap::FilePageRef, runtime, signal};
 use crate::{hal, mm::FrameTracker};
 use alloc::rc::Rc;
 
 #[derive(Clone)]
 pub(super) enum Key {
     Local(usize, usize),
-    File(Rc<FilePage>, usize),
+    File(FilePageRef, usize),
     Anonymous(Rc<FrameTracker>, usize),
 }
 
@@ -14,7 +14,7 @@ impl PartialEq for Key {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Local(a, x), Self::Local(b, y)) => a == b && x == y,
-            (Self::File(a, x), Self::File(b, y)) => Rc::ptr_eq(a, b) && x == y,
+            (Self::File(a, x), Self::File(b, y)) => a.ptr_eq(b) && x == y,
             (Self::Anonymous(a, x), Self::Anonymous(b, y)) => Rc::ptr_eq(a, b) && x == y,
             _ => false,
         }

@@ -583,6 +583,86 @@ fn mount_boot_filesystems(vfs: &Vfs, blocks: DevBlocks, bootargs: &str, total_ki
     .expect("mount /dev/shm");
 }
 
+fn calibrate_root_epoch(vfs: &Vfs, sb_latest_sec: u64, bootargs: &str) -> u64 {
+    const MAX_PROBED_ENTRIES: usize = 256;
+    let words = boot_words(bootargs);
+    let options = words.split(|word| word == "--").next().unwrap_or_default();
+    let cwd = options
+        .iter()
+        .find_map(|word| word.strip_prefix("cwd="))
+        .unwrap_or("/");
+    let mut latest = sb_latest_sec;
+    let mut budget = MAX_PROBED_ENTRIES;
+    let mut probe_dir = |dir: &str, scan_children: bool| {
+        if budget == 0 {
+            return;
+        }
+        if let Ok(meta) = vfs.stat("/", dir, false)
+            && meta.mtime > 0
+        {
+            latest = latest.max(meta.mtime as u64);
+        }
+        let Ok(entries) = vfs.read_dir("/", dir) else {
+            return;
+        };
+        let mut subdirs = Vec::new();
+        for entry in entries {
+            if budget == 0 {
+                break;
+            }
+            if matches!(entry.name.as_str(), "." | "..") {
+                continue;
+            }
+            budget -= 1;
+            let child = if dir == "/" {
+                format!("/{}", entry.name)
+            } else {
+                format!("{}/{}", dir.trim_end_matches('/'), entry.name)
+            };
+            if let Ok(meta) = vfs.stat("/", &child, false) {
+                if meta.mtime > 0 {
+                    latest = latest.max(meta.mtime as u64);
+                }
+                if scan_children
+                    && meta.kind == focos_kernel::fs::NodeKind::Directory
+                    && subdirs.len() < 8
+                {
+                    subdirs.push(child);
+                }
+            }
+        }
+        for sub in subdirs {
+            if budget == 0 {
+                break;
+            }
+            let Ok(sub_entries) = vfs.read_dir("/", &sub) else {
+                continue;
+            };
+            for entry in sub_entries {
+                if budget == 0 {
+                    break;
+                }
+                if matches!(entry.name.as_str(), "." | "..") {
+                    continue;
+                }
+                budget -= 1;
+                let leaf = format!("{}/{}", sub, entry.name);
+                if let Ok(meta) = vfs.stat("/", &leaf, false)
+                    && meta.mtime > 0
+                {
+                    latest = latest.max(meta.mtime as u64);
+                }
+            }
+        }
+    };
+    probe_dir("/", false);
+    probe_dir("/root", true);
+    if cwd != "/" && cwd != "/root" {
+        probe_dir(cwd, true);
+    }
+    latest
+}
+
 fn run_ext4_root(
     mut blocks: DevBlocks,
     root: &str,
@@ -594,11 +674,15 @@ fn run_ext4_root(
     let (root_disk, protected_root) = focos_kernel::block::protect_root_device(&mut blocks, root)
         .expect("missing requested root disk");
     let ro = root_disk.read_only();
-    let fs = Arc::new(Ext4Filesystem::new(
-        Ext4Fs::mount_with_clock(ArcBlockDevice(root_disk), clock, ro)
-            .expect("Ext4 boot volume mount failed"),
-    ));
+    let ext4 = Ext4Fs::mount_with_clock(ArcBlockDevice(root_disk), clock, ro)
+        .expect("Ext4 boot volume mount failed");
+    let sb_latest_sec = ext4.latest_superblock_time_sec();
+    let fs = Arc::new(Ext4Filesystem::new(ext4));
     let vfs = Vfs::with_clock_and_root_device(fs.clone(), clock, Some(&protected_root));
+    if !process::runtime::has_hardware_rtc() {
+        let latest_sec = calibrate_root_epoch(&vfs, sb_latest_sec, bootargs);
+        process::runtime::advance_fallback_realtime_sec(latest_sec.saturating_add(2));
+    }
     mount_boot_filesystems(&vfs, blocks, bootargs, total_kib);
     run_ext4_init(&vfs, bootargs, frequency);
     vfs.umount_all_non_root().expect("unmount submounts");
@@ -631,7 +715,12 @@ fn boot_cpio_rootfs(
         args.extend_from_slice(parts.next().unwrap_or_default());
     }
     let trace = options.iter().any(|word| word == "focos.trace");
-    let status = launch_init(&vfs, init, args, "/", frequency, trace)
+    let term = options
+        .iter()
+        .find_map(|word| word.strip_prefix("TERM="))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("vt100");
+    let status = launch_init(&vfs, init, args, "/", term, frequency, trace)
         .unwrap_or_else(|errno| panic!("cannot run {init}: errno {errno}"));
     vfs.umount_all_non_root().expect("unmount rootfs submounts");
     vfs.sync_all().expect("sync rootfs");
@@ -674,12 +763,13 @@ fn launch_init(
     path: &str,
     argv: Vec<String>,
     cwd: &str,
+    term: &str,
     frequency: u64,
     trace: bool,
 ) -> Result<i32, isize> {
     hal::console_write_fmt(format_args!("FocOS exec {path} cwd={cwd}\n"));
     // SAFETY: 进入单 hart 调度前已安装异常向量、建立内核映射并关闭本核中断。
-    let status = unsafe { process::run(vfs.clone(), path, argv, cwd, frequency, trace) }?;
+    let status = unsafe { process::run(vfs.clone(), path, argv, cwd, term, frequency, trace) }?;
     if status & 127 != 0 {
         hal::console_write_fmt(format_args!("FocOS init signal={}\n", status & 127));
     } else {
@@ -744,9 +834,10 @@ fn run_ext4_init(vfs: &Vfs, bootargs: &str, frequency: u64) {
     let mut argv = vec![path.to_string()];
     argv.extend_from_slice(parts.next().unwrap_or_default());
     let cwd = option("cwd=").unwrap_or("/");
+    let term = option("TERM=").filter(|s| !s.is_empty()).unwrap_or("vt100");
     let trace = options.iter().any(|word| word == "focos.trace");
     for round in 1..=repeats {
-        let result = launch_init(vfs, path, argv.clone(), cwd, frequency, trace);
+        let result = launch_init(vfs, path, argv.clone(), cwd, term, frequency, trace);
         if round < repeats {
             reset_init_environment(vfs)
                 .unwrap_or_else(|err| panic!("init cleanup failed after round {round}: {err:?}"));

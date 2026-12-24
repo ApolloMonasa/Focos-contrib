@@ -26,7 +26,14 @@ focos_enter_user:
     mv t6, a0
     sd sp, {kernel_sp}(t6)
     csrw satp, a1
+    beqz a2, .Ltlb_done
+    li t0, 1
+    bne a2, t0, .Ltlb_full
+    sfence.vma zero, t0
+    j .Ltlb_done
+.Ltlb_full:
     sfence.vma
+.Ltlb_done:
     # 清除 SPP/SIE/SUM/MXR。sret 进入 U，SPIE 允许随后处理真实时钟。
     li t0, 0xc0102
     csrc sstatus, t0
@@ -65,9 +72,14 @@ focos_trap_entry:
         fsd f\n, {fp}+8*\n(t6)
     .endr
     ld sp, {kernel_sp}(t6)
+    csrr t1, satp
     ld t0, 120(sp)
     csrw satp, t0
+    slli t1, t1, 4
+    srli t1, t1, 48
+    bnez t1, .Ltrap_tlb_done
     sfence.vma
+.Ltrap_tlb_done:
     ld t0, 128(sp)
     li t1, 0x6000
     and t1, t0, t1
